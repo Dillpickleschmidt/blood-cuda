@@ -50,6 +50,10 @@ cuda.upload_f32(ctx, buffer, 0, [1.0, 2.0, 3.0, 4.0])?
 - Load trusted, NUL-terminated PTX. Pack arguments with their PTX alignment
   and padding. Raw device addresses from `cuda.address` are valid only for
   live allocations. Keep them live until `cuda.sync` completes.
+- `cuda.dispatch` packs `.Device(buffer)`, `.U64`, `.U32` and `.F32` in PTX
+  parameter order with natural alignment. Match the entry signature exactly.
+  Create reusable context-owned markers with `cuda.event`, call `cuda.record`
+  before and after the work, then use `cuda.elapsed_ms` to wait and time it.
 - Launches use the default stream. Driver failures carry the CUDA status
   in `cuda.Error.Cuda`. A missing library yields `cuda.Error.NoDriver`.
 
