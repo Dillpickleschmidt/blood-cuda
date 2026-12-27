@@ -3,6 +3,6 @@ Package {
     src: "."
     caps: []
     ffi: Ffi {
-        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "malloc", "free", "memcpy"]
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "malloc", "free", "memcpy", "memset"]
     }
 }

@@ -1,0 +1,85 @@
+namespace cuda
+
+@derive(Copy)
+pub struct Stream { priv owner: u64, priv handle: u64 }
+
+/// Nonblocking streams require explicit ordering with the default stream.
+pub fn stream(ctx: Context) -> Stream needs { Driver } fails { Error } {
+    let handle: u64 = 0
+    check(Driver.stream_create(resolve(ctx, ctx.api.stream_create)?, mut handle, 1))?
+    Stream { owner: ctx.owner, handle }
+}
+
+pub fn finish(ctx: Context, queue: Stream) needs { Driver } fails { Error } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    check(Driver.stream_sync(resolve(ctx, ctx.api.stream_sync)?, queue.handle))?
+}
+
+pub fn record_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fails { Error } {
+    if queue.owner != ctx.owner || marker.owner != ctx.owner { fail .WrongContext }
+    check(Driver.record(resolve(ctx, ctx.api.event_record)?, marker.handle, queue.handle))?
+}
+
+pub fn wait_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fails { Error } {
+    if queue.owner != ctx.owner || marker.owner != ctx.owner { fail .WrongContext }
+    check(Driver.wait(resolve(ctx, ctx.api.wait)?, queue.handle, marker.handle, 0))?
+}
+
+pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    let data = pack(ctx, args)?
+    submit(ctx, entry, shape, data.view_of(), queue.handle)?
+}
+
+/// A staging allocation belongs to one stream for its entire lifetime.
+/// Host accesses wait for that stream before touching pinned bytes.
+@derive(Copy)
+pub struct Pinned { priv key: u64, priv queue: Stream, priv bytes: u64 }
+
+pub fn pin(mut ctx: Context, queue: Stream, bytes: u64) -> Pinned needs { Driver } fails { Error } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    if bytes == 0 { fail .Bounds }
+    let ptr: u64 = 0
+    let _ = resolve(ctx, ctx.api.unpin)?
+    check(Driver.alloc(resolve(ctx, ctx.api.pin)?, mut ptr, bytes))?
+    let _ = Driver.clear_host(ptr, 0, bytes)
+    let key = std.sync.next_unique_id()
+    ctx.buffers.insert(key, ptr)
+    Pinned { key, queue, bytes }
+}
+
+priv fn staging(ctx: Context, host: Pinned) -> u64 fails { Error } {
+    let .Some(ptr) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
+    ptr.to_owned()
+}
+
+pub fn unpin(mut ctx: Context, host: Pinned) needs { Driver } fails { Error } {
+    let ptr = staging(ctx, host)?
+    finish(ctx, host.queue)?
+    check(Driver.free(resolve(ctx, ctx.api.unpin)?, ptr))?
+    let _ = ctx.buffers.remove(host.key)
+}
+
+pub fn stage(ctx: Context, host: Pinned, data: [u8]) needs { Driver } fails { Error } {
+    let ptr = staging(ctx, host)?
+    if data.len() != host.bytes { fail .Bounds }
+    finish(ctx, host.queue)?
+    let _ = Driver.copy(ptr, data, host.bytes)
+}
+
+pub fn read_staged(ctx: Context, host: Pinned, mut dst: [u8]) needs { Driver } fails { Error } {
+    let ptr = staging(ctx, host)?
+    if dst.len() != host.bytes { fail .Bounds }
+    finish(ctx, host.queue)?
+    let _ = Driver.read_host(mut dst, ptr, host.bytes)
+}
+
+pub fn upload_async(ctx: Context, dst: Buffer, src: Pinned) needs { Driver } fails { Error } {
+    bounds(dst.capacity, 0, src.bytes, 1)?
+    check(Driver.transfer_async(resolve(ctx, ctx.api.upload_async)?, address(ctx, dst)?, staging(ctx, src)?, src.bytes, src.queue.handle))?
+}
+
+pub fn download_async(ctx: Context, dst: Pinned, src: Buffer) needs { Driver } fails { Error } {
+    bounds(src.capacity, 0, dst.bytes, 1)?
+    check(Driver.transfer_async(resolve(ctx, ctx.api.download_async)?, staging(ctx, dst)?, address(ctx, src)?, dst.bytes, dst.queue.handle))?
+}

@@ -54,8 +54,22 @@ cuda.upload_f32(ctx, buffer, 0, [1.0, 2.0, 3.0, 4.0])?
   parameter order with natural alignment. Match the entry signature exactly.
   Create reusable context-owned markers with `cuda.event`, call `cuda.record`
   before and after the work, then use `cuda.elapsed_ms` to wait and time it.
-- Launches use the default stream. Driver failures carry the CUDA status
+- `cuda.launch` and `cuda.dispatch` use the default stream. Driver failures carry the CUDA status
   in `cuda.Error.Cuda`. A missing library yields `cuda.Error.NoDriver`.
+
+## Overlap copies and compute
+
+Create a nonblocking stream with `cuda.stream(ctx)`. Allocate reusable pinned
+staging memory with `cuda.pin(mut ctx, queue, bytes)`. Fill it with
+`cuda.stage`, then queue `cuda.upload_async`, `cuda.dispatch_on` and
+`cuda.download_async`. Each pinned buffer uses its original stream.
+`cuda.stage`, `cuda.read_staged` and `cuda.unpin` wait for that stream before
+touching host memory. Host slices must match the staging size exactly.
+
+Use `cuda.record_on` and `cuda.wait_on` for cross-stream dependencies.
+Call `cuda.finish(ctx, queue)` before reusing or freeing device memory.
+Closing the context releases outstanding streams, events and pinned memory.
+See the [two-stream GPU test](tests/gpu/main.blood).
 
 ## incantation.ptx
 

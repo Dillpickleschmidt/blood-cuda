@@ -9,6 +9,12 @@ pub extern service Driver {
     priv fn release(ptr: u64) = "free";
     priv fn copy(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
     priv fn size(dst: u64, @ptr src: [u64], bytes: u64) -> u64 = "memcpy";
+    priv fn read_host(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn clear_host(dst: u64, value: i32, bytes: u64) -> u64 = "memset";
+    @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
+    @indirect priv fn stream_sync(fp: u64, stream: u64) -> i32;
+    @indirect priv fn wait(fp: u64, stream: u64, event: u64, flags: u32) -> i32;
+    @indirect priv fn transfer_async(fp: u64, dst: u64, src: u64, bytes: u64, stream: u64) -> i32;
     @indirect priv fn init(fp: u64, flags: u32) -> i32;
     @indirect priv fn device(fp: u64, mut id: i32, ordinal: i32) -> i32;
     @indirect priv fn create(fp: u64, mut ctx: u64, flags: u32, id: i32) -> i32;
@@ -51,6 +57,13 @@ priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Err
 
 // Resolve once per context. An optional entry point fails only when used.
 priv struct Functions {
+    priv stream_create: u64
+    priv stream_sync: u64
+    priv wait: u64
+    priv upload_async: u64
+    priv download_async: u64
+    priv pin: u64
+    priv unpin: u64
     priv ctx_synchronize: u64
     priv event_create: u64
     priv event_elapsed_time: u64
@@ -71,6 +84,13 @@ priv struct Functions {
 
 priv fn functions(lib: u64) -> Functions needs { Driver } {
     Functions {
+        stream_create: Driver.symbol(lib, c"cuStreamCreate"),
+        stream_sync: Driver.symbol(lib, c"cuStreamSynchronize"),
+        wait: Driver.symbol(lib, c"cuStreamWaitEvent"),
+        upload_async: Driver.symbol(lib, c"cuMemcpyHtoDAsync_v2"),
+        download_async: Driver.symbol(lib, c"cuMemcpyDtoHAsync_v2"),
+        pin: Driver.symbol(lib, c"cuMemAllocHost_v2"),
+        unpin: Driver.symbol(lib, c"cuMemFreeHost"),
         ctx_synchronize: Driver.symbol(lib, c"cuCtxSynchronize"),
         event_create: Driver.symbol(lib, c"cuEventCreate"),
         event_elapsed_time: Driver.symbol(lib, c"cuEventElapsedTime"),
