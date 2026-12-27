@@ -1,0 +1,65 @@
+namespace cuda
+
+@derive(Copy)
+pub struct Buffer {
+    priv key: u64
+    priv capacity: u64
+}
+
+pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Driver } fails { Error } {
+    if bytes == 0 { fail .Bounds }
+    let ptr: u64 = 0
+    check(Driver.alloc(resolve(ctx, c"cuMemAlloc_v2")?, mut ptr, bytes))?
+    let key = std.sync.next_unique_id()
+    ctx.buffers.insert(key, ptr)
+    Buffer { key, capacity: bytes }
+}
+
+/// A unique key prevents a freed buffer becoming valid again on address reuse.
+pub fn address(ctx: Context, buffer: Buffer) -> u64 fails { Error } {
+    let .Some(ptr) = ctx.buffers.get_view(buffer.key) else { fail .InvalidBuffer }
+    ptr.to_owned()
+}
+
+pub fn free(mut ctx: Context, buffer: Buffer) needs { Driver } fails { Error } {
+    let ptr = address(ctx, buffer)?
+    check(Driver.free(resolve(ctx, c"cuMemFree_v2")?, ptr))?
+    let _ = ctx.buffers.remove(buffer.key)
+}
+
+priv fn bounds(capacity: u64, offset: u64, count: u64, width: u64) fails { Error } {
+    if offset > capacity || count > (capacity - offset) / width { fail .Bounds }
+}
+
+/// All offsets are in bytes, including for f32 transfers.
+pub fn upload(ctx: Context, buffer: Buffer, offset: u64, src: [u8]) needs { Driver } fails { Error } {
+    let ptr = address(ctx, buffer)?
+    bounds(buffer.capacity, offset, src.len(), 1)?
+    if !src.is_empty() {
+        check(Driver.upload(resolve(ctx, c"cuMemcpyHtoD_v2")?, ptr + offset, src, src.len()))?
+    }
+}
+
+pub fn download(ctx: Context, buffer: Buffer, offset: u64, mut dst: [u8]) needs { Driver } fails { Error } {
+    let ptr = address(ctx, buffer)?
+    bounds(buffer.capacity, offset, dst.len(), 1)?
+    if !dst.is_empty() {
+        check(Driver.download(resolve(ctx, c"cuMemcpyDtoH_v2")?, mut dst, ptr + offset, dst.len()))?
+    }
+}
+
+pub fn upload_f32(ctx: Context, buffer: Buffer, offset: u64, src: [f32]) needs { Driver } fails { Error } {
+    let ptr = address(ctx, buffer)?
+    bounds(buffer.capacity, offset, src.len(), 4)?
+    if !src.is_empty() {
+        check(Driver.upload_f32(resolve(ctx, c"cuMemcpyHtoD_v2")?, ptr + offset, src, src.len() * 4))?
+    }
+}
+
+pub fn download_f32(ctx: Context, buffer: Buffer, offset: u64, mut dst: [f32]) needs { Driver } fails { Error } {
+    let ptr = address(ctx, buffer)?
+    bounds(buffer.capacity, offset, dst.len(), 4)?
+    if !dst.is_empty() {
+        check(Driver.download_f32(resolve(ctx, c"cuMemcpyDtoH_v2")?, mut dst, ptr + offset, dst.len() * 4))?
+    }
+}

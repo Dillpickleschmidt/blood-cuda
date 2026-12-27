@@ -1,0 +1,8 @@
+Package {
+    name: "parity"
+    src: "."
+    entry: "parity.main"
+    ffi: Ffi {}
+    caps: [.Stdio]
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+}

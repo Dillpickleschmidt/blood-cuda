@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cc -Wall -Wextra -Werror -fPIC -shared tests/driver.c -o "$dir/libcuda.so.1"
+export LD_LIBRARY_PATH="$dir"
+./parity
+status=0
+FAIL_SYNC=1 ./parity 2>"$dir/error" || status=$?
+test "$status" = 1
+grep -Fx 'CUDA driver status 700' "$dir/error"

@@ -1,0 +1,8 @@
+Package {
+    name: "cuda"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "malloc", "free", "memcpy"]
+    }
+}

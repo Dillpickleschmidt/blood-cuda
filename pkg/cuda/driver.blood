@@ -1,0 +1,85 @@
+namespace cuda
+
+// Linux x86-64: pointers, CUdeviceptr and size_t all occupy one u64.
+pub extern service Driver {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(lib: u64) -> i32 = "dlclose";
+    priv fn host(bytes: u64) -> u64 = "malloc";
+    priv fn release(ptr: u64) = "free";
+    priv fn copy(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
+    priv fn size(dst: u64, @ptr src: [u64], bytes: u64) -> u64 = "memcpy";
+    @indirect priv fn init(fp: u64, flags: u32) -> i32;
+    @indirect priv fn device(fp: u64, mut id: i32, ordinal: i32) -> i32;
+    @indirect priv fn create(fp: u64, mut ctx: u64, flags: u32, id: i32) -> i32;
+    @indirect priv fn current(fp: u64, mut ctx: u64) -> i32;
+    @indirect priv fn destroy(fp: u64, ctx: u64) -> i32;
+    @indirect priv fn sync(fp: u64) -> i32;
+    @indirect priv fn alloc(fp: u64, mut ptr: u64, bytes: u64) -> i32;
+    @indirect priv fn free(fp: u64, ptr: u64) -> i32;
+    @indirect priv fn upload(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32;
+    @indirect priv fn download(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_f32(fp: u64, dst: u64, @ptr src: [f32], bytes: u64) -> i32;
+    @indirect priv fn download_f32(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn words(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
+    @indirect priv fn lookup(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32;
+    @indirect priv fn global_data(fp: u64, mut ptr: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32;
+    @indirect priv fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32, shared_bytes: u32, stream: u64, args: u64, @ptr extra: [u64]) -> i32;
+}
+
+@derive(Copy, Eq)
+pub enum Error { NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadLaunch, BadGlobal, HostAllocation }
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail .Cuda(status) }
+}
+
+priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Error } {
+    let fp = Driver.symbol(lib, name)
+    if fp == 0 { fail .MissingSymbol }
+    fp
+}
+
+pub linear struct Context {
+    priv lib: u64
+    priv handle: u64
+    priv destroy: u64
+    priv current: u64
+    priv owner: u64
+    priv buffers: Map<u64, u64>
+}
+
+pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {
+    let lib = Driver.open(c"libcuda.so.1", 2)
+    if lib == 0 { fail .NoDriver }
+    errdefer { let _ = Driver.close(lib) }
+    check(Driver.init(symbol(lib, c"cuInit")?, 0))?
+    let id: i32 = 0
+    check(Driver.device(symbol(lib, c"cuDeviceGet")?, mut id, ordinal))?
+    let destroy = symbol(lib, c"cuCtxDestroy_v2")?
+    let current = symbol(lib, c"cuCtxGetCurrent")?
+    let handle: u64 = 0
+    check(Driver.create(symbol(lib, c"cuCtxCreate_v2")?, mut handle, 0, id))?
+    Context { lib, handle, destroy, current, owner: std.sync.next_unique_id(), buffers: Map.new() }
+}
+
+/// Consume the context, releasing its modules and outstanding allocations.
+pub fn close(move ctx: Context) -> i32 needs { Driver } {
+    let Context { lib, handle, destroy, current: _, owner: _, buffers: _ } = ctx
+    let status = Driver.destroy(destroy, handle)
+    let _ = Driver.close(lib)
+    status
+}
+
+priv fn resolve(ctx: Context, name: std.ffi.CStr) -> u64 needs { Driver } fails { Error } {
+    let active: u64 = 0
+    check(Driver.current(ctx.current, mut active))?
+    if active != ctx.handle { fail .WrongContext }
+    symbol(ctx.lib, name)?
+}
+
+pub fn sync(ctx: Context) needs { Driver } fails { Error } {
+    check(Driver.sync(resolve(ctx, c"cuCtxSynchronize")?))?
+}
