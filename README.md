@@ -69,3 +69,7 @@ before reading the result.
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.
 - [Benchmark Qwen3-0.6B](tests/qwen/README.md) against Transformers.
 - [Compare related libraries](docs/usage.md#related-libraries).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
