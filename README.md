@@ -26,6 +26,9 @@ doubles four floats using a packed pointer argument, negates them through
 a 56-byte module global and compares the result with the CPU. Exit codes
 are 0 for a match, 77 for a missing driver library and 1 for failure.
 
+For a full transformer workload, see the [Qwen3-0.6B benchmark](tests/qwen/README.md)
+with cached decoding and a Transformers reference.
+
 ## Use in your app
 
 The package lives in [pkg/cuda](pkg/cuda). Allow FFI on the dependency
