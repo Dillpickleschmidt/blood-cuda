@@ -44,6 +44,9 @@ cuda.upload_f32(ctx, buffer, 0, [1.0, 2.0, 3.0, 4.0])?
   and buffers and returns the CUDA destroy status.
 - Sizes and offsets are bytes. Transfers check the entire slice.
   `cuda.free` releases a buffer early and invalidates its handles.
+  Use `cuda.slice(buffer, offset, bytes)` for nested views. Only the root
+  can be freed. `cuda.copy(ctx, dst, src)` copies a non-overlapping source,
+  `cuda.zero(ctx, dst)` clears a view and `cuda.memory(ctx)` reports free and total bytes.
 - Load trusted, NUL-terminated PTX. Pack arguments with their PTX alignment
   and padding. Raw device addresses from `cuda.address` are valid only for
   live allocations. Keep them live until `cuda.sync` completes.

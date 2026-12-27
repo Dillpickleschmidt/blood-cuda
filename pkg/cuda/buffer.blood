@@ -4,6 +4,8 @@ namespace cuda
 pub struct Buffer {
     priv key: u64
     priv capacity: u64
+    priv start: u64 = 0
+    priv borrowed: bool = false
 }
 
 pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Driver } fails { Error } {
@@ -18,10 +20,11 @@ pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Driver } fails {
 /// A unique key prevents a freed buffer becoming valid again on address reuse.
 pub fn address(ctx: Context, buffer: Buffer) -> u64 fails { Error } {
     let .Some(ptr) = ctx.buffers.get_view(buffer.key) else { fail .InvalidBuffer }
-    ptr.to_owned()
+    ptr.to_owned() + buffer.start
 }
 
 pub fn free(mut ctx: Context, buffer: Buffer) needs { Driver } fails { Error } {
+    if buffer.borrowed { fail .InvalidBuffer }
     let ptr = address(ctx, buffer)?
     check(Driver.free(resolve(ctx, c"cuMemFree_v2")?, ptr))?
     let _ = ctx.buffers.remove(buffer.key)
@@ -62,4 +65,41 @@ pub fn download_f32(ctx: Context, buffer: Buffer, offset: u64, mut dst: [f32]) n
     if !dst.is_empty() {
         check(Driver.download_f32(resolve(ctx, c"cuMemcpyDtoH_v2")?, mut dst, ptr + offset, dst.len() * 4))?
     }
+}
+
+/// A slice shares the allocation key. Freeing the root invalidates every slice.
+pub fn slice(buffer: Buffer, offset: u64, bytes: u64) -> Buffer fails { Error } {
+    bounds(buffer.capacity, offset, bytes, 1)?
+    Buffer { key: buffer.key, capacity: bytes, start: buffer.start + offset, borrowed: true }
+}
+
+pub fn size(buffer: Buffer) -> u64 { buffer.capacity }
+
+pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
+    let ptr = address(ctx, dst)?
+    if dst.capacity > 0 {
+        check(Driver.zero(resolve(ctx, c"cuMemsetD8_v2")?, ptr, 0, dst.capacity))?
+    }
+}
+
+/// Copy the full source into the destination prefix. Overlap is invalid for CUDA.
+pub fn copy(ctx: Context, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
+    let from = address(ctx, src)?
+    let to = address(ctx, dst)?
+    bounds(dst.capacity, 0, src.capacity, 1)?
+    if src.capacity == 0 { return }
+    if dst.key == src.key && dst.start < src.start + src.capacity && src.start < dst.start + src.capacity {
+        fail .Bounds
+    }
+    check(Driver.transfer(resolve(ctx, c"cuMemcpyDtoD_v2")?, to, from, src.capacity))?
+}
+
+@derive(Copy)
+pub struct Memory { pub available: u64, pub total: u64 }
+
+pub fn memory(ctx: Context) -> Memory needs { Driver } fails { Error } {
+    let available: u64 = 0
+    let total: u64 = 0
+    check(Driver.info(resolve(ctx, c"cuMemGetInfo_v2")?, mut available, mut total))?
+    Memory { available, total }
 }

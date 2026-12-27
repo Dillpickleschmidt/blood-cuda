@@ -65,12 +65,25 @@ priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     cuda.download(ctx, buffer, 3, mut dst)?
     if host[0] != 12 || host[1] != 34 || host[2] != 56 { fail .Transfer }
     if !((try cuda.upload(ctx, buffer, 8, [1])) is .Err(.Bounds)) { fail .Transfer }
+    let info = cuda.memory(ctx)?
+    if info.available > info.total || info.total == 0 { fail .Transfer }
+    let part = cuda.slice(buffer, 3, 3)?
+    let prefix = cuda.slice(buffer, 0, 3)?
+    cuda.copy(ctx, prefix, part)?
+    cuda.zero(ctx, part)?
+    let bytes: Vec<u8> = Vec.filled(6, 0)
+    let view_bytes = bytes.view_of_mut()
+    cuda.download(ctx, buffer, 0, mut view_bytes)?
+    if bytes[0] != 12 || bytes[2] != 56 || bytes[3] != 0 || bytes[5] != 0 { fail .Transfer }
+    if !((try cuda.copy(ctx, part, part)) is .Err(.Bounds)) { fail .Transfer }
+    if !((try cuda.free(mut ctx, prefix)) is .Err(.InvalidBuffer)) { fail .Lifetime }
     let nested = cuda.open(0)?
     let wrong = try cuda.sync(ctx)
     let foreign = try cuda.address(nested, buffer)
     let status = cuda.close(move nested)
     if status != 0 || !(wrong is .Err(.WrongContext)) || !(foreign is .Err(.InvalidBuffer)) { fail .Lifetime }
     cuda.free(mut ctx, buffer)?
+    if !((try cuda.address(ctx, part)) is .Err(.InvalidBuffer)) { fail .Lifetime }
     if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .Lifetime }
 }
 

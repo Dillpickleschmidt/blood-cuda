@@ -15,6 +15,9 @@ pub extern service Driver {
     @indirect priv fn current(fp: u64, mut ctx: u64) -> i32;
     @indirect priv fn destroy(fp: u64, ctx: u64) -> i32;
     @indirect priv fn sync(fp: u64) -> i32;
+    @indirect priv fn info(fp: u64, mut available: u64, mut total: u64) -> i32;
+    @indirect priv fn zero(fp: u64, dst: u64, value: u8, bytes: u64) -> i32;
+    @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
     @indirect priv fn alloc(fp: u64, mut ptr: u64, bytes: u64) -> i32;
     @indirect priv fn free(fp: u64, ptr: u64) -> i32;
     @indirect priv fn upload(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32;
