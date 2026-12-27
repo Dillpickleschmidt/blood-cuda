@@ -65,6 +65,9 @@ priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     cuda.download(ctx, buffer, 3, mut dst)?
     if host[0] != 12 || host[1] != 34 || host[2] != 56 { fail .Transfer }
     if !((try cuda.upload(ctx, buffer, 8, [1])) is .Err(.Bounds)) { fail .Transfer }
+    let args = cuda.pack(ctx, [.U32(7), .U64(9), .F32(1.0), .Device(buffer)])?
+    let packed = args.view_of()
+    if packed.len() != 32 || packed[0] != 7 || packed[4] != 0 || packed[8] != 9 || packed[19] != 63 { fail .Transfer }
     let info = cuda.memory(ctx)?
     if info.available > info.total || info.total == 0 { fail .Transfer }
     let part = cuda.slice(buffer, 3, 3)?
@@ -87,12 +90,29 @@ priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .Lifetime }
 }
 
+priv fn benchmark(ctx: cuda.Context) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error } {
+    let code = std.bytes.Bytes.new()
+    code.push_str(".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry noop(.param .u64 x) { ret; }\n\0")
+    let module = cuda.load(ctx, code.view_of())?
+    let kernel = cuda.kernel(ctx, module, c"noop")?
+    let shape = cuda.Launch { grid_x: 1, block_x: 32 }
+    let start = cuda.event(ctx)?
+    let end = cuda.event(ctx)?
+    cuda.dispatch(ctx, kernel, shape, [.U64(0)])?
+    cuda.record(ctx, start)?
+    for i: u64 in 0..10000 { cuda.dispatch(ctx, kernel, shape, [.U64(i)])? }
+    cuda.record(ctx, end)?
+    let ms = cuda.elapsed_ms(ctx, start, end)?
+    std.sys.Stdio.eprintln("10000 typed launches: $ms ms")
+}
+
 pub fn main() needs { std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver } {
             let ctx = cuda.open(0)?
             defer { let _ = cuda.close(move ctx) }
             check_buffers(mut ctx)?
+            benchmark(ctx)?
             check_projection(mut ctx, 1, 4, 64)?
             check_projection(mut ctx, 32, 8, 64)?
             check_projection(mut ctx, 33, 12, 128)?

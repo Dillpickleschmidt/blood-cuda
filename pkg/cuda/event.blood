@@ -1,0 +1,25 @@
+namespace cuda
+
+/// Context-owned. Re-record an event to reuse it between iterations.
+@derive(Copy)
+pub struct Event { priv owner: u64, priv handle: u64 }
+
+pub fn event(ctx: Context) -> Event needs { Driver } fails { Error } {
+    let handle: u64 = 0
+    check(Driver.event_create(resolve(ctx, ctx.api.event_create)?, mut handle, 0))?
+    Event { owner: ctx.owner, handle }
+}
+
+pub fn record(ctx: Context, marker: Event) needs { Driver } fails { Error } {
+    if marker.owner != ctx.owner { fail .WrongContext }
+    check(Driver.record(resolve(ctx, ctx.api.event_record)?, marker.handle, 0))?
+}
+
+/// Wait for the end marker and return GPU time in milliseconds.
+pub fn elapsed_ms(ctx: Context, start: Event, end: Event) -> f32 needs { Driver } fails { Error } {
+    if start.owner != ctx.owner || end.owner != ctx.owner { fail .WrongContext }
+    check(Driver.event_sync(resolve(ctx, ctx.api.event_synchronize)?, end.handle))?
+    let ms: f32 = 0.0
+    check(Driver.elapsed(resolve(ctx, ctx.api.event_elapsed_time)?, mut ms, start.handle, end.handle))?
+    ms
+}

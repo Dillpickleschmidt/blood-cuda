@@ -28,14 +28,14 @@ priv fn validate_ptx(code: [u8]) fails { Error } {
 pub fn load(ctx: Context, code: [u8]) -> Module needs { Driver } fails { Error } {
     validate_ptx(code)?
     let handle: u64 = 0
-    check(Driver.load(resolve(ctx, c"cuModuleLoadData")?, mut handle, code))?
+    check(Driver.load(resolve(ctx, ctx.api.module_load_data)?, mut handle, code))?
     Module { owner: ctx.owner, handle }
 }
 
 pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs { Driver } fails { Error } {
     if ctx.owner != module.owner { fail .WrongContext }
     let handle: u64 = 0
-    check(Driver.lookup(resolve(ctx, c"cuModuleGetFunction")?, mut handle, module.handle, name))?
+    check(Driver.lookup(resolve(ctx, ctx.api.module_get_function)?, mut handle, module.handle, name))?
     Kernel { owner: ctx.owner, handle }
 }
 
@@ -44,9 +44,9 @@ pub fn write_global(ctx: Context, module: Module, name: std.ffi.CStr, words: [u6
     if ctx.owner != module.owner { fail .WrongContext }
     let ptr: u64 = 0
     let bytes: u64 = 0
-    check(Driver.global_data(resolve(ctx, c"cuModuleGetGlobal_v2")?, mut ptr, mut bytes, module.handle, name))?
+    check(Driver.global_data(resolve(ctx, ctx.api.module_get_global_v2)?, mut ptr, mut bytes, module.handle, name))?
     if bytes == 0 || bytes % 8 != 0 || bytes / 8 != words.len() { fail .BadGlobal }
-    check(Driver.words(resolve(ctx, c"cuMemcpyHtoD_v2")?, ptr, words, bytes))?
+    check(Driver.words(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr, words, bytes))?
 }
 
 priv fn validate(s: Launch) fails { Error } {
@@ -62,7 +62,7 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
     if ctx.owner != entry.owner { fail .WrongContext }
     validate(shape)?
     if args.len() > 32764 { fail .BadLaunch }
-    let fp = resolve(ctx, c"cuLaunchKernel")?
+    let fp = resolve(ctx, ctx.api.launch_kernel)?
     if args.is_empty() {
         // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
         check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
@@ -79,4 +79,30 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
     let extra: Vec<u64> = [1, base + 8, 2, base, 0]
     check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
         shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, 0, 0, extra))?
+}
+
+@derive(Copy)
+pub enum Arg { Device(Buffer), U64(u64), U32(u32), F32(f32) }
+
+/// Pack scalar PTX parameters with natural alignment, checking device handles.
+pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.new()
+    for arg in args {
+        if (arg is .Device(_) || arg is .U64(_)) && data.len() % 8 != 0 {
+            data.push_u32_le(0)
+        }
+        match arg {
+            .Device(buffer) => data.push_u64_le(address(ctx, buffer)?),
+            .U64(word) => data.push_u64_le(word),
+            .U32(word) => data.push_u32_le(word),
+            .F32(value) => data.push_u32_le(value.to_bits()),
+        }
+        if data.len() > 32764 { fail .BadLaunch }
+    }
+    data
+}
+
+pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    let data = pack(ctx, args)?
+    launch(ctx, entry, shape, data.view_of())?
 }

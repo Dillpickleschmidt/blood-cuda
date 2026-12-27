@@ -14,6 +14,10 @@ pub extern service Driver {
     @indirect priv fn create(fp: u64, mut ctx: u64, flags: u32, id: i32) -> i32;
     @indirect priv fn current(fp: u64, mut ctx: u64) -> i32;
     @indirect priv fn destroy(fp: u64, ctx: u64) -> i32;
+    @indirect priv fn event_create(fp: u64, mut event: u64, flags: u32) -> i32;
+    @indirect priv fn record(fp: u64, event: u64, stream: u64) -> i32;
+    @indirect priv fn event_sync(fp: u64, event: u64) -> i32;
+    @indirect priv fn elapsed(fp: u64, mut ms: f32, start: u64, end: u64) -> i32;
     @indirect priv fn sync(fp: u64) -> i32;
     @indirect priv fn info(fp: u64, mut available: u64, mut total: u64) -> i32;
     @indirect priv fn zero(fp: u64, dst: u64, value: u8, bytes: u64) -> i32;
@@ -45,7 +49,49 @@ priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Err
     fp
 }
 
+// Resolve once per context. An optional entry point fails only when used.
+priv struct Functions {
+    priv ctx_synchronize: u64
+    priv event_create: u64
+    priv event_elapsed_time: u64
+    priv event_record: u64
+    priv event_synchronize: u64
+    priv launch_kernel: u64
+    priv mem_alloc_v2: u64
+    priv mem_free_v2: u64
+    priv mem_get_info_v2: u64
+    priv memcpy_dto_d_v2: u64
+    priv memcpy_dto_h_v2: u64
+    priv memcpy_hto_d_v2: u64
+    priv memset_d8_v2: u64
+    priv module_get_function: u64
+    priv module_get_global_v2: u64
+    priv module_load_data: u64
+}
+
+priv fn functions(lib: u64) -> Functions needs { Driver } {
+    Functions {
+        ctx_synchronize: Driver.symbol(lib, c"cuCtxSynchronize"),
+        event_create: Driver.symbol(lib, c"cuEventCreate"),
+        event_elapsed_time: Driver.symbol(lib, c"cuEventElapsedTime"),
+        event_record: Driver.symbol(lib, c"cuEventRecord"),
+        event_synchronize: Driver.symbol(lib, c"cuEventSynchronize"),
+        launch_kernel: Driver.symbol(lib, c"cuLaunchKernel"),
+        mem_alloc_v2: Driver.symbol(lib, c"cuMemAlloc_v2"),
+        mem_free_v2: Driver.symbol(lib, c"cuMemFree_v2"),
+        mem_get_info_v2: Driver.symbol(lib, c"cuMemGetInfo_v2"),
+        memcpy_dto_d_v2: Driver.symbol(lib, c"cuMemcpyDtoD_v2"),
+        memcpy_dto_h_v2: Driver.symbol(lib, c"cuMemcpyDtoH_v2"),
+        memcpy_hto_d_v2: Driver.symbol(lib, c"cuMemcpyHtoD_v2"),
+        memset_d8_v2: Driver.symbol(lib, c"cuMemsetD8_v2"),
+        module_get_function: Driver.symbol(lib, c"cuModuleGetFunction"),
+        module_get_global_v2: Driver.symbol(lib, c"cuModuleGetGlobal_v2"),
+        module_load_data: Driver.symbol(lib, c"cuModuleLoadData")
+    }
+}
+
 pub linear struct Context {
+    priv api: Functions
     priv lib: u64
     priv handle: u64
     priv destroy: u64
@@ -65,24 +111,25 @@ pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {
     let current = symbol(lib, c"cuCtxGetCurrent")?
     let handle: u64 = 0
     check(Driver.create(symbol(lib, c"cuCtxCreate_v2")?, mut handle, 0, id))?
-    Context { lib, handle, destroy, current, owner: std.sync.next_unique_id(), buffers: Map.new() }
+    Context { api: functions(lib), lib, handle, destroy, current, owner: std.sync.next_unique_id(), buffers: Map.new() }
 }
 
 /// Consume the context, releasing its modules and outstanding allocations.
 pub fn close(move ctx: Context) -> i32 needs { Driver } {
-    let Context { lib, handle, destroy, current: _, owner: _, buffers: _ } = ctx
+    let Context { api: _, lib, handle, destroy, current: _, owner: _, buffers: _ } = ctx
     let status = Driver.destroy(destroy, handle)
     let _ = Driver.close(lib)
     status
 }
 
-priv fn resolve(ctx: Context, name: std.ffi.CStr) -> u64 needs { Driver } fails { Error } {
+priv fn resolve(ctx: Context, fp: u64) -> u64 needs { Driver } fails { Error } {
     let active: u64 = 0
     check(Driver.current(ctx.current, mut active))?
     if active != ctx.handle { fail .WrongContext }
-    symbol(ctx.lib, name)?
+    if fp == 0 { fail .MissingSymbol }
+    fp
 }
 
 pub fn sync(ctx: Context) needs { Driver } fails { Error } {
-    check(Driver.sync(resolve(ctx, c"cuCtxSynchronize")?))?
+    check(Driver.sync(resolve(ctx, ctx.api.ctx_synchronize)?))?
 }
