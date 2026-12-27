@@ -23,3 +23,12 @@ test "grid and block limits" {
     assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 33 })) is .Err(.BadLaunch)
     assert (try validate(Launch { grid_x: 1, block_x: 1, block_z: 65 })) is .Err(.BadLaunch)
 }
+
+test "nested slices respect the parent range" {
+    let root = Buffer { key: 1, capacity: 32 }
+    let part = slice(root, 8, 16)?
+    let inner = slice(part, 4, 12)?
+    assert inner.start == 12 && size(inner) == 12 && inner.borrowed
+    assert (try slice(part, 4, 13)) is .Err(.Bounds)
+    assert size(slice(part, 16, 0)?) == 0
+}
