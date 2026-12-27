@@ -1,0 +1,169 @@
+namespace qwen
+
+priv const VOCAB: u64 = 151936
+priv const WIDTH: u64 = 1024
+priv const LAYERS: u64 = 28
+priv const CAPACITY: u64 = 64
+priv const STRIDE: u64 = WIDTH * 4
+
+priv struct Kernels {
+    priv embedding: cuda.Kernel
+    priv gemv: cuda.Kernel
+    priv rms: cuda.Kernel
+    priv rope: cuda.Kernel
+    priv attention: cuda.Kernel
+    priv residual: cuda.Kernel
+    priv swiglu: cuda.Kernel
+    priv argmax: cuda.Kernel
+}
+
+priv fn kernels(ctx: cuda.Context) -> Kernels needs { cuda.Driver } fails { cuda.Error } {
+    let code = incantation.ptx.decode_ptx()
+    let module = cuda.load(ctx, code.view_of())?
+    Kernels {
+        embedding: cuda.kernel(ctx, module, c"embedding")?,
+        gemv: cuda.kernel(ctx, module, c"gemv")?,
+        rms: cuda.kernel(ctx, module, c"rmsnorm")?,
+        rope: cuda.kernel(ctx, module, c"rope")?,
+        attention: cuda.kernel(ctx, module, c"cached_attention")?,
+        residual: cuda.kernel(ctx, module, c"residual")?,
+        swiglu: cuda.kernel(ctx, module, c"swiglu")?,
+        argmax: cuda.kernel(ctx, module, c"argmax")?
+    }
+}
+
+priv struct Layer {
+    priv input_norm: cuda.Buffer
+    priv query: cuda.Buffer
+    priv key: cuda.Buffer
+    priv value: cuda.Buffer
+    priv q_norm: cuda.Buffer
+    priv k_norm: cuda.Buffer
+    priv output: cuda.Buffer
+    priv post_norm: cuda.Buffer
+    priv gate: cuda.Buffer
+    priv up: cuda.Buffer
+    priv down: cuda.Buffer
+    priv keys: cuda.Buffer
+    priv values: cuda.Buffer
+}
+
+priv struct Model {
+    priv ops: Kernels
+    priv embeddings: cuda.Buffer
+    priv layers: Vec<Layer>
+    priv norm: cuda.Buffer
+    priv angles: cuda.Buffer
+    priv hidden: cuda.Buffer
+    priv normalized: cuda.Buffer
+    priv query: cuda.Buffer
+    priv attention: cuda.Buffer
+    priv projected: cuda.Buffer
+    priv gate: cuda.Buffer
+    priv up: cuda.Buffer
+    priv logits: cuda.Buffer
+    priv token: cuda.Buffer
+}
+
+priv fn take(data: cuda.Buffer, mut offset: u64, bytes: u64) -> cuda.Buffer fails { cuda.Error } {
+    let part = cuda.slice(data, offset, bytes)?
+    offset += bytes
+    part
+}
+
+priv fn load(mut ctx: cuda.Context, host: [u8]) -> Model needs { cuda.Driver } fails { cuda.Error } {
+    let weights = cuda.allocate(mut ctx, host.len())?
+    cuda.upload(ctx, weights, 0, host)?
+    let offset: u64 = 0
+    let embeddings = take(weights, mut offset, VOCAB * WIDTH * 2)?
+    let layers: Vec<Layer> = []
+    let matrix = WIDTH * WIDTH * 2
+    for _ in 0..LAYERS {
+        layers.push(Layer {
+            input_norm: take(weights, mut offset, STRIDE)?,
+            query: take(weights, mut offset, 2 * matrix)?,
+            key: take(weights, mut offset, matrix)?,
+            value: take(weights, mut offset, matrix)?,
+            q_norm: take(weights, mut offset, 128 * 4)?,
+            k_norm: take(weights, mut offset, 128 * 4)?,
+            output: take(weights, mut offset, 2 * matrix)?,
+            post_norm: take(weights, mut offset, STRIDE)?,
+            gate: take(weights, mut offset, 3 * matrix)?,
+            up: take(weights, mut offset, 3 * matrix)?,
+            down: take(weights, mut offset, 3 * matrix)?,
+            keys: cuda.allocate(mut ctx, CAPACITY * STRIDE)?,
+            values: cuda.allocate(mut ctx, CAPACITY * STRIDE)?
+        })
+    }
+    let norm = take(weights, mut offset, STRIDE)?
+    let angles = take(weights, mut offset, CAPACITY * 512)?
+    if offset != host.len() { fail .Bounds }
+    Model {
+        ops: kernels(ctx)?, embeddings, layers, norm, angles,
+        hidden: cuda.allocate(mut ctx, STRIDE)?,
+        normalized: cuda.allocate(mut ctx, STRIDE)?,
+        query: cuda.allocate(mut ctx, 2 * STRIDE)?,
+        attention: cuda.allocate(mut ctx, 2 * STRIDE)?,
+        projected: cuda.allocate(mut ctx, STRIDE)?,
+        gate: cuda.allocate(mut ctx, 3 * STRIDE)?,
+        up: cuda.allocate(mut ctx, 3 * STRIDE)?,
+        logits: cuda.allocate(mut ctx, VOCAB * 4)?,
+        token: cuda.allocate(mut ctx, 4)?
+    }
+}
+
+priv fn grid(blocks: u32, threads: u32) -> cuda.Launch {
+    cuda.Launch { grid_x: blocks, block_x: threads }
+}
+
+priv fn project(ctx: cuda.Context, ops: Kernels, x: cuda.Buffer, weights: cuda.Buffer, y: cuda.Buffer)
+    needs { cuda.Driver } fails { cuda.Error } {
+    // Four warps per block, each computing one output row.
+    let rows = (cuda.size(y) / 4).to_u32()
+    let width = (cuda.size(x) / 4).to_u32()
+    cuda.dispatch(ctx, ops.gemv, grid(rows / 4, 128), [.Device(x), .Device(weights), .Device(y), .U32(width)])?
+}
+
+priv fn normalize(ctx: cuda.Context, ops: Kernels, x: cuda.Buffer, scale: cuda.Buffer, y: cuda.Buffer)
+    needs { cuda.Driver } fails { cuda.Error } {
+    let rows = (cuda.size(x) / cuda.size(scale)).to_u32()
+    let width = (cuda.size(scale) / 4).to_u32()
+    cuda.dispatch(ctx, ops.rms, grid(rows, 32), [.Device(x), .Device(scale), .Device(y), .U32(width), .F32(0.000001)])?
+}
+
+priv fn residual(ctx: cuda.Context, m: Model) needs { cuda.Driver } fails { cuda.Error } {
+    cuda.dispatch(ctx, m.ops.residual, grid(4, 256), [.Device(m.hidden), .Device(m.projected), .Device(m.hidden)])?
+}
+
+priv fn forward(ctx: cuda.Context, m: Model, token: u64, pos: u64) needs { cuda.Driver } fails { cuda.Error } {
+    if token >= VOCAB || pos >= CAPACITY { fail .Bounds }
+    let row = cuda.slice(m.embeddings, token * WIDTH * 2, WIDTH * 2)?
+    let angles = cuda.slice(m.angles, pos * 512, 512)?
+
+    cuda.dispatch(ctx, m.ops.embedding, grid(4, 256), [.Device(row), .Device(m.hidden)])?
+    for index: u64 in 0..LAYERS {
+        let .Some(layer) = m.layers.get_view(index) else { fail .Bounds }
+        let key = cuda.slice(layer.keys, pos * STRIDE, STRIDE)?
+        let value = cuda.slice(layer.values, pos * STRIDE, STRIDE)?
+        normalize(ctx, m.ops, m.hidden, layer.input_norm, m.normalized)?
+        project(ctx, m.ops, m.normalized, layer.query, m.query)?
+        project(ctx, m.ops, m.normalized, layer.key, key)?
+        project(ctx, m.ops, m.normalized, layer.value, value)?
+        normalize(ctx, m.ops, m.query, layer.q_norm, m.query)?
+        normalize(ctx, m.ops, key, layer.k_norm, key)?
+        cuda.dispatch(ctx, m.ops.rope, grid(16, 64), [.Device(m.query), .Device(angles), .Device(m.query)])?
+        cuda.dispatch(ctx, m.ops.rope, grid(8, 64), [.Device(key), .Device(angles), .Device(key)])?
+        cuda.dispatch(ctx, m.ops.attention, grid(16, 32), [
+            .Device(m.query), .Device(layer.keys), .Device(layer.values), .Device(m.attention),
+            .U32((pos + 1).to_u32()), .U32(2), .U32(STRIDE.to_u32())
+        ])?
+        project(ctx, m.ops, m.attention, layer.output, m.projected)?
+        residual(ctx, m)?
+        normalize(ctx, m.ops, m.hidden, layer.post_norm, m.normalized)?
+        project(ctx, m.ops, m.normalized, layer.gate, m.gate)?
+        project(ctx, m.ops, m.normalized, layer.up, m.up)?
+        cuda.dispatch(ctx, m.ops.swiglu, grid(12, 256), [.Device(m.gate), .Device(m.up), .Device(m.gate)])?
+        project(ctx, m.ops, m.gate, layer.down, m.projected)?
+        residual(ctx, m)?
+    }
+}
