@@ -59,6 +59,10 @@ priv fn validate(s: Launch) fails { Error } {
 /// Submit on the default stream. The caller supplies the PTX parameter layout,
 /// including padding. Pass [] for a kernel with no formal parameters.
 pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Driver } fails { Error } {
+    submit(ctx, entry, shape, args, 0)?
+}
+
+priv fn submit(ctx: Context, entry: Kernel, shape: Launch, args: [u8], stream: u64) needs { Driver } fails { Error } {
     if ctx.owner != entry.owner { fail .WrongContext }
     validate(shape)?
     if args.len() > 32764 { fail .BadLaunch }
@@ -66,7 +70,7 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
     if args.is_empty() {
         // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
         check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-            shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, 0, 0, [0]))?
+            shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, [0]))?
         return
     }
     // CUDA's extra list points to both a size_t and a packed argument buffer.
@@ -78,7 +82,7 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
     let _ = Driver.copy(base + 8, args, args.len())
     let extra: Vec<u64> = [1, base + 8, 2, base, 0]
     check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, 0, 0, extra))?
+        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, extra))?
 }
 
 @derive(Copy)

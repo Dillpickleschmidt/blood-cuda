@@ -90,6 +90,47 @@ priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .Lifetime }
 }
 
+priv fn check_streams(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let producer = cuda.stream(ctx)?
+    let consumer = cuda.stream(ctx)?
+    let ready = cuda.event(ctx)?
+    let input = cuda.pin(mut ctx, producer, 4)?
+    let output = cuda.pin(mut ctx, consumer, 4)?
+    let data = cuda.allocate(mut ctx, 4)?
+    cuda.stage(ctx, input, [1, 2, 3, 4])?
+    cuda.upload_async(ctx, data, input)?
+    cuda.record_on(ctx, producer, ready)?
+    cuda.wait_on(ctx, consumer, ready)?
+    let code = std.bytes.Bytes.new()
+    code.push_str("""
+        .version 7.0
+        .target sm_75
+        .address_size 64
+        .visible .entry increment(.param .u64 addr) {
+            .reg .u64 p;
+            .reg .u32 v;
+            ld.param.u64 p, [addr];
+            ld.global.u32 v, [p];
+            add.u32 v, v, 1;
+            st.global.u32 [p], v;
+            ret;
+        }
+        """)
+    code.push_str("\n\0")
+    let module = cuda.load(ctx, code.view_of())?
+    let entry = cuda.kernel(ctx, module, c"increment")?
+    cuda.dispatch_on(ctx, consumer, entry, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(data)])?
+    cuda.download_async(ctx, output, data)?
+    let result: Vec<u8> = Vec.filled(4, 0)
+    let dst = result.view_of_mut()
+    cuda.read_staged(ctx, output, mut dst)?
+    if result[0] != 2 || result[1] != 2 || result[2] != 3 || result[3] != 4 { fail .Transfer }
+    cuda.unpin(mut ctx, input)?
+    cuda.unpin(mut ctx, output)?
+    if !((try cuda.upload_async(ctx, data, input)) is .Err(.InvalidBuffer)) { fail .Lifetime }
+    cuda.free(mut ctx, data)?
+}
+
 priv fn benchmark(ctx: cuda.Context) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error } {
     let code = std.bytes.Bytes.new()
     code.push_str(".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry noop(.param .u64 x) { ret; }\n\0")
@@ -112,6 +153,7 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error,
             let ctx = cuda.open(0)?
             defer { let _ = cuda.close(move ctx) }
             check_buffers(mut ctx)?
+            check_streams(mut ctx)?
             benchmark(ctx)?
             check_projection(mut ctx, 1, 4, 64)?
             check_projection(mut ctx, 32, 8, 64)?
