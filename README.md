@@ -73,6 +73,17 @@ Replace the zero with a bias buffer address for biased projections.
 The caller owns shape and address validity. Synchronize before reusing
 the module's shared `params` storage.
 
+To check the generated kernel on a GPU, point the optional test at a local
+checkout of blood-incantation containing `pkg/ptx`.
+
+```sh
+sh tests/gpu.sh ../blood-incantation
+```
+
+This builds a temporary workspace, checks byte offsets and context ownership,
+then compares every output against a CPU dot product for 1, 32 and 33 rows,
+with and without bias.
+
 ## Related libraries
 
 | Project | Focus | Difference here |

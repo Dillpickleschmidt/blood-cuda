@@ -1,0 +1,88 @@
+namespace projection
+
+@derive(Copy)
+priv enum Failure { Mismatch, Lifetime, Transfer }
+
+priv fn values(count: u64, modulus: u64) -> Vec<f32> {
+    let result: Vec<f32> = Vec.with_capacity(count)
+    for i: u64 in 0..count {
+        result.push((i % modulus).to_f32() - 5.0)
+    }
+    result
+}
+
+// Small integers keep every dot product exactly representable in f32.
+priv fn check_projection(mut ctx: cuda.Context, rows: u64, inputs: u64, outputs: u64)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error, Failure } {
+    let plan = incantation.ptx.Projection.new(rows, inputs, outputs)?
+    let code = incantation.ptx.projection_ptx()
+    let module = cuda.load(ctx, code.view_of())?
+    let entry = cuda.kernel(ctx, module, c"project")?
+    let shape = cuda.Launch { grid_x: plan.grid_x, grid_y: plan.grid_y, block_x: plan.threads }
+
+    let input = values(plan.input_len, 11)
+    let weights = values(plan.weight_len, 13)
+    let biases = values(plan.bias_len, 17)
+    let x = cuda.allocate(mut ctx, plan.input_len * 4)?
+    let w = cuda.allocate(mut ctx, plan.weight_len * 4)?
+    let b = cuda.allocate(mut ctx, plan.bias_len * 4)?
+    let y = cuda.allocate(mut ctx, plan.output_len * 4)?
+    cuda.upload_f32(ctx, x, 0, input)?
+    cuda.upload_f32(ctx, w, 0, plan.pack(weights)?)?
+    cuda.upload_f32(ctx, b, 0, biases)?
+
+    for biased in [false, true] {
+        let bias = if biased { cuda.address(ctx, b)? } else { 0u64 }
+        let words = plan.params(cuda.address(ctx, x)?, cuda.address(ctx, w)?, bias, cuda.address(ctx, y)?)
+        cuda.write_global(ctx, module, c"params", words)?
+        cuda.launch(ctx, entry, shape, [])?
+        cuda.sync(ctx)?
+        let actual: Vec<f32> = Vec.filled(plan.output_len, 0.0)
+        let dst = actual.view_of_mut()
+        cuda.download_f32(ctx, y, 0, mut dst)?
+        for row: u64 in 0..rows {
+            for col: u64 in 0..outputs {
+                let expected: f32 = if biased { biases[col] } else { 0.0 }
+                for k: u64 in 0..inputs {
+                    expected += input[row * inputs + k] * weights[col * inputs + k]
+                }
+                if actual[row * outputs + col] != expected {
+                    std.sys.Stdio.eprintln("Mismatch at row $row, column $col")
+                    fail .Mismatch
+                }
+            }
+        }
+    }
+    for buffer in [x, w, b, y] { cuda.free(mut ctx, buffer)? }
+    std.sys.Stdio.eprintln("Passed rows=$rows inputs=$inputs outputs=$outputs with and without bias")
+}
+
+priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let buffer = cuda.allocate(mut ctx, 8)?
+    cuda.upload(ctx, buffer, 3, [12, 34, 56])?
+    let host: Vec<u8> = Vec.filled(3, 0)
+    let dst = host.view_of_mut()
+    cuda.download(ctx, buffer, 3, mut dst)?
+    if host[0] != 12 || host[1] != 34 || host[2] != 56 { fail .Transfer }
+    if !((try cuda.upload(ctx, buffer, 8, [1])) is .Err(.Bounds)) { fail .Transfer }
+    let nested = cuda.open(0)?
+    let wrong = try cuda.sync(ctx)
+    let foreign = try cuda.address(nested, buffer)
+    let status = cuda.close(move nested)
+    if status != 0 || !(wrong is .Err(.WrongContext)) || !(foreign is .Err(.InvalidBuffer)) { fail .Lifetime }
+    cuda.free(mut ctx, buffer)?
+    if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .Lifetime }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error, Failure } {
+    provide { std.Unsafe } {
+        provide { cuda.Driver } {
+            let ctx = cuda.open(0)?
+            defer { let _ = cuda.close(move ctx) }
+            check_buffers(mut ctx)?
+            check_projection(mut ctx, 1, 4, 64)?
+            check_projection(mut ctx, 32, 8, 64)?
+            check_projection(mut ctx, 33, 12, 128)?
+        }
+    }
+}
