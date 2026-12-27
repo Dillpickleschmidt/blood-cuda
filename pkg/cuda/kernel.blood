@@ -1,0 +1,82 @@
+namespace cuda
+
+@derive(Copy)
+pub struct Module { priv owner: u64, priv handle: u64 }
+
+@derive(Copy)
+pub struct Kernel { priv owner: u64, priv handle: u64 }
+
+@derive(Copy)
+pub struct Launch {
+    pub grid_x: u32
+    pub grid_y: u32 = 1
+    pub grid_z: u32 = 1
+    pub block_x: u32
+    pub block_y: u32 = 1
+    pub block_z: u32 = 1
+    pub shared_bytes: u32 = 0
+}
+
+priv fn validate_ptx(code: [u8]) fails { Error } {
+    if code.len() < 2 || code[code.len() - 1] != 0 { fail .BadPtx }
+    for i: u64 in 0..code.len() - 1 {
+        if code[i] == 0 { fail .BadPtx }
+    }
+}
+
+/// Pass a NUL-terminated PTX source. The module lives until close.
+pub fn load(ctx: Context, code: [u8]) -> Module needs { Driver } fails { Error } {
+    validate_ptx(code)?
+    let handle: u64 = 0
+    check(Driver.load(resolve(ctx, c"cuModuleLoadData")?, mut handle, code))?
+    Module { owner: ctx.owner, handle }
+}
+
+pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs { Driver } fails { Error } {
+    if ctx.owner != module.owner { fail .WrongContext }
+    let handle: u64 = 0
+    check(Driver.lookup(resolve(ctx, c"cuModuleGetFunction")?, mut handle, module.handle, name))?
+    Kernel { owner: ctx.owner, handle }
+}
+
+/// Replace a complete u64 global, including incantation.ptx's params[7].
+pub fn write_global(ctx: Context, module: Module, name: std.ffi.CStr, words: [u64]) needs { Driver } fails { Error } {
+    if ctx.owner != module.owner { fail .WrongContext }
+    let ptr: u64 = 0
+    let bytes: u64 = 0
+    check(Driver.global_data(resolve(ctx, c"cuModuleGetGlobal_v2")?, mut ptr, mut bytes, module.handle, name))?
+    if bytes == 0 || bytes % 8 != 0 || bytes / 8 != words.len() { fail .BadGlobal }
+    check(Driver.words(resolve(ctx, c"cuMemcpyHtoD_v2")?, ptr, words, bytes))?
+}
+
+priv fn validate(s: Launch) fails { Error } {
+    if s.grid_x == 0 || s.grid_x > 2147483647 || s.grid_y == 0 || s.grid_y > 65535 ||
+        s.grid_z == 0 || s.grid_z > 65535 || s.block_x == 0 || s.block_x > 1024 ||
+        s.block_y == 0 || s.block_y > 1024 || s.block_z == 0 || s.block_z > 64 ||
+        s.block_x * s.block_y * s.block_z > 1024 { fail .BadLaunch }
+}
+
+/// Submit on the default stream. The caller supplies the PTX parameter layout,
+/// including padding. Pass [] for a kernel with no formal parameters.
+pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Driver } fails { Error } {
+    if ctx.owner != entry.owner { fail .WrongContext }
+    validate(shape)?
+    if args.len() > 32764 { fail .BadLaunch }
+    let fp = resolve(ctx, c"cuLaunchKernel")?
+    if args.is_empty() {
+        // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
+        check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
+            shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, 0, 0, [0]))?
+        return
+    }
+    // CUDA's extra list points to both a size_t and a packed argument buffer.
+    // Their storage only needs to survive the call to cuLaunchKernel.
+    let base = Driver.host(8 + args.len())
+    if base == 0 { fail .HostAllocation }
+    defer Driver.release(base)
+    let _ = Driver.size(base, [args.len()], 8)
+    let _ = Driver.copy(base + 8, args, args.len())
+    let extra: Vec<u64> = [1, base + 8, 2, base, 0]
+    check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
+        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, 0, 0, extra))?
+}

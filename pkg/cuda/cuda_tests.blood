@@ -1,0 +1,25 @@
+namespace cuda
+
+test "byte bounds include the final element without wrapping" {
+    bounds(12, 4, 2, 4)?
+    bounds(12, 12, 0, 1)?
+    assert (try bounds(12, 13, 0, 1)) is .Err(.Bounds)
+    assert (try bounds(12, 5, 2, 4)) is .Err(.Bounds)
+    assert (try bounds(12, 0, 1u64 << 62, 4)) is .Err(.Bounds)
+}
+
+test "PTX has exactly one trailing NUL" {
+    validate_ptx([65, 0])?
+    assert (try validate_ptx([])) is .Err(.BadPtx)
+    assert (try validate_ptx([0])) is .Err(.BadPtx)
+    assert (try validate_ptx([65])) is .Err(.BadPtx)
+    assert (try validate_ptx([65, 0, 66, 0])) is .Err(.BadPtx)
+}
+
+test "grid and block limits" {
+    validate(Launch { grid_x: 1, block_x: 32, block_y: 32 })?
+    assert (try validate(Launch { grid_x: 0, block_x: 1 })) is .Err(.BadLaunch)
+    assert (try validate(Launch { grid_x: 1, grid_y: 65536, block_x: 1 })) is .Err(.BadLaunch)
+    assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 33 })) is .Err(.BadLaunch)
+    assert (try validate(Launch { grid_x: 1, block_x: 1, block_z: 65 })) is .Err(.BadLaunch)
+}
