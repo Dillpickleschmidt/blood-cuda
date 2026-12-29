@@ -1,0 +1,77 @@
+// Check interleaved batches, JIT callbacks, and caller-managed work areas.
+namespace interop
+
+priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, cufft.Error, std.sys.IoError, Failure } {
+    let load = std.sys.Fs.read("scale.fatbin")?
+    let store = std.sys.Fs.read("store.fatbin")?
+    let factor = cuda.allocate(mut ctx, 4)?
+    cuda.upload_f32(ctx, factor, 0, [3.0])?
+    let points = cuda.allocate(mut ctx, 128)?
+    let input: Vec<f32> = Vec.filled(32, 0.0)
+    input[0] = 2.0
+    input[3] = -1.0
+    input[8] = 1.0
+    cuda.upload_f32(ctx, points, 0, input)?
+    cuda.sync(ctx)?
+    let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved }
+    let callbacks = [
+        cufft.Callback { name: c"scale", kind: .Load, code: load.view_of(), info: .Some(factor) },
+        cufft.Callback { name: c"twice", kind: .Store, code: store.view_of() }
+    ]
+    cufft.with_plan(ctx, queue, spec, callbacks) { plan =>
+        let small = cuda.slice(points, 0, 120)?
+        let rejected = try {
+            cufft.forward(plan, small)?
+            false
+        } catch { cuda.Error.Bounds => true, _ => ? }
+        expect(rejected, "A transform needs a full batch of complex points")?
+        cufft.forward(plan, points)?
+    }?
+    let result: Vec<f32> = Vec.filled(32, 0.0)
+    let dst = result.view_of_mut()
+    cuda.download_f32(ctx, points, 0, mut dst)?
+    let real: Vec<f32> = [18.0, 12.0, 6.0, 12.0]
+    let imag: Vec<f32> = [0.0, -6.0, 0.0, 6.0]
+    for i in 0u64..8u64 {
+        let at = i * 4
+        expect(result[at] == real[i % 4] && result[at + 1] == imag[i % 4] &&
+            result[at + 2] == 0.0 && result[at + 3] == -6.0, "Wrong callback result at bin $i")?
+    }
+    cuda.free(mut ctx, points)?
+    cuda.free(mut ctx, factor)?
+}
+
+priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
+    let points = cuda.allocate(mut ctx, 240000)?
+    let small = cuda.slice(points, 0, 1)?
+    let spec = cufft.Spec { length: 30000, workspace: .Some(small) }
+    let required = try {
+        cufft.with_plan(ctx, queue, spec, []) { plan =>
+            expect(plan.work_bytes == 0, "A one-byte workspace must reject a larger plan")?
+        }?
+        0u64
+    } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
+    let work = cuda.allocate(mut ctx, std.num.max(required, 1))?
+    let input: Vec<f32> = Vec.filled(60000, 0.0)
+    input[0] = 1.0
+    cuda.upload_f32(ctx, points, 0, input)?
+    cuda.sync(ctx)?
+    let manual = cufft.Spec { length: 30000, workspace: .Some(work) }
+    cufft.with_plan(ctx, queue, manual, []) { plan =>
+        expect(plan.work_bytes == required, "The same plan must accept the reported workspace size")?
+        cufft.forward(plan, points)?
+        cufft.forward(plan, points)?
+    }?
+    let result: Vec<f32> = Vec.filled(60000, 0.0)
+    let dst = result.view_of_mut()
+    cuda.download_f32(ctx, points, 0, mut dst)?
+    expect(result[0] == 30000.0, "Two transforms must scale the impulse by its length")?
+    for i in 1u64..result.len() {
+        expect(result[i].abs() <= 0.01, "Unexpected impulse component at $i")?
+    }
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, points)?
+}

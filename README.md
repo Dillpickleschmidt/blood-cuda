@@ -1,6 +1,6 @@
 # blood-cuda
 
-Run PTX kernels from [Blood](https://github.com/anomalyco/blood) on Linux x86-64.
+Run PTX and nvcc fatbin kernels from [Blood](https://github.com/anomalyco/blood) on Linux x86-64.
 The `cuda` package loads the NVIDIA driver (`libcuda.so.1`) at runtime.
 You can build and test without a GPU or the CUDA Toolkit.
 
@@ -89,6 +89,7 @@ Run `blood run layout.main` on a GPU with both driver functions to
 
 - [Add CUDA to a Blood app](docs/usage.md) and manage contexts, buffers and kernel arguments.
 - [Coordinate streams](docs/streams.md) with pinned transfers and events.
+- [Use native code and cuFFT](docs/interop.md) with fatbins and scoped memory access.
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.
 - [Benchmark Qwen3-0.6B](tests/qwen/README.md) against Transformers.
 - [Compare related libraries](docs/usage.md#related-libraries).

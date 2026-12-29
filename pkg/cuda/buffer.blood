@@ -76,6 +76,11 @@ pub fn slice(buffer: Buffer, offset: u64, bytes: u64) -> Buffer fails { Error } 
 
 pub fn size(buffer: Buffer) -> u64 { buffer.capacity }
 
+pub fn overlaps(a: Buffer, b: Buffer) -> bool {
+    a.key == b.key && a.capacity > 0 && b.capacity > 0 &&
+        a.start < b.start + b.capacity && b.start < a.start + a.capacity
+}
+
 pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
     let ptr = address(ctx, dst)?
     if dst.capacity > 0 {
@@ -87,11 +92,9 @@ pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
 pub fn copy(ctx: Context, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
     let from = address(ctx, src)?
     let to = address(ctx, dst)?
-    bounds(dst.capacity, 0, src.capacity, 1)?
+    let prefix = slice(dst, 0, src.capacity)?
     if src.capacity == 0 { return }
-    if dst.key == src.key && dst.start < src.start + src.capacity && src.start < dst.start + src.capacity {
-        fail .Bounds
-    }
+    if overlaps(prefix, src) { fail .Bounds }
     check(Driver.transfer(resolve(ctx, ctx.api.memcpy_dto_d_v2)?, to, from, src.capacity))?
 }
 

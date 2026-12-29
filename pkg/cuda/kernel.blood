@@ -28,6 +28,23 @@ priv fn validate_ptx(code: [u8]) fails { Error } {
 /// Pass a NUL-terminated PTX source. The module lives until close.
 pub fn load(ctx: Context, code: [u8]) -> Module needs { Driver } fails { Error } {
     validate_ptx(code)?
+    load_module(ctx, code)?
+}
+
+/// Load a trusted nvcc --fatbin image. The driver takes no length argument.
+pub fn load_fatbin(ctx: Context, code: [u8]) -> Module needs { Driver } fails { Error } {
+    validate_fatbin(code)?
+    load_module(ctx, code)?
+}
+
+/// Check the nvcc version 1 header and payload length. Only use trusted images.
+pub fn validate_fatbin(code: [u8]) fails { Error } {
+    if code.len() <= 16 || std.bytes.load_u32_le(code, 0) != 0xba55ed50 ||
+        std.bytes.load_u16_le(code, 4) != 1 || std.bytes.load_u16_le(code, 6) != 16 ||
+        std.bytes.load_u64_le(code, 8) != code.len() - 16 { fail .BadFatbin }
+}
+
+priv fn load_module(ctx: Context, code: [u8]) -> Module needs { Driver } fails { Error } {
     let handle: u64 = 0
     check(Driver.load(resolve(ctx, ctx.api.module_load_data)?, mut handle, code))?
     Module { owner: ctx.owner, handle }

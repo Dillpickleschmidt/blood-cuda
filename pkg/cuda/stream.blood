@@ -84,3 +84,46 @@ pub fn download_async(ctx: Context, dst: Pinned, src: Buffer) needs { Driver } f
     bounds(src.capacity, 0, dst.bytes, 1)?
     check(Driver.transfer_async(resolve(ctx, ctx.api.download_async)?, staging(ctx, dst)?, address(ctx, src)?, dst.bytes, dst.queue.handle))?
 }
+
+/// Write exactly the supplied byte count before returning. Never retain the pointer.
+/// A failed or short write clears the allocation.
+@inline
+pub fn fill_pinned(mut ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
+    needs { Driver, std.Unsafe } fails { Error, E } {
+    let .Some(ptr) = ctx.buffers.remove(host.key) else { fail .InvalidBuffer }
+    defer ctx.buffers.insert(host.key, ptr)
+    finish(ctx, host.queue)?
+    errdefer { let _ = Driver.clear_host(ptr, 0, host.bytes) }
+    if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
+}
+
+pub linear struct NativeStream {
+    priv ctx: view Context
+    priv handle: u64
+}
+
+pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stream.handle }
+
+/// Check the allocation and the range before passing the pointer to native code.
+pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> u64
+    needs { std.Unsafe } fails { Error } {
+    if bytes == 0 || bytes > buffer.capacity { fail .Bounds }
+    address(stream.ctx, buffer)?
+}
+
+priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fails { Error } {
+    let NativeStream { ctx: _, handle } = stream
+    check(Driver.stream_sync(sync_stream, handle))?
+}
+
+/// Keep native work on this stream. Do not retain the handle or device pointers.
+/// The context borrow prevents frees until the stream finishes, including on failure.
+@inline
+pub fn with_native_stream(ctx: Context, queue: Stream, submit: NativeStream -> () fails E)
+    needs { Driver, std.Unsafe } fails { Error, E } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    let sync_stream = resolve(ctx, ctx.api.stream_sync)?
+    let stream = NativeStream { ctx, handle: queue.handle }
+    defer drain(move stream, sync_stream)?
+    submit(stream)?
+}

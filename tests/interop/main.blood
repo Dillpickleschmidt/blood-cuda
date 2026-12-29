@@ -1,0 +1,114 @@
+// Check direct native writes and asynchronous work on a nonblocking stream.
+namespace interop
+
+extern service Native {
+    fn read(fd: i32, ptr: u64, bytes: u64) -> i64 = "read";
+    fn set(ptr: u64, value: u32, count: u64, stream: u64) -> i32 = "cuMemsetD32Async";
+}
+
+@derive(Copy)
+priv enum Failure { Mismatch, Read, Expected }
+
+priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
+    if !ok {
+        std.sys.Stdio.eprintln(message)
+        fail .Mismatch
+    }
+}
+
+priv fn read_value(fd: std.os.Fd, ptr: u64, bytes: u64) -> u64 needs { Native } fails { Failure } {
+    let count = Native.read(fd.borrow().raw_fd(), ptr, bytes)
+    if count < 0 { fail .Read }
+    count.to_u64()
+}
+
+priv fn cleared(ctx: cuda.Context, host: cuda.Pinned) -> bool needs { cuda.Driver } fails { cuda.Error } {
+    let staged: Vec<u8> = Vec.filled(4, 1)
+    let dst = staged.view_of_mut()
+    cuda.read_staged(ctx, host, mut dst)?
+    std.bytes.load_u32_le(staged, 0) == 0
+}
+
+priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError, Failure } {
+    let code = std.sys.Fs.read("increment.fatbin")?
+    let truncated = try cuda.load_fatbin(ctx, code[0..code.len() - 1])
+    expect(truncated is .Err(.BadFatbin), "The loader accepted a truncated fatbin")?
+    let module = cuda.load_fatbin(ctx, code)?
+    let entry = cuda.kernel(ctx, module, c"increment")?
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let host = cuda.pin(mut ctx, queue, 4)?
+    let data = cuda.allocate(mut ctx, 8)?
+    let fd = std.sys.Fs.open("input.bin", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for i in 0u64..2u64 {
+        cuda.fill_pinned(mut ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+        let part = cuda.slice(data, i * 4, 4)?
+        cuda.upload_async(ctx, part, host)?
+        cuda.dispatch_on(ctx, queue, entry, shape, [.Device(part), .U32(2)])?
+    }
+    let interrupted = try {
+        cuda.fill_pinned(mut ctx, host) { _, _ => fail .Expected }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    expect(interrupted && cleared(ctx, host)?, "A writer error must propagate and clear the buffer")?
+    let short = try {
+        cuda.fill_pinned(mut ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+        false
+    } catch { cuda.Error.Bounds => true, _ => ? }
+    expect(short && cleared(ctx, host)?, "A short read must return Bounds and clear the buffer")?
+    let result: Vec<u8> = Vec.filled(8, 0)
+    let dst = result.view_of_mut()
+    cuda.download(ctx, data, 0, mut dst)?
+    expect(std.bytes.load_u32_le(result, 0) == 7 && std.bytes.load_u32_le(result, 4) == 11,
+        "The kernel must increment both words across reuse of the pinned buffer")?
+    cuda.unpin(mut ctx, host)?
+    let stale = try cuda.fill_pinned(mut ctx, host) { _, n => n }
+    expect(stale is .Err(.InvalidBuffer), "An unpinned buffer must reject writes")?
+    cuda.free(mut ctx, data)?
+}
+
+priv fn check_stream(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let data = cuda.allocate(mut ctx, 8)?
+    let failed = try {
+        cuda.with_native_stream(ctx, queue) { stream =>
+            expect((try stream.device(data, 9)) is .Err(.Bounds), "A native write cannot exceed the buffer")?
+            expect(stream.raw() != 0, "Native work must use the nondefault stream")?
+            expect(Native.set(stream.device(data, 8)?, 42, 2, stream.raw()) == 0, "cuMemsetD32Async failed")?
+            fail .Expected
+        }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    let result: Vec<u8> = Vec.filled(8, 0)
+    let dst = result.view_of_mut()
+    cuda.download(ctx, data, 0, mut dst)?
+    expect(failed && std.bytes.load_u32_le(result, 4) == 42, "Pending writes must finish on error")?
+    cuda.free(mut ctx, data)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        expect((try stream.device(data, 4)) is .Err(.InvalidBuffer), "The stream accepted a freed buffer")?
+    }?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure, std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { cuda.Driver, cufft.Library, Native } {
+            let ctx = cuda.open(0)?
+            defer { let _ = cuda.close(move ctx) }
+            let queue = cuda.stream(ctx)?
+            try {
+                check_transfer(mut ctx, queue)?
+                check_stream(mut ctx, queue)?
+                check_callbacks(mut ctx, queue)?
+                check_workspace(mut ctx, queue)?
+            } catch {
+                cufft.Error.Status(code) => {
+                    std.sys.Stdio.eprintln("cuFFT status $code")
+                    fail .Status(code)
+                },
+                _ => ?
+            }
+            std.sys.Stdio.eprintln("GPU interop checks passed")
+        }
+    }
+}

@@ -46,7 +46,7 @@ pub extern service Driver {
 }
 
 @derive(Copy, Eq)
-pub enum Error { NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadLaunch, BadGlobal, HostAllocation }
+pub enum Error { NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadFatbin, BadLaunch, BadGlobal, HostAllocation }
 
 priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Cuda(status) }
