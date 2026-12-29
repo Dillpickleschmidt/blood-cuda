@@ -1,23 +1,33 @@
+// Run greedy Qwen decoding, write validation logits, and time vocabulary GEMV.
 namespace qwen
+
+priv fn next_token(ctx: cuda.Context, m: Model, mut token_bytes: Vec<u8>) needs { cuda.Driver } fails { cuda.Error } {
+    let decoder = Decoder { ctx, ops: m.ops }
+    normalize(decoder, m.hidden, m.norm, m.normalized)?
+    project(decoder, m.normalized, m.embeddings, m.logits)?
+    cuda.dispatch(ctx, m.ops.argmax, grid(1, 32), [.Device(m.logits), .Device(m.token), .U32(VOCAB.to_u32())])?
+    let dst = token_bytes.view_of_mut()
+    cuda.download(ctx, m.token, 0, mut dst)?
+}
+
+priv fn prefill(ctx: cuda.Context, m: Model, prompt: [u64]) needs { cuda.Driver } fails { cuda.Error } {
+    if prompt.is_empty() || prompt.len() > CAPACITY - 31 { fail .Bounds }
+    for i: u64 in 0..prompt.len() {
+        forward(ctx, m, prompt[i], i)?
+    }
+}
 
 priv fn generate(ctx: cuda.Context, m: Model, prompt: [u64], run: u64)
     needs { cuda.Driver, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError } {
-    if prompt.is_empty() || prompt.len() > CAPACITY - 31 { fail .Bounds }
     let validate = run == 0
     let all_logits: Vec<u8> = []
     let tokens: Vec<u8> = []
     let token_bytes: Vec<u8> = Vec.filled(4, 0)
     let start = std.perf.now_ns()
     let first = start
-    for i: u64 in 0..prompt.len() {
-        forward(ctx, m, prompt[i], i)?
-    }
+    prefill(ctx, m, prompt)?
     for step: u64 in 0..32 {
-        normalize(ctx, m.ops, m.hidden, m.norm, m.normalized)?
-        project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
-        cuda.dispatch(ctx, m.ops.argmax, grid(1, 32), [.Device(m.logits), .Device(m.token), .U32(VOCAB.to_u32())])?
-        let dst = token_bytes.view_of_mut()
-        cuda.download(ctx, m.token, 0, mut dst)?
+        next_token(ctx, m, mut token_bytes)?
         if step == 0 { first = std.perf.now_ns() }
         tokens.append_copy(token_bytes)
         if validate {
@@ -61,12 +71,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, std.sys.Io
 
 // Time a single-token vocabulary projection with hot inputs and resident weights.
 priv fn time_gemv(ctx: cuda.Context, m: Model) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error } {
+    let decoder = Decoder { ctx, ops: m.ops }
     let start = cuda.event(ctx)?
     let end = cuda.event(ctx)?
     for _ in 0..3 {
         cuda.record(ctx, start)?
         for _ in 0..100 {
-            project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
+            project(decoder, m.normalized, m.embeddings, m.logits)?
         }
         cuda.record(ctx, end)?
         let ms = cuda.elapsed_ms(ctx, start, end)?

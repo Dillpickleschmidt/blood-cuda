@@ -19,7 +19,8 @@ pub fn allocate_typed<T: std.Copy>(mut ctx: Context, count: u64) -> DeviceView<T
 /// The caller specifies the stored type.
 pub fn device_view<T: std.Copy>(ctx: Context, buffer: Buffer) -> DeviceView<T> fails { Error } {
     let width = std.mem.size_of<T>()
-    if width == 0 || size(buffer) % width != 0 || address(ctx, buffer)? % std.mem.align_of<T>() != 0 { fail .Bounds }
+    if width == 0 || size(buffer) % width != 0 { fail .Bounds }
+    if address(ctx, buffer)? % std.mem.align_of<T>() != 0 { fail .Bounds }
     DeviceView<T> { buffer }
 }
 

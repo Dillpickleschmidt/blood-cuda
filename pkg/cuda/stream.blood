@@ -4,6 +4,15 @@ namespace cuda
 @derive(Copy)
 pub struct Stream { priv owner: u64, priv handle: u64, priv scope: u64 = 0 }
 
+@derive(Copy)
+pub struct Execution {
+    pub ctx: view Context
+    pub queue: Stream
+}
+
+/// Pair a context and stream. Each operation checks the stream before use.
+pub fn on(ctx: Context, queue: Stream) -> Execution { Execution { ctx, queue } }
+
 priv fn check_stream(ctx: Context, queue: Stream) fails { Error } {
     if queue.owner != ctx.owner { fail .WrongContext }
     if queue.scope != 0 && !ctx.scopes.contains(queue.scope) { fail .InvalidStream }
@@ -55,10 +64,10 @@ pub fn wait_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fail
     check(Driver.wait(resolve(ctx, ctx.api.wait)?, queue.handle, marker.handle, 0))?
 }
 
-pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    check_stream(ctx, queue)?
-    let data = pack(ctx, args)?
-    submit(ctx, entry, shape, data.view_of(), queue.handle)?
+pub fn dispatch_on(target: Execution, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    check_stream(target.ctx, target.queue)?
+    let data = pack(target.ctx, args)?
+    submit(target, entry, shape, data.view_of())?
 }
 
 /// A staging allocation belongs to one stream for its entire lifetime.

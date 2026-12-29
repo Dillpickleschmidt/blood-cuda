@@ -17,7 +17,7 @@ priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
     let doubles = cuda.device_view<f64>(ctx, raw)?
     data.upload_f32(ctx, [7.0, 8.0, 1.0, 0.0, 2.0, 0.0])?
     cuda.sync(ctx)?
-    cufft.with_plan(ctx, queue, cufft.Spec { length: 2 }, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length: 2 }, []) { plan =>
         let mismatch = try {
             cufft.forward_f64(plan, doubles)?
             false
@@ -32,7 +32,7 @@ priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
         "The unscaled FFT round trip must double only the two complex values in the slice")?
     doubles.upload_f64(ctx, [3.0, 0.0, 2.0, 0.0])?
     cuda.sync(ctx)?
-    cufft.with_plan(ctx, queue, cufft.Spec { length: 2, precision: .Double }, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length: 2, precision: .Double }, []) { plan =>
         cufft.forward_f64(plan, doubles)?
         cufft.inverse_f64(plan, doubles)?
     }?
@@ -51,34 +51,39 @@ priv fn leave(mode: Exit) fails { Failure } {
     if mode is .Failure { fail .Expected }
 }
 
+priv fn check_pinned(mut owner: cuda.Context, queue: cuda.Stream, data: cuda.DeviceView<u8>, mode: Exit)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let old_host: Option<cuda.Pinned> = .None
+    let interrupted = try {
+        cuda.with_pinned(mut owner, queue, 4) { mut current, host =>
+            old_host = .Some(host)
+            let release = try cuda.unpin(mut current, host)
+            expect(release is .Err(.InvalidBuffer), "Only the scope can release its pinned buffer")?
+            cuda.stage(current, host, [5, 0, 0, 0])?
+            cuda.upload_async(current, data.raw(), host)?
+            if mode is .Early { return }
+            leave(mode)?
+        }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    expect(interrupted == (mode is .Failure), "A pinned scope must preserve the callback error")?
+    let .Some(expired) = old_host else { fail .Mismatch }
+    let stale = try cuda.upload_async(owner, data.raw(), expired)
+    expect(stale is .Err(.InvalidBuffer), "The pinned handle must expire before the stream")?
+}
+
 priv fn check_scopes(mut ctx: cuda.Context, entry: cuda.BoundKernel, mode: Exit)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
     let data = cuda.allocate_typed<u8>(mut ctx, 4)?
     let shape = cuda.Launch { grid_x: 1, block_x: 1 }
     let old_queue: Option<cuda.Stream> = .None
-    let old_host: Option<cuda.Pinned> = .None
     let failed = try {
         cuda.with_stream(mut ctx) { mut owner, queue =>
             old_queue = .Some(queue)
             let manual = try cuda.pin(mut owner, queue, 4)
             expect(manual is .Err(.InvalidStream), "A manual pin must not outlive a scoped stream")?
-            let interrupted = try {
-                cuda.with_pinned(mut owner, queue, 4) { mut current, host =>
-                    old_host = .Some(host)
-                    let release = try cuda.unpin(mut current, host)
-                    expect(release is .Err(.InvalidBuffer), "Only the scope can release its pinned buffer")?
-                    cuda.stage(current, host, [5, 0, 0, 0])?
-                    cuda.upload_async(current, data.raw(), host)?
-                    if mode is .Early { return }
-                    leave(mode)?
-                }?
-                false
-            } catch { Failure.Expected => true, _ => ? }
-            expect(interrupted == (mode is .Failure), "A pinned scope must preserve the callback error")?
-            let .Some(expired) = old_host else { fail .Mismatch }
-            let stale = try cuda.upload_async(owner, data.raw(), expired)
-            expect(stale is .Err(.InvalidBuffer), "The pinned handle must expire before the stream")?
-            entry.dispatch_on(owner, queue, shape, [.Device(data.raw()), .U32(2)])?
+            check_pinned(mut owner, queue, data, mode)?
+            entry.dispatch_on(cuda.on(owner, queue), shape, [.Device(data.raw()), .U32(2)])?
             if mode is .Early { return }
             leave(mode)?
         }?
@@ -86,7 +91,7 @@ priv fn check_scopes(mut ctx: cuda.Context, entry: cuda.BoundKernel, mode: Exit)
     } catch { Failure.Expected => true, _ => ? }
     expect(failed == (mode is .Failure), "A stream scope must preserve the callback error")?
     let .Some(expired) = old_queue else { fail .Mismatch }
-    let stale = try entry.dispatch_on(ctx, expired, shape, [.Device(data.raw()), .U32(2)])
+    let stale = try entry.dispatch_on(cuda.on(ctx, expired), shape, [.Device(data.raw()), .U32(2)])
     expect(stale is .Err(.InvalidStream), "A copied stream handle must expire when its scope ends")?
     let result: [u8; 4] = [0; 4]
     data.download(ctx, mut result)?

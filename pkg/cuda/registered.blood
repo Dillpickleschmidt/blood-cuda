@@ -33,11 +33,13 @@ priv fn release(move host: Registered, sync_stream: u64, unregister: u64)
 
 /// Keep the writable range mapped and exclusive until unregistration succeeds.
 /// If cleanup returns RegistrationPending, do not access, free or unmap the range.
-pub fn with_registered(ctx: Context, queue: Stream, base: std.ffi.MutPtr<u8>, bytes: u64,
+pub fn with_registered(target: Execution, base: std.ffi.MutPtr<u8>, bytes: u64,
     body: Registered -> Result<(), Error>) needs { Driver, std.Unsafe } fails { Error } {
+    let Execution { ctx, queue } = target
     check_stream(ctx, queue)?
     let ptr = base.raw()
-    if ptr == 0 || bytes == 0 || bytes > std.u64.MAX - ptr { fail .Bounds }
+    if ptr == 0 || bytes == 0 { fail .Bounds }
+    if bytes > std.u64.MAX - ptr { fail .Bounds }
     let sync_stream = resolve(ctx, ctx.api.stream_sync)?
     let unregister = resolve(ctx, ctx.api.unregister_host)?
     check(Driver.register_host(resolve(ctx, ctx.api.register_host)?, ptr, bytes, 0))?

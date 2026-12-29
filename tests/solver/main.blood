@@ -50,11 +50,11 @@ priv fn right_hand_sides() -> Vec<f64> {
     move rhs
 }
 
-priv fn rejected(ctx: cuda.Context, queue: cuda.Stream, n: i32, matrix: cuda.Buffer, work: cuda.Buffer,
+priv fn rejected(target: cuda.Execution, input: cusolver.Matrix, work: cuda.Buffer,
     expected: cusolver.Error) -> bool needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cusolver.Error, Failure } {
     try {
-        cusolver.with_cholesky(ctx, queue, n, matrix, work) { _ =>
+        cusolver.with_cholesky(target, input, work) { _ =>
             expect(false, "An invalid matrix or layout must not expose a factor")?
         }?
         false
@@ -96,16 +96,17 @@ priv fn check_solve(mut ctx: cuda.Context, queue: cuda.Stream)
     cuda.upload_f64(ctx, matrix, 0, input)?
     cuda.upload_f64(ctx, rhs, 0, result)?
     cuda.sync(ctx)?
+    let system = cusolver.Matrix { order: N.to_i32(), data: matrix }
     let small = cuda.slice(matrix, 0, 0)?
     let bytes = try {
-        cusolver.with_cholesky(ctx, queue, N.to_i32(), matrix, small) { _ =>
+        cusolver.with_cholesky(cuda.on(ctx, queue), system, small) { _ =>
             expect(false, "The workspace must include the device status word")?
         }?
         0u64
     } catch { cusolver.Error.Workspace(required) => required, _ => ? }
     let scratch = cuda.allocate(mut ctx, std.num.max(bytes, 16 * N))?
     let work = cuda.slice(scratch, 0, bytes)?
-    cusolver.with_cholesky(ctx, queue, N.to_i32(), matrix, work) { factor =>
+    cusolver.with_cholesky(cuda.on(ctx, queue), system, work) { factor =>
         let last = cuda.slice(rhs, 32 * N, 16 * N)?
         check_rhs(factor, matrix, scratch, last)?
         cusolver.solve(factor, rhs, 2)?
@@ -122,16 +123,16 @@ priv fn check_solve(mut ctx: cuda.Context, queue: cuda.Stream)
         }
     }
     let shifted = cuda.slice(matrix, 8, 16 * N * N)?
-    expect(rejected(ctx, queue, N.to_i32(), shifted, work, .InvalidLayout)?,
+    expect(rejected(cuda.on(ctx, queue), cusolver.Matrix { order: N.to_i32(), data: shifted }, work, .InvalidLayout)?,
         "An eight-byte shift must break complex double alignment")?
-    expect(rejected(ctx, queue, N.to_i32(), matrix, matrix, .InvalidLayout)?,
+    expect(rejected(cuda.on(ctx, queue), system, matrix, .InvalidLayout)?,
         "The workspace must not overlap the matrix")?
-    expect(rejected(ctx, queue, 2147483647, matrix, work, .InvalidLayout)?,
+    expect(rejected(cuda.on(ctx, queue), cusolver.Matrix { order: 2147483647, data: matrix }, work, .InvalidLayout)?,
         "The matrix byte count must not overflow")?
     input[2 * (N + 1)] = 0.0
     cuda.upload_f64(ctx, matrix, 0, input)?
     cuda.sync(ctx)?
-    expect(rejected(ctx, queue, N.to_i32(), matrix, work, .NotPositiveDefinite(2))?,
+    expect(rejected(cuda.on(ctx, queue), system, work, .NotPositiveDefinite(2))?,
         "The second leading minor must fail at one-based pivot 2")?
     cuda.free(mut ctx, scratch)?
     cuda.free(mut ctx, rhs)?

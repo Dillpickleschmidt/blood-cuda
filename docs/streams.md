@@ -29,11 +29,10 @@ consumer work until the producer reaches that point. With the test's
 `increment` kernel loaded as `entry`, queue the launch and read the result.
 
 ```blood
-cuda.dispatch_on(ctx, consumer, entry, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(data)])?
+cuda.dispatch_on(cuda.on(ctx, consumer), entry, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(data)])?
 cuda.download_async(ctx, output, data)?
-let result: Vec<u8> = Vec.filled(4, 0)
-let dst = result.view_of_mut()
-cuda.read_staged(ctx, output, mut dst)?
+let result: [u8; 4] = [0; 4]
+cuda.read_staged(ctx, output, mut result)?
 ```
 
 The result is `[2, 2, 3, 4]`. The kernel increments the little-endian

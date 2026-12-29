@@ -1,7 +1,11 @@
+// Check buffer lifetimes, stream handoffs, typed launches, and projection results.
 namespace projection
 
 @derive(Copy)
-priv enum Failure { Mismatch, Lifetime, Transfer }
+priv enum Failure {
+    Mismatch, Upload, UploadBounds, PackedSize, PackedWord(u64), Context, Memory,
+    Copy, Overlap, FreeSlice, StaleSlice, DoubleFree, StreamResult, StalePin
+}
 
 priv fn values(count: u64, modulus: u64) -> Vec<f32> {
     let result: Vec<f32> = Vec.with_capacity(count)
@@ -9,6 +13,33 @@ priv fn values(count: u64, modulus: u64) -> Vec<f32> {
         result.push((i % modulus).to_f32() - 5.0)
     }
     result
+}
+
+priv fn dot(input: [f32], weights: [f32], bias: f32) -> f32 {
+    let sum = bias
+    for i in 0u64..input.len() { sum += input[i] * weights[i] }
+    sum
+}
+
+@derive(Copy)
+priv struct Reference { input: [f32], weights: [f32], biases: [f32] }
+
+priv fn check_output(actual: [f32], reference: Reference, inputs: u64, biased: bool)
+    needs { std.sys.Stdio } fails { Failure } {
+    let Reference { input, weights, biases } = reference
+    let outputs = biases.len()
+    for i in 0u64..actual.len() {
+        let row = i / outputs
+        let col = i % outputs
+        let x = row * inputs
+        let w = col * inputs
+        let expected = dot(input[x..x + inputs], weights[w..w + inputs],
+            if biased { biases[col] } else { 0.0 })
+        if actual[i] != expected {
+            std.sys.Stdio.eprintln("Mismatch at row $row, column $col")
+            fail .Mismatch
+        }
+    }
 }
 
 // Small integers keep every dot product exactly representable in f32.
@@ -31,6 +62,7 @@ priv fn check_projection(mut ctx: cuda.Context, rows: u64, inputs: u64, outputs:
     cuda.upload_f32(ctx, w, 0, plan.pack(weights)?)?
     cuda.upload_f32(ctx, b, 0, biases)?
 
+    let reference = Reference { input, weights, biases }
     for biased in [false, true] {
         let bias = if biased { cuda.address(ctx, b)? } else { 0u64 }
         let words = plan.params(cuda.address(ctx, x)?, cuda.address(ctx, w)?, bias, cuda.address(ctx, y)?)
@@ -40,54 +72,58 @@ priv fn check_projection(mut ctx: cuda.Context, rows: u64, inputs: u64, outputs:
         let actual: Vec<f32> = Vec.filled(plan.output_len, 0.0)
         let dst = actual.view_of_mut()
         cuda.download_f32(ctx, y, 0, mut dst)?
-        for row: u64 in 0..rows {
-            for col: u64 in 0..outputs {
-                let expected: f32 = if biased { biases[col] } else { 0.0 }
-                for k: u64 in 0..inputs {
-                    expected += input[row * inputs + k] * weights[col * inputs + k]
-                }
-                if actual[row * outputs + col] != expected {
-                    std.sys.Stdio.eprintln("Mismatch at row $row, column $col")
-                    fail .Mismatch
-                }
-            }
-        }
+        check_output(actual, reference, inputs, biased)?
     }
     for buffer in [x, w, b, y] { cuda.free(mut ctx, buffer)? }
     std.sys.Stdio.eprintln("Passed rows=$rows inputs=$inputs outputs=$outputs with and without bias")
 }
 
-priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error, Failure } {
-    let buffer = cuda.allocate(mut ctx, 8)?
+priv fn check_upload(ctx: cuda.Context, buffer: cuda.Buffer) needs { cuda.Driver } fails { cuda.Error, Failure } {
     cuda.upload(ctx, buffer, 3, [12, 34, 56])?
-    let host: Vec<u8> = Vec.filled(3, 0)
-    let dst = host.view_of_mut()
-    cuda.download(ctx, buffer, 3, mut dst)?
-    if host[0] != 12 || host[1] != 34 || host[2] != 56 { fail .Transfer }
-    if !((try cuda.upload(ctx, buffer, 8, [1])) is .Err(.Bounds)) { fail .Transfer }
+    let host: [u8; 3] = [0; 3]
+    cuda.download(ctx, buffer, 3, mut host)?
+    if !std.bytes.eq(host, [12, 34, 56]) { fail .Upload }
+    if !((try cuda.upload(ctx, buffer, 8, [1])) is .Err(.Bounds)) { fail .UploadBounds }
+}
+
+priv fn check_pack(ctx: cuda.Context, buffer: cuda.Buffer) fails { cuda.Error, Failure } {
     let args = cuda.pack(ctx, [.U32(7), .U64(9), .F32(1.0), .Device(buffer)])?
     let packed = args.view_of()
-    if packed.len() != 32 || packed[0] != 7 || packed[4] != 0 || packed[8] != 9 || packed[19] != 63 { fail .Transfer }
-    let info = cuda.memory(ctx)?
-    if info.available > info.total || info.total == 0 { fail .Transfer }
-    let part = cuda.slice(buffer, 3, 3)?
-    let prefix = cuda.slice(buffer, 0, 3)?
-    cuda.copy(ctx, prefix, part)?
-    cuda.zero(ctx, part)?
-    let bytes: Vec<u8> = Vec.filled(6, 0)
-    let view_bytes = bytes.view_of_mut()
-    cuda.download(ctx, buffer, 0, mut view_bytes)?
-    if bytes[0] != 12 || bytes[2] != 56 || bytes[3] != 0 || bytes[5] != 0 { fail .Transfer }
-    if !((try cuda.copy(ctx, part, part)) is .Err(.Bounds)) { fail .Transfer }
-    if !((try cuda.free(mut ctx, prefix)) is .Err(.InvalidBuffer)) { fail .Lifetime }
+    if packed.len() != 32 { fail .PackedSize }
+    let expected: [u64; 4] = [7, 9, 0x3f800000, cuda.address(ctx, buffer)?]
+    for i in 0u64..expected.len() {
+        if std.bytes.load_u64_le(packed, i * 8) != expected[i] { fail .PackedWord(i) }
+    }
+}
+
+priv fn check_context(ctx: cuda.Context, buffer: cuda.Buffer) needs { cuda.Driver } fails { cuda.Error, Failure } {
     let nested = cuda.open(0)?
     let wrong = try cuda.sync(ctx)
     let foreign = try cuda.address(nested, buffer)
     let status = cuda.close(move nested)
-    if status != 0 || !(wrong is .Err(.WrongContext)) || !(foreign is .Err(.InvalidBuffer)) { fail .Lifetime }
+    if status != 0 { fail .Context }
+    if !(wrong is .Err(.WrongContext)) || !(foreign is .Err(.InvalidBuffer)) { fail .Context }
+}
+
+priv fn check_buffers(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let buffer = cuda.allocate(mut ctx, 8)?
+    check_upload(ctx, buffer)?
+    check_pack(ctx, buffer)?
+    let info = cuda.memory(ctx)?
+    if info.available > info.total || info.total == 0 { fail .Memory }
+    let part = cuda.slice(buffer, 3, 3)?
+    let prefix = cuda.slice(buffer, 0, 3)?
+    cuda.copy(ctx, prefix, part)?
+    cuda.zero(ctx, part)?
+    let bytes: [u8; 6] = [0; 6]
+    cuda.download(ctx, buffer, 0, mut bytes)?
+    if !std.bytes.eq(bytes, [12, 34, 56, 0, 0, 0]) { fail .Copy }
+    if !((try cuda.copy(ctx, part, part)) is .Err(.Bounds)) { fail .Overlap }
+    if !((try cuda.free(mut ctx, prefix)) is .Err(.InvalidBuffer)) { fail .FreeSlice }
+    check_context(ctx, buffer)?
     cuda.free(mut ctx, buffer)?
-    if !((try cuda.address(ctx, part)) is .Err(.InvalidBuffer)) { fail .Lifetime }
-    if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .Lifetime }
+    if !((try cuda.address(ctx, part)) is .Err(.InvalidBuffer)) { fail .StaleSlice }
+    if !((try cuda.free(mut ctx, buffer)) is .Err(.InvalidBuffer)) { fail .DoubleFree }
 }
 
 priv fn check_streams(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error, Failure } {
@@ -97,10 +133,6 @@ priv fn check_streams(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     let input = cuda.pin(mut ctx, producer, 4)?
     let output = cuda.pin(mut ctx, consumer, 4)?
     let data = cuda.allocate(mut ctx, 4)?
-    cuda.stage(ctx, input, [1, 2, 3, 4])?
-    cuda.upload_async(ctx, data, input)?
-    cuda.record_on(ctx, producer, ready)?
-    cuda.wait_on(ctx, consumer, ready)?
     let code = std.bytes.Bytes.new()
     code.push_str("""
         .version 7.0
@@ -119,15 +151,18 @@ priv fn check_streams(mut ctx: cuda.Context) needs { cuda.Driver } fails { cuda.
     code.push_str("\n\0")
     let module = cuda.load(ctx, code.view_of())?
     let entry = cuda.kernel(ctx, module, c"increment")?
-    cuda.dispatch_on(ctx, consumer, entry, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(data)])?
+    cuda.stage(ctx, input, [1, 2, 3, 4])?
+    cuda.upload_async(ctx, data, input)?
+    cuda.record_on(ctx, producer, ready)?
+    cuda.wait_on(ctx, consumer, ready)?
+    cuda.dispatch_on(cuda.on(ctx, consumer), entry, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(data)])?
     cuda.download_async(ctx, output, data)?
-    let result: Vec<u8> = Vec.filled(4, 0)
-    let dst = result.view_of_mut()
-    cuda.read_staged(ctx, output, mut dst)?
-    if result[0] != 2 || result[1] != 2 || result[2] != 3 || result[3] != 4 { fail .Transfer }
+    let result: [u8; 4] = [0; 4]
+    cuda.read_staged(ctx, output, mut result)?
+    if !std.bytes.eq(result, [2, 2, 3, 4]) { fail .StreamResult }
     cuda.unpin(mut ctx, input)?
     cuda.unpin(mut ctx, output)?
-    if !((try cuda.upload_async(ctx, data, input)) is .Err(.InvalidBuffer)) { fail .Lifetime }
+    if !((try cuda.upload_async(ctx, data, input)) is .Err(.InvalidBuffer)) { fail .StalePin }
     cuda.free(mut ctx, data)?
 }
 

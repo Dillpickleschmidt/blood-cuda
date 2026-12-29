@@ -78,11 +78,7 @@ priv const PATIENT_JIT: i32 = 1
 priv const C2C: i32 = 0x29
 priv const Z2Z: i32 = 0x69
 
-priv fn make(stream: cuda.NativeStream, handle: i32, spec: Spec, callbacks: [Callback]) -> u64
-    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if spec.workspace is .Some(_) { check(Library.auto_allocate(handle, 0))? }
-    if callbacks.is_empty() { check(Library.property(handle, PATIENT_JIT, 1))? }
-    for cb in callbacks { attach(stream, handle, spec.precision, cb)? }
+priv fn plan_many(handle: i32, spec: Spec) -> u64 needs { Library } fails { Error } {
     let kind = if spec.precision is .Double { Z2Z } else { C2C }
     let n = spec.length
     let stride = if spec.layout is .Interleaved { spec.batch } else { 1i32 }
@@ -90,6 +86,15 @@ priv fn make(stream: cuda.NativeStream, handle: i32, spec: Spec, callbacks: [Cal
     let bytes = 0u64
     check(Library.make(handle, 1, [n], [n], stride, distance,
         [n], stride, distance, kind, spec.batch, mut bytes))?
+    bytes
+}
+
+priv fn make(stream: cuda.NativeStream, handle: i32, spec: Spec, callbacks: [Callback]) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if spec.workspace is .Some(_) { check(Library.auto_allocate(handle, 0))? }
+    if callbacks.is_empty() { check(Library.property(handle, PATIENT_JIT, 1))? }
+    for cb in callbacks { attach(stream, handle, spec.precision, cb)? }
+    let bytes = plan_many(handle, spec)?
     if spec.workspace is .Some(work) {
         if cuda.size(work) < bytes { fail .Workspace(bytes) }
         reject_overlap(work, callbacks)?
@@ -105,14 +110,14 @@ priv fn destroy(handle: i32) needs { Library } fails { Error } {
 }
 
 /// Reuse the plan inside the scope. Drain its stream before destruction.
-pub fn with_plan(ctx: cuda.Context, queue: cuda.Stream, spec: Spec, callbacks: [Callback],
+pub fn with_plan(target: cuda.Execution, spec: Spec, callbacks: [Callback],
     body: Plan -> () fails E) needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
     if spec.length <= 0 || spec.batch <= 0 { fail .InvalidLayout }
     let points = spec.length.to_u64() * spec.batch.to_u64()
     if points > 2147483647 { fail .InvalidLayout }
     let handle = -1i32
     defer destroy(handle)?
-    cuda.with_native_stream(ctx, queue) { stream =>
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
         check(Library.create(mut handle))?
         let work_bytes = make(stream, handle, spec, callbacks)?
         check(Library.stream(handle, stream.raw()))?

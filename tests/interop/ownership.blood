@@ -1,8 +1,12 @@
 // Check stream completion and the lifetime of views from linear allocations.
 namespace interop
 
-priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cuda.Stream, consumer: cuda.Stream)
+@derive(Copy)
+priv struct Streams { producer: cuda.Stream, consumer: cuda.Stream }
+
+priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, streams: Streams)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let Streams { producer, consumer } = streams
     let ready = cuda.event(ctx)?
     let shape = cuda.Launch { grid_x: 1, block_x: 1 }
     let host = cuda.pin(mut ctx, producer, 4)?
@@ -19,16 +23,16 @@ priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cu
         cuda.upload_async(ctx, data.raw(), host)?
         cuda.record_on(ctx, producer, ready)?
         cuda.wait_on(ctx, consumer, ready)?
-        entry.dispatch_on(ctx, consumer, shape, [.Device(data.raw()), .U32(2)])?
+        entry.dispatch_on(cuda.on(ctx, consumer), shape, [.Device(data.raw()), .U32(2)])?
         owner.finish(ctx)?
         data.download(ctx, mut result)?
         expect(result[0] == value + 2, "Reuse must wait for the consumer kernel after the event")?
     }
 }
 
-priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cuda.Stream,
-    consumer: cuda.Stream, mode: Exit)
+priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, streams: Streams, mode: Exit)
     needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let Streams { producer, consumer } = streams
     let host = cuda.pin(mut ctx, consumer, 4)?
     defer cuda.unpin(mut ctx, host)?
     let saved: Option<cuda.Buffer> = .None
@@ -37,7 +41,7 @@ priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: 
         try {
             cuda.upload_async(current, data.raw(), host)?
             let shape = cuda.Launch { grid_x: 1, block_x: 1 }
-            entry.dispatch_on(current, consumer, shape, [.Device(data.raw()), .U32(1)])?
+            entry.dispatch_on(cuda.on(current, consumer), shape, [.Device(data.raw()), .U32(1)])?
             if mode is .Early { return .Ok(()) }
             if mode is .Failure { let _ = data.slice(4, 1)? }
         }

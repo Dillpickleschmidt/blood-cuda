@@ -76,18 +76,21 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     cuda.write_global(ctx, module, c"marker", [cuda.address(ctx, marker)?])?
     let queue = cuda.stream(ctx)?
     if !((try add.dispatch(ctx, shape, [])) is .Err(.BadLaunch)) { fail .Count }
-    let wrong = try add.dispatch_on(ctx, queue, shape, [.F32(1.0), .Device(out), .U32(2)])
+    let wrong = try add.dispatch_on(cuda.on(ctx, queue), shape, [.F32(1.0), .Device(out), .U32(2)])
     if !(wrong is .Err(.BadLaunch)) { fail .Kind }
     let before = std.perf.heap_allocs()
     mark.dispatch(ctx, shape, [])?
     add.dispatch(ctx, shape, [.U32(2), .Device(out), .F32(0.5)])?
-    add.dispatch_on(ctx, queue, shape, [.U32(5), .Device(second), .F32(-1.5)])?
+    add.dispatch_on(cuda.on(ctx, queue), shape, [.U32(5), .Device(second), .F32(-1.5)])?
     if std.perf.heap_allocs() != before { fail .Allocation }
     cuda.sync(ctx)?
     let result: Vec<f32> = Vec.filled(3, 0.0)
     let dst = result.view_of_mut()
     cuda.download_f32(ctx, out, 0, mut dst)?
-    if result[0] != 2.5 || result[1] != 3.5 || result[2] != 1.0 { fail .Result }
+    let expected: [f32; 3] = [2.5, 3.5, 1.0]
+    for i in 0u64..expected.len() {
+        if result[i] != expected[i] { fail .Result }
+    }
     cuda.free(mut ctx, out)?
     let stale = try add.dispatch(ctx, shape, [.U32(2), .Device(second), .F32(0.5)])
     if !(stale is .Err(.InvalidBuffer)) { fail .Lifetime }

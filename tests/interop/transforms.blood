@@ -20,7 +20,7 @@ priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
         cufft.Callback { name: c"scale", kind: .Load, code: load.view_of(), info: .Some(factor) },
         cufft.Callback { name: c"twice", kind: .Store, code: store.view_of() }
     ]
-    cufft.with_plan(ctx, queue, spec, callbacks) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), spec, callbacks) { plan =>
         let small = cuda.slice(points, 0, 120)?
         let rejected = try {
             cufft.forward(plan, small)?
@@ -50,7 +50,7 @@ priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     let small = cuda.slice(points, 0, 1)?
     let spec = cufft.Spec { length: 30000, workspace: .Some(small) }
     let required = try {
-        cufft.with_plan(ctx, queue, spec, []) { plan =>
+        cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
             expect(plan.work_bytes == 0, "A one-byte workspace must reject a larger plan")?
         }?
         0u64
@@ -61,7 +61,7 @@ priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     cuda.upload_f32(ctx, points, 0, input)?
     cuda.sync(ctx)?
     let manual = cufft.Spec { length: 30000, workspace: .Some(work) }
-    cufft.with_plan(ctx, queue, manual, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), manual, []) { plan =>
         expect(plan.work_bytes == required, "The same plan must accept the reported workspace size")?
         expect(invalid_inverse(plan, work)?, "An inverse transform must not overwrite its workspace")?
         cufft.forward(plan, points)?
@@ -104,7 +104,7 @@ priv fn check_double_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
         cufft.Callback { name: c"twice64", kind: .Store, code: store.view_of() }
     ]
     let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved, precision: .Double }
-    cufft.with_plan(ctx, queue, spec, callbacks) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), spec, callbacks) { plan =>
         let small = cuda.slice(data, 0, 128)?
         let shifted = cuda.slice(data, 8, 256)?
         let short = try {
@@ -130,12 +130,16 @@ priv fn check_double_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
     cuda.free(mut ctx, data)?
 }
 
+priv fn double_batch(length: i32, layout: cufft.Layout) -> cufft.Spec {
+    cufft.Spec { length, layout, batch: 2, precision: .Double }
+}
+
 // A sample at length / 4 rotates by a quarter turn per bin. The sign selects the direction.
-priv fn check_double(mut ctx: cuda.Context, queue: cuda.Stream, length: i32, layout: cufft.Layout, inverse: bool)
+priv fn check_double(mut ctx: cuda.Context, queue: cuda.Stream, spec: cufft.Spec, inverse: bool)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
+    let length = spec.length
     let n = length.to_u64()
-    let step = if layout is .Interleaved { 4u64 } else { 2u64 }
-    let second = if layout is .Interleaved { 2u64 } else { n * 2 }
+    let (step, second) = if spec.layout is .Interleaved { (4u64, 2u64) } else { (2u64, n * 2) }
     let data = cuda.allocate(mut ctx, n * 32)?
     let samples: Vec<f64> = Vec.filled(n * 4, 0.0)
     let dc = 1.00000000003f64
@@ -145,8 +149,7 @@ priv fn check_double(mut ctx: cuda.Context, queue: cuda.Stream, length: i32, lay
     samples[second + 1] = -dc
     cuda.upload_f64(ctx, data, 0, samples)?
     cuda.sync(ctx)?
-    let spec = cufft.Spec { length, layout, batch: 2, precision: .Double }
-    cufft.with_plan(ctx, queue, spec, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
         if inverse { cufft.inverse(plan, data)? } else { cufft.forward(plan, data)? }
     }?
     let dst = samples.view_of_mut()

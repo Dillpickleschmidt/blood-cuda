@@ -47,3 +47,10 @@ reject privacy_violation '
 priv fn discard(move owner: cuda.Allocation<u8>) {
     let cuda.Allocation { .. } = move owner
 }'
+reject live_view '
+priv fn closed() needs { cuda.Driver } fails { cuda.Error } {
+    let ctx = cuda.open(0)?
+    let target = cuda.on(ctx, cuda.default_stream(ctx))
+    let _ = cuda.close(move ctx)
+    cuda.finish(target.ctx, target.queue)?
+}'

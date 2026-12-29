@@ -3,6 +3,7 @@
 The `cuda` package loads the driver at runtime. You can use it without
 the CUDA Toolkit. The two math packages are independent.
 Keep the same CUDA context current on the calling thread for each scope.
+Use `cuda.on(ctx, queue)` to pass the context and stream together.
 
 ## Load a CUDA C++ kernel
 
@@ -20,7 +21,7 @@ let code = std.sys.Fs.read("increment.fatbin")?
 let module = cuda.load_fatbin(ctx, code)?
 let entry = cuda.kernel(ctx, module, c"increment")?
 let shape = cuda.Launch { grid_x: 1, block_x: 1 }
-cuda.dispatch_on(ctx, queue, entry, shape, [.Device(data), .U32(2)])?
+cuda.dispatch_on(cuda.on(ctx, queue), entry, shape, [.Device(data), .U32(2)])?
 cuda.finish(ctx, queue)?
 ```
 
@@ -93,7 +94,7 @@ in bytes. This requires `std.Unsafe` and `cuda.Driver`. The caller owns
 the allocation. CUDA support depends on the device and the mapping.
 
 ```blood
-cuda.with_registered(ctx, queue, base, bytes) { host =>
+cuda.with_registered(cuda.on(ctx, queue), base, bytes) { host =>
     try host.upload(gpu)
 }?
 ```
@@ -151,7 +152,7 @@ NVRTC and nvcc versions. The tests use CUDA Toolkit 13.5.
 
 ```blood
 let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved }
-cufft.with_plan(ctx, queue, spec, []) { plan =>
+cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
     cufft.forward(plan, points)?
 }?
 ```
@@ -216,7 +217,8 @@ The factorization replaces it with the lower Cholesky factor. Treat
 the whole matrix as modified, even on a numerical failure.
 
 ```blood
-cusolver.with_cholesky(ctx, queue, n, matrix, work) { factor =>
+let system = cusolver.Matrix { order: n, data: matrix }
+cusolver.with_cholesky(cuda.on(ctx, queue), system, work) { factor =>
     cusolver.solve(factor, rhs, 2)?
     cusolver.solve(factor, more, 1)?
 }?

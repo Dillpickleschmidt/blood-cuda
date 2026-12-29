@@ -30,7 +30,7 @@ priv fn check_reuse(mut ctx: cuda.Context, queue: cuda.Stream)
     let write = Native.impulse()
     let read = Native.spectrum()
     let completed = 0u64
-    cufft.with_plan(ctx, queue, cufft.Spec { length }, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length }, []) { plan =>
         for iteration in 0u64..65u64 {
             let amplitude = 64 - iteration
             if amplitude == 0 {

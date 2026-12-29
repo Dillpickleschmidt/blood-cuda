@@ -33,33 +33,8 @@ priv fn cleared(ctx: cuda.Context, host: cuda.Pinned) -> bool needs { cuda.Drive
     std.bytes.load_u32_le(staged, 0) == 0
 }
 
-priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
-    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError, Failure } {
-    let code = std.sys.Fs.read("increment.fatbin")?
-    let truncated = try cuda.load_fatbin(ctx, code[0..code.len() - 1])
-    expect(truncated is .Err(.BadFatbin), "The loader accepted a truncated fatbin")?
-    let module = cuda.load_fatbin(ctx, code)?
-    let entry = cuda.kernel(ctx, module, c"increment")?
-    let bound = cuda.bind(ctx, entry, [.Device, .U32])?
-    let consumer = cuda.stream(ctx)?
-    check_owner(mut ctx, bound, queue, consumer)?
-    let exits: [Exit; 3] = [.Normal, .Early, .Failure]
-    for mode in exits {
-        check_context(ctx, mode)?
-        check_scopes(mut ctx, bound, mode)?
-        check_release(mut ctx, bound, queue, consumer, mode)?
-    }
-    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
-    let host = cuda.pin(mut ctx, queue, 4)?
-    let data = cuda.allocate(mut ctx, 8)?
-    let fd = std.sys.Fs.open("input.bin", .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    for i in 0u64..2u64 {
-        cuda.fill_pinned(ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
-        let part = cuda.slice(data, i * 4, 4)?
-        cuda.upload_async(ctx, part, host)?
-        cuda.dispatch_on(ctx, queue, entry, shape, [.Device(part), .U32(2)])?
-    }
+priv fn check_writer_errors(ctx: cuda.Context, host: cuda.Pinned, fd: std.os.Fd)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
     let interrupted = try {
         cuda.fill_pinned(ctx, host) { _, _ => fail .Expected }?
         false
@@ -70,6 +45,36 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
         false
     } catch { cuda.Error.Bounds => true, _ => ? }
     expect(short && cleared(ctx, host)?, "A short read must return Bounds and clear the buffer")?
+}
+
+priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError, Failure } {
+    let code = std.sys.Fs.read("increment.fatbin")?
+    let truncated = try cuda.load_fatbin(ctx, code[0..code.len() - 1])
+    expect(truncated is .Err(.BadFatbin), "The loader accepted a truncated fatbin")?
+    let module = cuda.load_fatbin(ctx, code)?
+    let entry = cuda.kernel(ctx, module, c"increment")?
+    let bound = cuda.bind(ctx, entry, [.Device, .U32])?
+    let streams = Streams { producer: queue, consumer: cuda.stream(ctx)? }
+    check_owner(mut ctx, bound, streams)?
+    let exits: [Exit; 3] = [.Normal, .Early, .Failure]
+    for mode in exits {
+        check_context(ctx, mode)?
+        check_scopes(mut ctx, bound, mode)?
+        check_release(mut ctx, bound, streams, mode)?
+    }
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let host = cuda.pin(mut ctx, queue, 4)?
+    let data = cuda.allocate(mut ctx, 8)?
+    let fd = std.sys.Fs.open("input.bin", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for i in 0u64..2u64 {
+        cuda.fill_pinned(ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+        let part = cuda.slice(data, i * 4, 4)?
+        cuda.upload_async(ctx, part, host)?
+        cuda.dispatch_on(cuda.on(ctx, queue), entry, shape, [.Device(part), .U32(2)])?
+    }
+    check_writer_errors(ctx, host, fd)?
     let result: Vec<u8> = Vec.filled(8, 0)
     let dst = result.view_of_mut()
     cuda.download(ctx, data, 0, mut dst)?
@@ -117,9 +122,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
                 check_callbacks(mut ctx, queue)?
                 check_workspace(mut ctx, queue)?
                 check_double_callbacks(mut ctx, queue)?
-                check_double(mut ctx, queue, 8192, .Interleaved, true)?
-                check_double(mut ctx, queue, 30000, .Contiguous, false)?
-                check_double(mut ctx, queue, 45000, .Contiguous, false)?
+                check_double(mut ctx, queue, double_batch(8192, .Interleaved), true)?
+                check_double(mut ctx, queue, double_batch(30000, .Contiguous), false)?
+                check_double(mut ctx, queue, double_batch(45000, .Contiguous), false)?
             } catch {
                 cufft.Error.Status(code) => {
                     std.sys.Stdio.eprintln("cuFFT status $code")

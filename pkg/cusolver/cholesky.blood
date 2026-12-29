@@ -19,6 +19,13 @@ pub enum Error { Status(i32), InvalidLayout, Workspace(u64), NotPositiveDefinite
 priv const LOWER: i32 = 0
 priv const COMPLEX_BYTES: u64 = 16
 
+/// A square column-major complex f64 matrix. Align the buffer to 16 bytes.
+@derive(Copy)
+pub struct Matrix {
+    pub order: i32
+    pub data: cuda.Buffer
+}
+
 pub struct Factor {
     priv stream: view cuda.NativeStream
     priv handle: u64
@@ -58,14 +65,15 @@ priv fn read_info(factor: Factor) -> i32 needs { cuda.Driver } fails { cuda.Erro
 
 /// Overwrite the lower triangle of a column-major complex f64 matrix with L.
 /// Use the factor only in the callback. Reserve the matrix and workspace until it returns.
-pub fn with_cholesky(ctx: cuda.Context, queue: cuda.Stream, n: i32, data: cuda.Buffer,
+pub fn with_cholesky(target: cuda.Execution, input: Matrix,
     workspace: cuda.Buffer, body: Factor -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let matrix = matrix_range(data, n, n)?
+    let n = input.order
+    let matrix = matrix_range(input.data, n, n)?
     if cuda.overlaps(matrix, workspace) { fail .InvalidLayout }
     let handle = 0u64
     defer destroy(handle)?
-    cuda.with_native_stream(ctx, queue) { stream =>
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
         let a = pointer(stream, matrix)?
         check(Library.create(mut handle))?
         check(Library.stream(handle, stream.raw()))?

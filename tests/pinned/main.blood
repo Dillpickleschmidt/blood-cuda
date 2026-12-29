@@ -75,7 +75,7 @@ priv fn transfer(ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffer, base: 
     needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
     let small = cuda.slice(gpu, 0, BYTES - 1)?
     let failed = try {
-        cuda.with_registered(ctx, queue, base, BYTES) { host =>
+        cuda.with_registered(cuda.on(ctx, queue), base, BYTES) { host =>
             try {
                 host.download(gpu)?
                 host.upload(small)?
@@ -86,7 +86,7 @@ priv fn transfer(ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffer, base: 
     expect(failed, "A short device buffer must fail after the pending download")?
     cuda.zero(ctx, gpu)?
     cuda.sync(ctx)?
-    cuda.with_registered(ctx, queue, base, BYTES) { host => try host.upload(gpu) }?
+    cuda.with_registered(cuda.on(ctx, queue), base, BYTES) { host => try host.upload(gpu) }?
 }
 
 priv fn check_mapping(mut ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffer)
