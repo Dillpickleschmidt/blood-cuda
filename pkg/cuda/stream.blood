@@ -99,10 +99,10 @@ pub fn fill_pinned(mut ctx: Context, host: Pinned, write: (u64, u64) -> u64 fail
 
 pub linear struct NativeStream {
     priv ctx: view Context
-    priv handle: u64
+    priv queue: Stream
 }
 
-pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stream.handle }
+pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stream.queue.handle }
 
 /// Check the allocation and the range before passing the pointer to native code.
 pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> u64
@@ -111,9 +111,16 @@ pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> 
     address(stream.ctx, buffer)?
 }
 
+/// Wait for native work before reading its result on the host.
+pub fn NativeStream.download(stream: NativeStream, buffer: Buffer, offset: u64, mut dst: [u8])
+    needs { Driver } fails { Error } {
+    finish(stream.ctx, stream.queue)?
+    download(stream.ctx, buffer, offset, mut dst)?
+}
+
 priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fails { Error } {
-    let NativeStream { ctx: _, handle } = stream
-    check(Driver.stream_sync(sync_stream, handle))?
+    let NativeStream { ctx: _, queue } = stream
+    check(Driver.stream_sync(sync_stream, queue.handle))?
 }
 
 /// Keep native work on this stream. Do not retain the handle or device pointers.
@@ -123,7 +130,7 @@ pub fn with_native_stream(ctx: Context, queue: Stream, submit: NativeStream -> (
     needs { Driver, std.Unsafe } fails { Error, E } {
     if queue.owner != ctx.owner { fail .WrongContext }
     let sync_stream = resolve(ctx, ctx.api.stream_sync)?
-    let stream = NativeStream { ctx, handle: queue.handle }
+    let stream = NativeStream { ctx, queue }
     defer drain(move stream, sync_stream)?
     submit(stream)?
 }

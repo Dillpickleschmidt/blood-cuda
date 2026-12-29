@@ -1,0 +1,101 @@
+// Factor complex Hermitian positive-definite matrices and solve with the lower factor.
+namespace cusolver
+
+pub extern service Library {
+    priv fn create(mut handle: u64) -> i32 = "cusolverDnCreate";
+    priv fn destroy(handle: u64) -> i32 = "cusolverDnDestroy";
+    priv fn stream(handle: u64, queue: u64) -> i32 = "cusolverDnSetStream";
+    priv fn size(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
+        mut count: i32) -> i32 = "cusolverDnZpotrf_bufferSize";
+    priv fn factor(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
+        work: u64, count: i32, info: u64) -> i32 = "cusolverDnZpotrf";
+    priv fn solve(handle: u64, fill: i32, n: i32, columns: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnZpotrs";
+}
+
+@derive(Copy, Eq)
+pub enum Error { Status(i32), InvalidLayout, Workspace(u64), NotPositiveDefinite(i32), Info(i32) }
+
+priv const LOWER: i32 = 0
+priv const COMPLEX_BYTES: u64 = 16
+
+pub struct Factor {
+    priv stream: view cuda.NativeStream
+    priv handle: u64
+    priv n: i32
+    priv matrix: cuda.Buffer
+    priv workspace: cuda.Buffer
+    priv info: cuda.Buffer
+}
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail .Status(status) }
+}
+
+priv fn destroy(handle: u64) needs { Library } fails { Error } {
+    if handle != 0 { check(Library.destroy(handle))? }
+}
+
+priv fn matrix_range(data: cuda.Buffer, rows: i32, columns: i32) -> cuda.Buffer fails { cuda.Error, Error } {
+    if rows <= 0 || columns <= 0 { fail .InvalidLayout }
+    let count = rows.to_u64() * columns.to_u64()
+    if count > std.u64.MAX / COMPLEX_BYTES { fail .InvalidLayout }
+    cuda.slice(data, 0, count * COMPLEX_BYTES)?
+}
+
+priv fn pointer(stream: cuda.NativeStream, data: cuda.Buffer) -> u64
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let ptr = stream.device(data, cuda.size(data))?
+    if ptr % COMPLEX_BYTES != 0 { fail .InvalidLayout }
+    ptr
+}
+
+priv fn read_info(factor: Factor) -> i32 needs { cuda.Driver } fails { cuda.Error } {
+    let bytes: [u8; 4] = [0, 0, 0, 0]
+    factor.stream.download(factor.info, 0, mut bytes)?
+    std.bytes.load_i32_le(bytes, 0)
+}
+
+/// Overwrite the lower triangle of a column-major complex f64 matrix with L.
+/// Use the factor only in the callback. Reserve the matrix and workspace until it returns.
+pub fn with_cholesky(ctx: cuda.Context, queue: cuda.Stream, n: i32, data: cuda.Buffer,
+    workspace: cuda.Buffer, body: Factor -> () fails E)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let matrix = matrix_range(data, n, n)?
+    if cuda.overlaps(matrix, workspace) { fail .InvalidLayout }
+    let handle = 0u64
+    defer destroy(handle)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let a = pointer(stream, matrix)?
+        check(Library.create(mut handle))?
+        check(Library.stream(handle, stream.raw()))?
+        let count = 0i32
+        check(Library.size(handle, LOWER, n, a, n, mut count))?
+        if count < 0 { fail .InvalidLayout }
+        // cuSOLVER reports complex elements. Keep devInfo after the work area.
+        let bytes = count.to_u64() * COMPLEX_BYTES
+        if cuda.size(workspace) < bytes + 4 { fail .Workspace(bytes + 4) }
+        let work = pointer(stream, workspace)?
+        let info = cuda.slice(workspace, bytes, 4)?
+        let factor = Factor { stream, handle, n, matrix, workspace, info }
+        check(Library.factor(handle, LOWER, n, a, n, work, count, work + bytes))?
+        let result = read_info(factor)?
+        if result > 0 { fail .NotPositiveDefinite(result) }
+        if result < 0 { fail .Info(result) }
+        body(factor)?
+    }?
+}
+
+/// Replace each column of the right-hand side with its solution. Wait for solver status.
+pub fn solve(factor: Factor, data: cuda.Buffer, columns: i32)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let n = factor.n
+    let rhs = matrix_range(data, n, columns)?
+    if cuda.overlaps(rhs, factor.matrix) || cuda.overlaps(rhs, factor.workspace) { fail .InvalidLayout }
+    let a = pointer(factor.stream, factor.matrix)?
+    let b = pointer(factor.stream, rhs)?
+    let info = factor.stream.device(factor.info, 4)?
+    check(Library.solve(factor.handle, LOWER, n, columns, a, n, b, n, info))?
+    let result = read_info(factor)?
+    if result != 0 { fail .Info(result) }
+}

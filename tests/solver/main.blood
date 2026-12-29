@@ -1,0 +1,151 @@
+// Solve three complex systems with one Cholesky factor on a nonblocking stream.
+namespace solver
+
+@derive(Copy)
+priv enum Failure { Mismatch }
+
+priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
+    if !ok {
+        std.sys.Stdio.eprintln(message)
+        fail .Mismatch
+    }
+}
+
+priv const N: u64 = 127
+
+// Only the lower triangle is input. The first subdiagonal is 1 + i.
+priv fn coefficients() -> Vec<f64> {
+    let a: Vec<f64> = Vec.filled(2 * N * N, 0.0)
+    for i in 0u64..N {
+        let at = 2 * i * (N + 1)
+        a[at] = 4.0
+        if i + 1 < N {
+            a[at + 2] = 1.0
+            a[at + 3] = 1.0
+        }
+    }
+    move a
+}
+
+// Multiply the tridiagonal matrix by x[row] = row + 1 + c*i.
+priv fn right_hand_sides() -> Vec<f64> {
+    let rhs: Vec<f64> = Vec.filled(6 * N, 0.0)
+    for col in 0u64..3u64 {
+        let c = col.to_f64() - 0.5
+        for row in 0u64..N {
+            let at = 2 * (col * N + row)
+            let x = row.to_f64() + 1.0
+            if row == 0 {
+                rhs[at] = 6.0 + c
+                rhs[at + 1] = 5.0 * c - 2.0
+            } else if row == N - 1 {
+                rhs[at] = 5.0 * x - 1.0 - c
+                rhs[at + 1] = 5.0 * c + x - 1.0
+            } else {
+                rhs[at] = 6.0 * x
+                rhs[at + 1] = 6.0 * c - 2.0
+            }
+        }
+    }
+    move rhs
+}
+
+priv fn rejected(ctx: cuda.Context, queue: cuda.Stream, n: i32, matrix: cuda.Buffer, work: cuda.Buffer,
+    expected: cusolver.Error) -> bool needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    try {
+        cusolver.with_cholesky(ctx, queue, n, matrix, work) { _ =>
+            expect(false, "An invalid matrix or layout must not expose a factor")?
+        }?
+        false
+    } catch {
+        cusolver.Error.InvalidLayout => expected is .InvalidLayout,
+        cusolver.Error.NotPositiveDefinite(pivot) => expected == cusolver.Error.NotPositiveDefinite(pivot),
+        _ => ?
+    }
+}
+
+priv fn invalid_rhs(factor: cusolver.Factor, data: cuda.Buffer, columns: i32) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try {
+        cusolver.solve(factor, data, columns)?
+        false
+    } catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+priv fn check_rhs(factor: cusolver.Factor, matrix: cuda.Buffer, work: cuda.Buffer, last: cuda.Buffer)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let short = try {
+        cusolver.solve(factor, last, 2)?
+        false
+    } catch { cuda.Error.Bounds => true, _ => ? }
+    expect(short, "Two columns need more than one column of storage")?
+    expect(invalid_rhs(factor, last, 0)?, "A solve needs at least one column")?
+    expect(invalid_rhs(factor, matrix, 1)?, "A solve must not overwrite its factor")?
+    expect(invalid_rhs(factor, work, 1)?, "A solve must not overwrite its workspace")?
+}
+
+priv fn check_solve(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let matrix = cuda.allocate(mut ctx, 16 * N * N + 8)?
+    let rhs = cuda.allocate(mut ctx, 48 * N)?
+    let input = coefficients()
+    let result = right_hand_sides()
+    cuda.upload_f64(ctx, matrix, 0, input)?
+    cuda.upload_f64(ctx, rhs, 0, result)?
+    cuda.sync(ctx)?
+    let small = cuda.slice(matrix, 0, 0)?
+    let bytes = try {
+        cusolver.with_cholesky(ctx, queue, N.to_i32(), matrix, small) { _ =>
+            expect(false, "The workspace must include the device status word")?
+        }?
+        0u64
+    } catch { cusolver.Error.Workspace(required) => required, _ => ? }
+    let scratch = cuda.allocate(mut ctx, std.num.max(bytes, 16 * N))?
+    let work = cuda.slice(scratch, 0, bytes)?
+    cusolver.with_cholesky(ctx, queue, N.to_i32(), matrix, work) { factor =>
+        let last = cuda.slice(rhs, 32 * N, 16 * N)?
+        check_rhs(factor, matrix, scratch, last)?
+        cusolver.solve(factor, rhs, 2)?
+        cusolver.solve(factor, last, 1)?
+    }?
+    let dst = result.view_of_mut()
+    cuda.download_f64(ctx, rhs, 0, mut dst)?
+    for col in 0u64..3u64 {
+        for row in 0u64..N {
+            let at = 2 * (col * N + row)
+            expect((result[at] - row.to_f64() - 1.0).abs() < 1e-12 &&
+                (result[at + 1] - col.to_f64() + 0.5).abs() < 1e-12,
+                "The shared factor must recover the complex solution at row $row, column $col")?
+        }
+    }
+    let shifted = cuda.slice(matrix, 8, 16 * N * N)?
+    expect(rejected(ctx, queue, N.to_i32(), shifted, work, .InvalidLayout)?,
+        "An eight-byte shift must break complex double alignment")?
+    expect(rejected(ctx, queue, N.to_i32(), matrix, matrix, .InvalidLayout)?,
+        "The workspace must not overlap the matrix")?
+    expect(rejected(ctx, queue, 2147483647, matrix, work, .InvalidLayout)?,
+        "The matrix byte count must not overflow")?
+    input[2 * (N + 1)] = 0.0
+    cuda.upload_f64(ctx, matrix, 0, input)?
+    cuda.sync(ctx)?
+    expect(rejected(ctx, queue, N.to_i32(), matrix, work, .NotPositiveDefinite(2))?,
+        "The second leading minor must fail at one-based pivot 2")?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, rhs)?
+    cuda.free(mut ctx, matrix)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cusolver.Error, Failure } {
+    provide { std.Unsafe } {
+        provide { cuda.Driver, cusolver.Library } {
+            let ctx = cuda.open(0)?
+            defer { let _ = cuda.close(move ctx) }
+            let queue = cuda.stream(ctx)?
+            check_solve(mut ctx, queue)?
+            std.sys.Stdio.eprintln("GPU Cholesky checks passed")
+        }
+    }
+}

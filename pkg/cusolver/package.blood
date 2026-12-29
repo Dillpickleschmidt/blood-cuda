@@ -1,0 +1,11 @@
+Package {
+    name: "cusolver"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["cusolverDnCreate", "cusolverDnDestroy", "cusolverDnSetStream",
+            "cusolverDnZpotrf_bufferSize", "cusolverDnZpotrf", "cusolverDnZpotrs"]
+        linux: Link { libs: ["cusolver"] }
+    }
+}

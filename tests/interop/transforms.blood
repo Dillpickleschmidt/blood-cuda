@@ -37,7 +37,8 @@ priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
     for i in 0u64..8u64 {
         let at = i * 4
         expect(result[at] == real[i % 4] && result[at + 1] == imag[i % 4] &&
-            result[at + 2] == 0.0 && result[at + 3] == -6.0, "Wrong callback result at bin $i")?
+            result[at + 2] == 0.0 && result[at + 3] == -6.0,
+            "Both forward transforms must scale by six at bin $i")?
     }
     cuda.free(mut ctx, points)?
     cuda.free(mut ctx, factor)?
@@ -54,24 +55,111 @@ priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
         }?
         0u64
     } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
-    let work = cuda.allocate(mut ctx, std.num.max(required, 1))?
+    let work = cuda.allocate(mut ctx, std.num.max(required, 240000))?
     let input: Vec<f32> = Vec.filled(60000, 0.0)
-    input[0] = 1.0
+    input[3] = 1.0
     cuda.upload_f32(ctx, points, 0, input)?
     cuda.sync(ctx)?
     let manual = cufft.Spec { length: 30000, workspace: .Some(work) }
     cufft.with_plan(ctx, queue, manual, []) { plan =>
         expect(plan.work_bytes == required, "The same plan must accept the reported workspace size")?
+        expect(invalid_inverse(plan, work)?, "An inverse transform must not overwrite its workspace")?
         cufft.forward(plan, points)?
-        cufft.forward(plan, points)?
+        cufft.inverse(plan, points)?
     }?
     let result: Vec<f32> = Vec.filled(60000, 0.0)
     let dst = result.view_of_mut()
     cuda.download_f32(ctx, points, 0, mut dst)?
-    expect(result[0] == 30000.0, "Two transforms must scale the impulse by its length")?
-    for i in 1u64..result.len() {
-        expect(result[i].abs() <= 0.01, "Unexpected impulse component at $i")?
+    for i in 0u64..result.len() {
+        let expected = if i == 3 { 30000.0f32 } else { 0.0f32 }
+        expect((result[i] - expected).abs() <= 0.01, "The inverse must return the scaled impulse at component $i")?
     }
     cuda.free(mut ctx, work)?
     cuda.free(mut ctx, points)?
+}
+
+priv fn invalid_inverse(plan: cufft.Plan, data: cuda.Buffer) -> bool
+    needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
+    try {
+        cufft.inverse(plan, data)?
+        false
+    } catch { cufft.Error.InvalidLayout => true, _ => ? }
+}
+
+priv fn check_double_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, cufft.Error, std.sys.IoError, Failure } {
+    let load = std.sys.Fs.read("scale.fatbin")?
+    let store = std.sys.Fs.read("store.fatbin")?
+    let data = cuda.allocate(mut ctx, 288)?
+    let scale = cuda.slice(data, 272, 8)?
+    let input: Vec<f64> = Vec.filled(36, 0.0)
+    input[8] = 1.0
+    input[3] = 0.5
+    input[34] = 3.0
+    cuda.upload_f64(ctx, data, 0, input)?
+    cuda.sync(ctx)?
+    let callbacks = [
+        cufft.Callback { name: c"scale64", kind: .Load, code: load.view_of(), info: .Some(scale) },
+        cufft.Callback { name: c"twice64", kind: .Store, code: store.view_of() }
+    ]
+    let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved, precision: .Double }
+    cufft.with_plan(ctx, queue, spec, callbacks) { plan =>
+        let small = cuda.slice(data, 0, 128)?
+        let shifted = cuda.slice(data, 8, 256)?
+        let short = try {
+            cufft.inverse(plan, small)?
+            false
+        } catch { cuda.Error.Bounds => true, _ => ? }
+        expect(short, "A single-precision buffer cannot hold a double-precision batch")?
+        expect(invalid_inverse(plan, shifted)?, "Double-precision samples need 16-byte alignment")?
+        let overlap = cuda.slice(data, 32, 256)?
+        expect(invalid_inverse(plan, overlap)?, "The second transform must not overwrite callback data")?
+        cufft.inverse(plan, data)?
+    }?
+    let result = input.view_of_mut()
+    cuda.download_f64(ctx, data, 0, mut result)?
+    let real: Vec<f64> = [6.0, 0.0, -6.0, 0.0]
+    let imag: Vec<f64> = [0.0, 6.0, 0.0, -6.0]
+    for i in 0u64..8u64 {
+        let at = i * 4
+        expect(input[at] == real[i % 4] && input[at + 1] == imag[i % 4] &&
+            input[at + 2] == 0.0 && input[at + 3] == 3.0,
+            "Both double inverse transforms must scale by six at bin $i")?
+    }
+    cuda.free(mut ctx, data)?
+}
+
+// A sample at length / 4 rotates by a quarter turn per bin. The sign selects the direction.
+priv fn check_double(mut ctx: cuda.Context, queue: cuda.Stream, length: i32, layout: cufft.Layout, inverse: bool)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
+    let n = length.to_u64()
+    let step = if layout is .Interleaved { 4u64 } else { 2u64 }
+    let second = if layout is .Interleaved { 2u64 } else { n * 2 }
+    let data = cuda.allocate(mut ctx, n * 32)?
+    let samples: Vec<f64> = Vec.filled(n * 4, 0.0)
+    let dc = 1.00000000003f64
+    samples[0] = dc
+    samples[n / 4 * step] = 2.0
+    samples[n / 4 * step + 1] = 1.0
+    samples[second + 1] = -dc
+    cuda.upload_f64(ctx, data, 0, samples)?
+    cuda.sync(ctx)?
+    let spec = cufft.Spec { length, layout, batch: 2, precision: .Double }
+    cufft.with_plan(ctx, queue, spec, []) { plan =>
+        if inverse { cufft.inverse(plan, data)? } else { cufft.forward(plan, data)? }
+    }?
+    let dst = samples.view_of_mut()
+    cuda.download_f64(ctx, data, 0, mut dst)?
+    let real: Vec<f64> = [2.0, -1.0, -2.0, 1.0]
+    let imag: Vec<f64> = [1.0, 2.0, -1.0, -2.0]
+    for i in 0u64..n {
+        let phase = if inverse { i % 4 } else { (n - i) % 4 }
+        let at = i * step
+        expect((samples[at] - dc - real[phase]).abs() < 1e-12 &&
+            (samples[at + 1] - imag[phase]).abs() < 1e-12 &&
+            samples[second + at].abs() < 1e-12 && (samples[second + at + 1] + dc).abs() < 1e-12,
+            "At length $length, bin $i must rotate by quarter turns in batch one and stay constant in batch two")?
+    }
+    cuda.free(mut ctx, data)?
 }

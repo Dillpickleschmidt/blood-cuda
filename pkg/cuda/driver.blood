@@ -35,6 +35,8 @@ pub extern service Driver {
     @indirect priv fn download(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32;
     @indirect priv fn upload_f32(fp: u64, dst: u64, @ptr src: [f32], bytes: u64) -> i32;
     @indirect priv fn download_f32(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_f64(fp: u64, dst: u64, @ptr src: [f64], bytes: u64) -> i32;
+    @indirect priv fn download_f64(fp: u64, @ptr mut dst: [f64], src: u64, bytes: u64) -> i32;
     @indirect priv fn words(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;

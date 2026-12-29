@@ -1,8 +1,8 @@
-# Use native code and cuFFT
+# Use native code, cuFFT and cuSOLVER
 
 The `cuda` package loads the driver at runtime. You can use it without
-the CUDA Toolkit or cuFFT. Keep the same CUDA context current on the
-calling thread for each scope.
+the CUDA Toolkit. The two math packages are independent.
+Keep the same CUDA context current on the calling thread for each scope.
 
 ## Load a CUDA C++ kernel
 
@@ -62,7 +62,9 @@ cuda.with_native_stream(ctx, queue) { stream =>
 The scope borrows the context. This prevents `free` and `close` during
 the call. `stream.device` checks the allocation and the requested byte
 count. The scope waits for the stream on success and on ordinary failure.
-Group calls in one scope to avoid waits between them.
+Group calls in one scope to avoid waits between them. To read a result
+inside the scope, use `stream.download(buffer, offset, mut dst)?`. It waits
+for the stream before it copies bytes to the host.
 
 Both native interfaces require `std.Unsafe` and `cuda.Driver`. Never
 retain a raw address or stream handle. Stay within the checked range.
@@ -85,17 +87,25 @@ cufft.with_plan(ctx, queue, spec, []) { plan =>
 }?
 ```
 
-Each forward transform runs in place. Use eight bytes per complex
-sample, with the real `f32` first. Align the start to eight bytes.
+Both directions run in place. Use `cufft.inverse(plan, points)?` for the
+inverse. cuFFT does not normalize either direction. A forward transform
+and its inverse multiply each sample by `length`. Divide by `length` to
+recover the original values.
+
+Use real and imaginary components in that order. The default precision
+is `.Single` (two `f32` values per sample, aligned to 8 bytes). For
+`precision: .Double`, use two `f64` values per sample and 16-byte alignment.
+Use `cuda.upload_f64` and `cuda.download_f64` with byte offsets.
+
 The default layout stores each transform in consecutive samples.
 For interleaved batches, adjacent samples belong to different transforms.
 Use positive dimensions with at most 2,147,483,647 samples in total.
 
-Reuse the plan inside the scope. Each call to `forward` queues work.
+Reuse the plan inside the scope. Both `forward` and `inverse` queue work.
 The scope waits for the stream before it destroys the plan.
 cuFFT allocates its own workspace by default. To reuse device memory,
-set `workspace: .Some(work)` in the spec. Use an eight-byte aligned
-buffer. An undersized buffer returns `cufft.Error.Workspace(bytes)`
+set `workspace: .Some(work)` in the spec. Align the workspace like the
+samples. An undersized buffer returns `cufft.Error.Workspace(bytes)`
 with the required size. A valid plan reports `plan.work_bytes`.
 Keep the workspace, input and callback data in separate ranges.
 Do not reuse a workspace across concurrent plans.
@@ -104,19 +114,67 @@ For a JIT load or store callback, compile device code with
 `nvcc --fatbin -dc -dlto -arch=native`. Pass a `cufft.Callback` with
 the symbol name, kind, LTO fatbin bytes and optional device data.
 Use the NVIDIA [LTO callback signatures](https://docs.nvidia.com/cuda/cufft/index.html)
-with an unsigned 64-bit offset. Supply enough memory for the callback
-and any pointers it uses. Keep that memory valid until the scope ends.
+with an unsigned 64-bit offset. Use `cufftComplex` for single precision
+and `cufftDoubleComplex` for double precision. The plan selects the
+callback kind. It cannot check the type or alignment of user data.
+Supply enough memory for the callback and any pointers it uses.
+Keep that memory valid until the scope ends.
 See the [two-callback transform](../tests/interop/transforms.blood).
 Plans without callbacks request LTO with `NVFFT_PLAN_PROPERTY_INT64_PATIENT_JIT`.
 Allow extra time for the first plan. `cufft.Error.Status` carries the native error code.
+
+On an RTX 3080 Laptop GPU with cuFFT 12.5.0.65, Compute Sanitizer
+reported one 4,335,936-byte allocation after destruction of a contiguous
+8,192-point double plan. A native cuFFT program gave the same result
+after one or three plans. The interleaved two-transform case passed
+the leak check with patient JIT enabled.
+
+## Solve a complex Hermitian system
+
+Add [pkg/cusolver](../pkg/cusolver) and `pkg/cuda` to the workspace.
+Give both packages FFI access as in the [solver test](../tests/solver/package.blood).
+Provide `cusolver.Library` and `cuda.Driver` inside `provide { std.Unsafe }`.
+Only the solver package links `libcusolver`.
+
+Use a positive-definite Hermitian matrix with `n` rows and `n` columns.
+Store each column contiguously. Use pairs of `f64` values (real first)
+and align each buffer to 16 bytes. Initialize the lower triangle.
+The factorization replaces it with the lower Cholesky factor. Treat
+the whole matrix as modified, even on a numerical failure.
+
+```blood
+cusolver.with_cholesky(ctx, queue, n, matrix, work) { factor =>
+    cusolver.solve(factor, rhs, 2)?
+    cusolver.solve(factor, more, 1)?
+}?
+```
+
+Each solve replaces the right-hand sides with their solutions. Each
+column has `n` complex values. Keep the matrix, workspace and right-hand
+sides in separate ranges. Do not change the matrix or workspace during
+the scope. Order all input transfers before the first use on the stream.
+
+If the workspace is too small, `cusolver.Error.Workspace(bytes)` gives the
+required size before the matrix changes. This includes the device status
+word. To get the size, pass a zero-length slice as in the
+[GPU test](../tests/solver/main.blood). Allocate that many bytes and reuse
+the buffer across sequential calls.
+
+The factorization and each solve wait for the stream to read solver status.
+Group columns in one solve to reduce waits. If the leading minor of order
+`k` fails, the call returns `NotPositiveDefinite(k)` and skips the callback.
+`Info(code)` gives other nonzero
+device results. `Status(code)` gives a cuSOLVER API error.
 
 ## Run the GPU tests
 
 Set `CUDA_HOME` to the toolkit directory or put `nvcc` on `PATH`.
 For a separate build, add the toolkit's `lib64` directory to
-`LIBRARY_PATH` and `LD_LIBRARY_PATH`. The test script sets both.
+`LIBRARY_PATH` and `LD_LIBRARY_PATH`. Both scripts set these paths.
 
 ```sh
 sh tests/interop.sh
+sh tests/solver.sh
 sh tests/interop.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
+sh tests/solver.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 ```

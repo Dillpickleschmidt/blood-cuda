@@ -101,6 +101,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
                 check_stream(mut ctx, queue)?
                 check_callbacks(mut ctx, queue)?
                 check_workspace(mut ctx, queue)?
+                check_double_callbacks(mut ctx, queue)?
+                check_double(mut ctx, queue, 8192, .Interleaved, true)?
+                check_double(mut ctx, queue, 30000, .Contiguous, false)?
+                check_double(mut ctx, queue, 45000, .Contiguous, false)?
             } catch {
                 cufft.Error.Status(code) => {
                     std.sys.Stdio.eprintln("cuFFT status $code")
