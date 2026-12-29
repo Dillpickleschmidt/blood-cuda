@@ -1,0 +1,8 @@
+Package {
+    name: "layout"
+    src: "."
+    entry: "layout.main"
+    ffi: Ffi {}
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+}

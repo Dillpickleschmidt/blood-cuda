@@ -1,0 +1,92 @@
+// Check kernel layouts and argument values on an NVIDIA GPU.
+namespace layout
+
+@derive(Copy)
+priv enum Failure { Count, Size, Offset, Kind, Context, Result, Lifetime }
+
+priv fn source() -> std.bytes.Bytes {
+    let code = std.bytes.Bytes.new()
+    code.push_str("""
+        .version 7.0
+        .target sm_75
+        .address_size 64
+        .visible .entry add(.param .u32 a, .param .u64 dst, .param .f32 b) {
+            .reg .u32 x;
+            .reg .u64 p;
+            .reg .f32 y, z;
+            ld.param.u32 x, [a];
+            ld.param.u64 p, [dst];
+            ld.param.f32 y, [b];
+            cvt.rn.f32.u32 z, x;
+            add.f32 z, z, y;
+            st.global.f32 [p], z;
+            ret;
+        }
+        .visible .entry aligned(.param .u32 a, .param .align 16 .b8 b[8]) { ret; }
+        .visible .global .align 8 .u64 marker;
+        .visible .entry mark() {
+            .reg .u64 p;
+            .reg .f32 value;
+            ld.global.u64 p, [marker];
+            mov.f32 value, 1.0;
+            st.global.f32 [p], value;
+            ret;
+        }
+        """)
+    code.push_str("\n\0")
+    code
+}
+
+priv fn check_layout(ctx: cuda.Context, module: cuda.Module, entry: cuda.Kernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    if !((try cuda.bind(ctx, entry, [.U32, .Device])) is .Err(.BadLaunch)) { fail .Count }
+    if !((try cuda.bind(ctx, entry, [.U64, .Device, .F32])) is .Err(.BadLaunch)) { fail .Size }
+    let aligned = cuda.kernel(ctx, module, c"aligned")?
+    if !((try cuda.bind(ctx, aligned, [.U32, .U64])) is .Err(.BadLaunch)) { fail .Offset }
+    let other = cuda.open(0)?
+    let foreign = try cuda.bind(other, entry, [.U32, .Device, .F32])
+    let status = cuda.close(move other)
+    if status != 0 || !(foreign is .Err(.WrongContext)) { fail .Context }
+}
+
+priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.Kernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let add = cuda.bind(ctx, entry, [.U32, .Device, .F32])?
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let mark = cuda.bind(ctx, cuda.kernel(ctx, module, c"mark")?, [])?
+    let out = cuda.allocate(mut ctx, 12)?
+    cuda.zero(ctx, out)?
+    cuda.sync(ctx)?
+    let second = cuda.slice(out, 4, 4)?
+    let marker = cuda.slice(out, 8, 4)?
+    cuda.write_global(ctx, module, c"marker", [cuda.address(ctx, marker)?])?
+    let queue = cuda.stream(ctx)?
+    if !((try add.dispatch(ctx, shape, [])) is .Err(.BadLaunch)) { fail .Count }
+    let wrong = try add.dispatch_on(ctx, queue, shape, [.F32(1.0), .Device(out), .U32(2)])
+    if !(wrong is .Err(.BadLaunch)) { fail .Kind }
+    mark.dispatch(ctx, shape, [])?
+    add.dispatch(ctx, shape, [.U32(2), .Device(out), .F32(0.5)])?
+    add.dispatch_on(ctx, queue, shape, [.U32(5), .Device(second), .F32(-1.5)])?
+    cuda.sync(ctx)?
+    let result: Vec<f32> = Vec.filled(3, 0.0)
+    let dst = result.view_of_mut()
+    cuda.download_f32(ctx, out, 0, mut dst)?
+    if result[0] != 2.5 || result[1] != 3.5 || result[2] != 1.0 { fail .Result }
+    cuda.free(mut ctx, out)?
+    let stale = try add.dispatch(ctx, shape, [.U32(2), .Device(second), .F32(0.5)])
+    if !(stale is .Err(.InvalidBuffer)) { fail .Lifetime }
+}
+
+pub fn main() fails { cuda.Error, Failure } {
+    provide { std.Unsafe } {
+        provide { cuda.Driver } {
+            let ctx = cuda.open(0)?
+            defer { let _ = cuda.close(move ctx) }
+            let code = source()
+            let module = cuda.load(ctx, code.view_of())?
+            let entry = cuda.kernel(ctx, module, c"add")?
+            check_layout(ctx, module, entry)?
+            check_dispatch(mut ctx, module, entry)?
+        }
+    }
+}

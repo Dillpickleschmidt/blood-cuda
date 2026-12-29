@@ -42,11 +42,11 @@ The first kernel doubles four floats using a packed pointer argument.
 The second reads that pointer from a module global and negates the results.
 The example compares every value with the CPU calculation.
 
-| Exit | Meaning |
-| --- | --- |
-| 0 | `CUDA results match CPU` |
-| 77 | `libcuda.so.1` is unavailable. Check that the NVIDIA driver is visible to the process. |
-| 1 | Setup, launch or comparison failed. Check the error printed to stderr. |
+| Exit | Meaning                                                                                |
+| ---- | -------------------------------------------------------------------------------------- |
+| 0    | `CUDA results match CPU`                                                               |
+| 77   | `libcuda.so.1` is unavailable. Check that the NVIDIA driver is visible to the process. |
+| 1    | Setup, launch or comparison failed. Check the error printed to stderr.                 |
 
 ## Launch a kernel in Blood
 
@@ -61,6 +61,29 @@ cuda.dispatch(ctx, twice, shape, [.Device(buffer)])?
 
 Keep `ptr` for the second kernel's `cuda.write_global` call and synchronize
 before reading the result.
+
+## Check a kernel layout
+
+Bind the parameter types once before a loop. For the same `double_values`
+entry, use the bound kernel for each launch.
+
+```blood
+let checked = cuda.bind(ctx, twice, [.Device])?
+checked.dispatch(ctx, shape, [.Device(buffer)])?
+```
+
+`cuda.bind` checks the parameter count, offsets and sizes against the driver.
+CUDA cannot distinguish `U32` from `F32` or `Device` from `U64`. Use the
+types in the kernel declaration. Each call to `checked.dispatch` or
+`checked.dispatch_on` checks the arguments against your declaration without
+another layout query. A mismatch returns `BadLaunch`.
+
+If the driver lacks `cuFuncGetParamCount` or `cuFuncGetParamInfo`, binding
+returns `MissingSymbol`. You can still use `cuda.dispatch` and
+`cuda.dispatch_on` without layout checks, or pass raw bytes to `cuda.launch`.
+
+Run `blood run layout.main` on a GPU with both driver functions to
+[test the layout checks](tests/layout/main.blood).
 
 ## Guides
 

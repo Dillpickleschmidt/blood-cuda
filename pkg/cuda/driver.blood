@@ -1,3 +1,4 @@
+// Load the CUDA driver and manage the current context.
 namespace cuda
 
 // Linux x86-64: pointers, CUdeviceptr and size_t all occupy one u64.
@@ -36,6 +37,8 @@ pub extern service Driver {
     @indirect priv fn download_f32(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
     @indirect priv fn words(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
+    @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;
+    @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;
     @indirect priv fn lookup(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32;
     @indirect priv fn global_data(fp: u64, mut ptr: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32;
     @indirect priv fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
@@ -69,6 +72,8 @@ priv struct Functions {
     priv event_elapsed_time: u64
     priv event_record: u64
     priv event_synchronize: u64
+    priv param_count: u64
+    priv param_info: u64
     priv launch_kernel: u64
     priv mem_alloc_v2: u64
     priv mem_free_v2: u64
@@ -96,6 +101,8 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         event_elapsed_time: Driver.symbol(lib, c"cuEventElapsedTime"),
         event_record: Driver.symbol(lib, c"cuEventRecord"),
         event_synchronize: Driver.symbol(lib, c"cuEventSynchronize"),
+        param_count: Driver.symbol(lib, c"cuFuncGetParamCount"),
+        param_info: Driver.symbol(lib, c"cuFuncGetParamInfo"),
         launch_kernel: Driver.symbol(lib, c"cuLaunchKernel"),
         mem_alloc_v2: Driver.symbol(lib, c"cuMemAlloc_v2"),
         mem_free_v2: Driver.symbol(lib, c"cuMemFree_v2"),

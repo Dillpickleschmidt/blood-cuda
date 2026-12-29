@@ -1,3 +1,4 @@
+// Load PTX modules and submit kernel launches.
 namespace cuda
 
 @derive(Copy)
@@ -49,6 +50,8 @@ pub fn write_global(ctx: Context, module: Module, name: std.ffi.CStr, words: [u6
     check(Driver.words(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr, words, bytes))?
 }
 
+priv const MAX_ARG_BYTES: u64 = 32764
+
 priv fn validate(s: Launch) fails { Error } {
     if s.grid_x == 0 || s.grid_x > 2147483647 || s.grid_y == 0 || s.grid_y > 65535 ||
         s.grid_z == 0 || s.grid_z > 65535 || s.block_x == 0 || s.block_x > 1024 ||
@@ -65,7 +68,7 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
 priv fn submit(ctx: Context, entry: Kernel, shape: Launch, args: [u8], stream: u64) needs { Driver } fails { Error } {
     if ctx.owner != entry.owner { fail .WrongContext }
     validate(shape)?
-    if args.len() > 32764 { fail .BadLaunch }
+    if args.len() > MAX_ARG_BYTES { fail .BadLaunch }
     let fp = resolve(ctx, ctx.api.launch_kernel)?
     if args.is_empty() {
         // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
@@ -88,11 +91,31 @@ priv fn submit(ctx: Context, entry: Kernel, shape: Launch, args: [u8], stream: u
 @derive(Copy)
 pub enum Arg { Device(Buffer), U64(u64), U32(u32), F32(f32) }
 
+@derive(Copy, Eq)
+pub enum Param { Device, U64, U32, F32 }
+
+priv fn kind(arg: Arg) -> Param {
+    match arg {
+        .Device(_) => .Device,
+        .U64(_) => .U64,
+        .U32(_) => .U32,
+        .F32(_) => .F32,
+    }
+}
+
+priv fn width(param: Param) -> u64 {
+    if param is .Device || param is .U64 { 8 } else { 4 }
+}
+
+priv fn needs_padding(bytes: u64, param: Param) -> bool {
+    width(param) == 8 && bytes % 8 != 0
+}
+
 /// Pack scalar PTX parameters with natural alignment, checking device handles.
 pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
     let data = std.bytes.Bytes.new()
     for arg in args {
-        if (arg is .Device(_) || arg is .U64(_)) && data.len() % 8 != 0 {
+        if needs_padding(data.len(), kind(arg)) {
             data.push_u32_le(0)
         }
         match arg {
@@ -101,7 +124,7 @@ pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
             .U32(word) => data.push_u32_le(word),
             .F32(value) => data.push_u32_le(value.to_bits()),
         }
-        if data.len() > 32764 { fail .BadLaunch }
+        if data.len() > MAX_ARG_BYTES { fail .BadLaunch }
     }
     data
 }
@@ -109,4 +132,48 @@ pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
 pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
     let data = pack(ctx, args)?
     launch(ctx, entry, shape, data.view_of())?
+}
+
+pub struct BoundKernel {
+    priv entry: Kernel
+    priv params: Vec<Param>
+}
+
+/// Check the layout once. CUDA cannot distinguish types of the same size.
+/// Return MissingSymbol if the driver cannot report the layout.
+pub fn bind(ctx: Context, entry: Kernel, params: [Param]) -> BoundKernel needs { Driver } fails { Error } {
+    if ctx.owner != entry.owner { fail .WrongContext }
+    let info = resolve(ctx, ctx.api.param_info)?
+    let count = 0u64
+    check(Driver.param_count(resolve(ctx, ctx.api.param_count)?, entry.handle, mut count))?
+    if count != params.len() { fail .BadLaunch }
+    let bytes = 0u64
+    for i in 0..count {
+        let param = params[i]
+        if needs_padding(bytes, param) { bytes += 4 }
+        let offset = 0u64
+        let size = 0u64
+        check(Driver.param_info(info, entry.handle, i, mut offset, mut size))?
+        if offset != bytes || size != width(param) { fail .BadLaunch }
+        bytes += size
+        if bytes > MAX_ARG_BYTES { fail .BadLaunch }
+    }
+    BoundKernel { entry, params: params.to_vec() }
+}
+
+priv fn check_args(bound: BoundKernel, args: [Arg]) fails { Error } {
+    if args.len() != bound.params.len() { fail .BadLaunch }
+    for i in 0..args.len() {
+        if kind(args[i]) != bound.params[i] { fail .BadLaunch }
+    }
+}
+
+pub fn BoundKernel.dispatch(bound: BoundKernel, ctx: Context, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    check_args(bound, args)?
+    dispatch(ctx, bound.entry, shape, args)?
+}
+
+pub fn BoundKernel.dispatch_on(bound: BoundKernel, ctx: Context, queue: Stream, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    check_args(bound, args)?
+    dispatch_on(ctx, queue, bound.entry, shape, args)?
 }
