@@ -154,3 +154,25 @@ pub fn forward(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fail
 pub fn inverse(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     execute(plan, data, 1)?
 }
+
+/// Each complex value uses two scalars, real part first. Typed transforms
+/// return InvalidLayout if the plan precision does not match the scalar type.
+pub fn forward_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !(plan.precision is .Single) { fail .InvalidLayout }
+    forward(plan, data.raw())?
+}
+
+pub fn inverse_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !(plan.precision is .Single) { fail .InvalidLayout }
+    inverse(plan, data.raw())?
+}
+
+pub fn forward_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !(plan.precision is .Double) { fail .InvalidLayout }
+    forward(plan, data.raw())?
+}
+
+pub fn inverse_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !(plan.precision is .Double) { fail .InvalidLayout }
+    inverse(plan, data.raw())?
+}

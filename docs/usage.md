@@ -38,7 +38,7 @@ and returns the CUDA destroy status. The example discards that status.
 
 ## Work with buffers
 
-Sizes and offsets are in **bytes**, including offsets for `upload_f32` and
+Raw buffer sizes and offsets are in **bytes**, including offsets for `upload_f32` and
 `download_f32`. Transfers check that the entire slice fits. For example,
 `cuda.slice(buffer, 4, 8)?` selects the middle two floats in the buffer above.
 
@@ -48,6 +48,21 @@ Sizes and offsets are in **bytes**, including offsets for `upload_f32` and
   `cuda.zero(ctx, dst)?` clears the destination view.
 - `cuda.memory(ctx)?` reports `available` and `total` device bytes.
 
+## Typed views and scoped resources
+
+Use `cuda.allocate_typed<T>` or `cuda.device_view<T>` to count elements in
+`len()` and `slice(start, count)`. Call `data.raw()` for kernel arguments,
+asynchronous copies, or `cuda.free`. Free only the root allocation.
+[Typed FFTs](../tests/interop/scopes.blood) use two scalars per complex value.
+
+The helpers wait on return, early exit, or failure. A callback error takes
+precedence over a cleanup error.
+
+- `cuda.with_context` waits for all context work before closing.
+- `cuda.with_stream` waits for its stream and destroys it. Copied handles expire.
+- Use `cuda.with_pinned` for host buffers on a scoped stream. It waits for
+  that stream before freeing the buffer.
+
 ## Load and launch PTX
 
 Pass trusted PTX bytes with a single trailing NUL to `cuda.load`.
@@ -55,11 +70,11 @@ Look up the entry by name with `cuda.kernel`. The
 [parity example](../examples/parity/main.blood) includes the PTX source,
 both launches and the download.
 
-| Kernel interface | How to pass arguments |
-| --- | --- |
-| Typed parameters | `cuda.dispatch` packs `.Device(buffer)`, `.U64`, `.U32` and `.F32` in order with natural alignment. Match the PTX signature exactly. |
-| Packed parameters | Pass bytes to `cuda.launch` with the alignment and padding required by the entry. |
-| Module global | Write the entire symbol with `cuda.write_global` before launching. See the [projection example](projections.md). |
+| Kernel interface  | How to pass arguments                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Typed parameters  | `cuda.dispatch` packs `.Device(buffer)`, `.U64`, `.U32` and `.F32` in order with natural alignment. Match the PTX signature exactly. |
+| Packed parameters | Pass bytes to `cuda.launch` with the alignment and padding required by the entry.                                                    |
+| Module global     | Write the entire symbol with `cuda.write_global` before launching. See the [projection example](projections.md).                     |
 
 Both `cuda.launch` and `cuda.dispatch` use the default stream.
 Keep allocations alive until `cuda.sync(ctx)?` completes. Raw addresses from
@@ -76,8 +91,8 @@ an example that maps errors to process exit codes.
 
 ## Related libraries
 
-| Project | Focus | Difference here |
-| --- | --- | --- |
-| [atbender/blood-kernels](https://github.com/atbender/blood-kernels/blob/main/cuda/package.blood) | Links CUDA on Linux, generates PTX and [checks typed arguments](https://github.com/atbender/blood-kernels/blob/main/cuda/launch.blood) using driver parameter metadata. | Runtime loading, caller-packed argument bytes and whole u64 module globals. |
-| [Blood gpu](https://github.com/anomalyco/blood/tree/dev/pkg/gpu) | Portable GPU host primitives, resource tracking and a simulated backend. | Direct NVIDIA driver execution with a private context. |
-| [BML bml.gpu](https://github.com/mozayed007/BML/tree/main/packages/gpu) | CPU-default ML backend with optional CUDA through a runtime-loaded C shim. | Direct Blood FFI for user-supplied PTX. The application chooses fallback behavior. |
+| Project                                                                                          | Focus                                                                                                                                                                   | Difference here                                                                    |
+| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [atbender/blood-kernels](https://github.com/atbender/blood-kernels/blob/main/cuda/package.blood) | Links CUDA on Linux, generates PTX and [checks typed arguments](https://github.com/atbender/blood-kernels/blob/main/cuda/launch.blood) using driver parameter metadata. | Runtime loading, caller-packed argument bytes and whole u64 module globals.        |
+| [Blood gpu](https://github.com/anomalyco/blood/tree/dev/pkg/gpu)                                 | Portable GPU host primitives, resource tracking and a simulated backend.                                                                                                | Direct NVIDIA driver execution with a private context.                             |
+| [BML bml.gpu](https://github.com/mozayed007/BML/tree/main/packages/gpu)                          | CPU-default ML backend with optional CUDA through a runtime-loaded C shim.                                                                                              | Direct Blood FFI for user-supplied PTX. The application chooses fallback behavior. |

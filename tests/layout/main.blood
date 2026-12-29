@@ -1,8 +1,8 @@
-// Check kernel layouts and argument values on an NVIDIA GPU.
+// Check parameter layouts, GPU results, and heap use for small bound launches.
 namespace layout
 
 @derive(Copy)
-priv enum Failure { Count, Size, Offset, Kind, Context, Result, Lifetime }
+priv enum Failure { Count, Size, Offset, Kind, Context, Result, Lifetime, Allocation, WideResult }
 
 priv fn source() -> std.bytes.Bytes {
     let code = std.bytes.Bytes.new()
@@ -20,6 +20,20 @@ priv fn source() -> std.bytes.Bytes {
             cvt.rn.f32.u32 z, x;
             add.f32 z, z, y;
             st.global.f32 [p], z;
+            ret;
+        }
+        .visible .entry wide(
+            .param .u32 a, .param .u64 b, .param .u64 c, .param .u64 d,
+            .param .u64 e, .param .u64 f, .param .u64 g, .param .u64 h, .param .u64 dst
+        ) {
+            .reg .u32 x;
+            .reg .u64 p, y, z;
+            ld.param.u32 x, [a];
+            ld.param.u64 y, [b];
+            ld.param.u64 p, [dst];
+            cvt.u64.u32 z, x;
+            add.u64 z, z, y;
+            st.global.u64 [p], z;
             ret;
         }
         .visible .entry aligned(.param .u32 a, .param .align 16 .b8 b[8]) { ret; }
@@ -64,9 +78,11 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     if !((try add.dispatch(ctx, shape, [])) is .Err(.BadLaunch)) { fail .Count }
     let wrong = try add.dispatch_on(ctx, queue, shape, [.F32(1.0), .Device(out), .U32(2)])
     if !(wrong is .Err(.BadLaunch)) { fail .Kind }
+    let before = std.perf.heap_allocs()
     mark.dispatch(ctx, shape, [])?
     add.dispatch(ctx, shape, [.U32(2), .Device(out), .F32(0.5)])?
     add.dispatch_on(ctx, queue, shape, [.U32(5), .Device(second), .F32(-1.5)])?
+    if std.perf.heap_allocs() != before { fail .Allocation }
     cuda.sync(ctx)?
     let result: Vec<f32> = Vec.filled(3, 0.0)
     let dst = result.view_of_mut()
@@ -75,6 +91,20 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     cuda.free(mut ctx, out)?
     let stale = try add.dispatch(ctx, shape, [.U32(2), .Device(second), .F32(0.5)])
     if !(stale is .Err(.InvalidBuffer)) { fail .Lifetime }
+}
+
+priv fn check_wide(mut ctx: cuda.Context, module: cuda.Module)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let wide = cuda.bind(ctx, cuda.kernel(ctx, module, c"wide")?,
+        [.U32, .U64, .U64, .U64, .U64, .U64, .U64, .U64, .Device])?
+    let out = cuda.allocate(mut ctx, 8)?
+    cuda.zero(ctx, out)?
+    wide.dispatch(ctx, cuda.Launch { grid_x: 1, block_x: 1 },
+        [.U32(3), .U64(0x100000000), .U64(0), .U64(0), .U64(0), .U64(0), .U64(0), .U64(0), .Device(out)])?
+    let result: [u8; 8] = [0; 8]
+    cuda.download(ctx, out, 0, mut result)?
+    if std.bytes.load_u64_le(result, 0) != 0x100000003 { fail .WideResult }
+    cuda.free(mut ctx, out)?
 }
 
 pub fn main() fails { cuda.Error, Failure } {
@@ -87,6 +117,7 @@ pub fn main() fails { cuda.Error, Failure } {
             let entry = cuda.kernel(ctx, module, c"add")?
             check_layout(ctx, module, entry)?
             check_dispatch(mut ctx, module, entry)?
+            check_wide(mut ctx, module)?
         }
     }
 }

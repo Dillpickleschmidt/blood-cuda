@@ -1,4 +1,4 @@
-// Load PTX modules and submit kernel launches.
+// Load PTX or fatbin modules, bind parameter layouts, and submit kernel launches.
 namespace cuda
 
 @derive(Copy)
@@ -87,22 +87,8 @@ priv fn submit(ctx: Context, entry: Kernel, shape: Launch, args: [u8], stream: u
     validate(shape)?
     if args.len() > MAX_ARG_BYTES { fail .BadLaunch }
     let fp = resolve(ctx, ctx.api.launch_kernel)?
-    if args.is_empty() {
-        // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
-        check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-            shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, [0]))?
-        return
-    }
-    // CUDA's extra list points to both a size_t and a packed argument buffer.
-    // Their storage only needs to survive the call to cuLaunchKernel.
-    let base = Driver.host(8 + args.len())
-    if base == 0 { fail .HostAllocation }
-    defer Driver.release(base)
-    let _ = Driver.size(base, [args.len()], 8)
-    let _ = Driver.copy(base + 8, args, args.len())
-    let extra: Vec<u64> = [1, base + 8, 2, base, 0]
     check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, extra))?
+        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, args))?
 }
 
 @derive(Copy)
@@ -124,26 +110,41 @@ priv fn width(param: Param) -> u64 {
     if param is .Device || param is .U64 { 8 } else { 4 }
 }
 
-priv fn needs_padding(bytes: u64, param: Param) -> bool {
-    width(param) == 8 && bytes % 8 != 0
+priv fn param_offset(bytes: u64, param: Param) -> u64 {
+    if width(param) == 8 && bytes % 8 != 0 { bytes + 4 } else { bytes }
+}
+
+priv fn write_args(ctx: Context, args: [Arg], mut dst: [u8]) fails { Error } {
+    let offset = 0u64
+    for arg in args {
+        let param = kind(arg)
+        offset = param_offset(offset, param)
+        match arg {
+            .Device(buffer) => std.bytes.store_u64_le_slice(mut dst, offset, address(ctx, buffer)?),
+            .U64(word) => std.bytes.store_u64_le_slice(mut dst, offset, word),
+            .U32(word) => std.bytes.store_u32_le_slice(mut dst, offset, word),
+            .F32(value) => std.bytes.store_u32_le_slice(mut dst, offset, value.to_bits()),
+        }
+        offset += width(param)
+    }
+}
+
+priv fn pack_sized(ctx: Context, args: [Arg], bytes: u64) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.zeroed(bytes)
+    let dst = data.slice_mut(0, bytes)
+    write_args(ctx, args, mut dst)?
+    data
 }
 
 /// Pack scalar PTX parameters with natural alignment, checking device handles.
 pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
-    let data = std.bytes.Bytes.new()
+    let bytes = 0u64
     for arg in args {
-        if needs_padding(data.len(), kind(arg)) {
-            data.push_u32_le(0)
-        }
-        match arg {
-            .Device(buffer) => data.push_u64_le(address(ctx, buffer)?),
-            .U64(word) => data.push_u64_le(word),
-            .U32(word) => data.push_u32_le(word),
-            .F32(value) => data.push_u32_le(value.to_bits()),
-        }
-        if data.len() > MAX_ARG_BYTES { fail .BadLaunch }
+        let param = kind(arg)
+        bytes = param_offset(bytes, param) + width(param)
+        if bytes > MAX_ARG_BYTES { fail .BadLaunch }
     }
-    data
+    pack_sized(ctx, args, bytes)?
 }
 
 pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
@@ -154,6 +155,7 @@ pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs {
 pub struct BoundKernel {
     priv entry: Kernel
     priv params: Vec<Param>
+    priv bytes: u64
 }
 
 /// Check the layout once. CUDA cannot distinguish types of the same size.
@@ -167,7 +169,7 @@ pub fn bind(ctx: Context, entry: Kernel, params: [Param]) -> BoundKernel needs {
     let bytes = 0u64
     for i in 0..count {
         let param = params[i]
-        if needs_padding(bytes, param) { bytes += 4 }
+        bytes = param_offset(bytes, param)
         let offset = 0u64
         let size = 0u64
         check(Driver.param_info(info, entry.handle, i, mut offset, mut size))?
@@ -175,22 +177,34 @@ pub fn bind(ctx: Context, entry: Kernel, params: [Param]) -> BoundKernel needs {
         bytes += size
         if bytes > MAX_ARG_BYTES { fail .BadLaunch }
     }
-    BoundKernel { entry, params: params.to_vec() }
+    BoundKernel { entry, params: params.to_vec(), bytes }
 }
 
-priv fn check_args(bound: BoundKernel, args: [Arg]) fails { Error } {
+@derive(Copy)
+@align(8)
+priv struct LaunchArgs { data: [u8; 64] }
+
+priv fn dispatch_bound(bound: BoundKernel, ctx: Context, shape: Launch, args: [Arg], stream: u64)
+    needs { Driver } fails { Error } {
     if args.len() != bound.params.len() { fail .BadLaunch }
     for i in 0..args.len() {
         if kind(args[i]) != bound.params[i] { fail .BadLaunch }
     }
+    let local = LaunchArgs { data: [0; 64] }
+    if bound.bytes <= local.data.len() {
+        write_args(ctx, args, mut local.data)?
+        submit(ctx, bound.entry, shape, local.data[..bound.bytes], stream)?
+    } else {
+        let data = pack_sized(ctx, args, bound.bytes)?
+        submit(ctx, bound.entry, shape, data.view_of(), stream)?
+    }
 }
 
 pub fn BoundKernel.dispatch(bound: BoundKernel, ctx: Context, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    check_args(bound, args)?
-    dispatch(ctx, bound.entry, shape, args)?
+    dispatch_bound(bound, ctx, shape, args, 0)?
 }
 
 pub fn BoundKernel.dispatch_on(bound: BoundKernel, ctx: Context, queue: Stream, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    check_args(bound, args)?
-    dispatch_on(ctx, queue, bound.entry, shape, args)?
+    check_stream(ctx, queue)?
+    dispatch_bound(bound, ctx, shape, args, queue.handle)?
 }

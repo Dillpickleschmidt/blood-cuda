@@ -1,0 +1,59 @@
+// View device buffers as typed elements and expose the underlying buffer.
+namespace cuda
+
+@derive(Copy)
+pub struct DeviceView<T> { priv buffer: Buffer }
+
+/// Allocate count elements. A zero byte count or size overflow returns Bounds.
+/// Release the root allocation with free(mut ctx, data.raw()).
+pub fn allocate_typed<T: std.Copy>(mut ctx: Context, count: u64) -> DeviceView<T> needs { Driver } fails { Error } {
+    let width = std.mem.size_of<T>()
+    if width == 0 || count > std.u64.MAX / width { fail .Bounds }
+    let buffer = allocate(mut ctx, count * width)?
+    let result = try device_view<T>(ctx, buffer)
+    if result is .Err(_) { free(mut ctx, buffer)? }
+    result?
+}
+
+/// Return Bounds for a zero-sized type, a misaligned address, or a partial element.
+/// The caller specifies the stored type.
+pub fn device_view<T: std.Copy>(ctx: Context, buffer: Buffer) -> DeviceView<T> fails { Error } {
+    let width = std.mem.size_of<T>()
+    if width == 0 || size(buffer) % width != 0 || address(ctx, buffer)? % std.mem.align_of<T>() != 0 { fail .Bounds }
+    DeviceView<T> { buffer }
+}
+
+pub fn DeviceView.raw<T>(data: DeviceView<T>) -> Buffer { data.buffer }
+
+pub fn DeviceView.len<T>(data: DeviceView<T>) -> u64 { size(data.buffer) / std.mem.size_of<T>() }
+
+pub fn DeviceView.slice<T>(data: DeviceView<T>, start: u64, count: u64) -> DeviceView<T> fails { Error } {
+    let n = data.len()
+    if start > n || count > n - start { fail .Bounds }
+    let width = std.mem.size_of<T>()
+    DeviceView<T> { buffer: slice(data.buffer, start * width, count * width)? }
+}
+
+pub fn DeviceView.upload(data: DeviceView<u8>, ctx: Context, src: [u8]) needs { Driver } fails { Error } {
+    upload(ctx, data.buffer, 0, src)?
+}
+
+pub fn DeviceView.download(data: DeviceView<u8>, ctx: Context, mut dst: [u8]) needs { Driver } fails { Error } {
+    download(ctx, data.buffer, 0, mut dst)?
+}
+
+pub fn DeviceView.upload_f32(data: DeviceView<f32>, ctx: Context, src: [f32]) needs { Driver } fails { Error } {
+    upload_f32(ctx, data.buffer, 0, src)?
+}
+
+pub fn DeviceView.download_f32(data: DeviceView<f32>, ctx: Context, mut dst: [f32]) needs { Driver } fails { Error } {
+    download_f32(ctx, data.buffer, 0, mut dst)?
+}
+
+pub fn DeviceView.upload_f64(data: DeviceView<f64>, ctx: Context, src: [f64]) needs { Driver } fails { Error } {
+    upload_f64(ctx, data.buffer, 0, src)?
+}
+
+pub fn DeviceView.download_f64(data: DeviceView<f64>, ctx: Context, mut dst: [f64]) needs { Driver } fails { Error } {
+    download_f64(ctx, data.buffer, 0, mut dst)?
+}

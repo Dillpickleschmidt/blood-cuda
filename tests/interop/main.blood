@@ -39,6 +39,12 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     expect(truncated is .Err(.BadFatbin), "The loader accepted a truncated fatbin")?
     let module = cuda.load_fatbin(ctx, code)?
     let entry = cuda.kernel(ctx, module, c"increment")?
+    let bound = cuda.bind(ctx, entry, [.Device, .U32])?
+    let exits: [Exit; 3] = [.Normal, .Early, .Failure]
+    for mode in exits {
+        check_context(ctx, mode)?
+        check_scopes(mut ctx, bound, mode)?
+    }
     let shape = cuda.Launch { grid_x: 1, block_x: 1 }
     let host = cuda.pin(mut ctx, queue, 4)?
     let data = cuda.allocate(mut ctx, 8)?
@@ -101,6 +107,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
             let queue = cuda.stream(ctx)?
             try {
                 check_transfer(mut ctx, queue)?
+                check_views(mut ctx, queue)?
                 check_stream(mut ctx, queue)?
                 check_reuse(mut ctx, queue)?
                 check_callbacks(mut ctx, queue)?

@@ -1,8 +1,13 @@
-// Order kernel launches and pinned transfers on CUDA streams.
+// Manage CUDA streams, pinned transfers, and native stream scopes.
 namespace cuda
 
 @derive(Copy)
-pub struct Stream { priv owner: u64, priv handle: u64 }
+pub struct Stream { priv owner: u64, priv handle: u64, priv scope: u64 = 0 }
+
+priv fn check_stream(ctx: Context, queue: Stream) fails { Error } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    if queue.scope != 0 && !ctx.scopes.contains(queue.scope) { fail .InvalidStream }
+}
 
 /// Nonblocking streams require explicit ordering with the default stream.
 pub fn stream(ctx: Context) -> Stream needs { Driver } fails { Error } {
@@ -11,23 +16,44 @@ pub fn stream(ctx: Context) -> Stream needs { Driver } fails { Error } {
     Stream { owner: ctx.owner, handle }
 }
 
+priv fn end_stream(mut ctx: Context, queue: Stream) needs { Driver } fails { Error } {
+    check_stream(ctx, queue)?
+    ctx.scopes.truncate(ctx.scopes.len() - 1)
+    check(Driver.stream_destroy(ctx.api.stream_destroy, queue.handle))?
+}
+
+/// Wait for the stream and destroy it on return or failure. Copies then return
+/// InvalidStream. Use with_pinned for host buffers on this stream.
+pub fn with_stream(mut ctx: Context, body: (mut Context, Stream) -> () fails E)
+    needs { Driver } fails { Error, E } {
+    if ctx.api.stream_destroy == 0 || ctx.api.stream_sync == 0 { fail .MissingSymbol }
+    let queue = stream(ctx)?
+    queue.scope = std.sync.next_unique_id()
+    ctx.scopes.push(queue.scope)
+    defer end_stream(mut ctx, queue)?
+    defer finish(ctx, queue)?
+    body(mut ctx, queue)?
+}
+
 pub fn finish(ctx: Context, queue: Stream) needs { Driver } fails { Error } {
-    if queue.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
     check(Driver.stream_sync(resolve(ctx, ctx.api.stream_sync)?, queue.handle))?
 }
 
 pub fn record_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fails { Error } {
-    if queue.owner != ctx.owner || marker.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
+    if marker.owner != ctx.owner { fail .WrongContext }
     check(Driver.record(resolve(ctx, ctx.api.event_record)?, marker.handle, queue.handle))?
 }
 
 pub fn wait_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fails { Error } {
-    if queue.owner != ctx.owner || marker.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
+    if marker.owner != ctx.owner { fail .WrongContext }
     check(Driver.wait(resolve(ctx, ctx.api.wait)?, queue.handle, marker.handle, 0))?
 }
 
 pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    if queue.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
     let data = pack(ctx, args)?
     submit(ctx, entry, shape, data.view_of(), queue.handle)?
 }
@@ -36,12 +62,18 @@ pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, ar
 /// Host access waits for that stream. During a callback, the handle and its copies
 /// reject other access with InvalidBuffer.
 @derive(Copy)
-pub struct Pinned { priv key: u64, priv queue: Stream, priv bytes: u64 }
+pub struct Pinned { priv key: u64, priv queue: Stream, priv bytes: u64, priv scoped: bool = false }
 
 pub fn pin(mut ctx: Context, queue: Stream, bytes: u64) -> Pinned needs { Driver } fails { Error } {
-    if queue.owner != ctx.owner { fail .WrongContext }
+    if queue.scope != 0 { fail .InvalidStream }
+    pin_host(mut ctx, queue, bytes)?
+}
+
+priv fn pin_host(mut ctx: Context, queue: Stream, bytes: u64) -> Pinned needs { Driver } fails { Error } {
+    check_stream(ctx, queue)?
     if bytes == 0 { fail .Bounds }
     let ptr: u64 = 0
+    let _ = resolve(ctx, ctx.api.stream_sync)?
     let _ = resolve(ctx, ctx.api.unpin)?
     check(Driver.alloc(resolve(ctx, ctx.api.pin)?, mut ptr, bytes))?
     let _ = Driver.clear_host(ptr, 0, bytes)
@@ -58,10 +90,27 @@ priv fn staging(ctx: Context, host: Pinned) -> u64 fails { Error } {
 }
 
 pub fn unpin(mut ctx: Context, host: Pinned) needs { Driver } fails { Error } {
+    if host.scoped { fail .InvalidBuffer }
     let ptr = staging(ctx, host)?
     finish(ctx, host.queue)?
     check(Driver.free(resolve(ctx, ctx.api.unpin)?, ptr))?
     let _ = ctx.buffers.remove(host.key)
+}
+
+priv fn end_pin(mut ctx: Context, host: Pinned) needs { Driver } fails { Error } {
+    errdefer { let _ = ctx.buffers.remove(host.key) }
+    unpin(mut ctx, host)?
+}
+
+/// Wait for the stream before releasing the host buffer. Manual unpin and
+/// access after the scope ends return InvalidBuffer.
+pub fn with_pinned(mut ctx: Context, queue: Stream, bytes: u64, body: (mut Context, Pinned) -> () fails E)
+    needs { Driver } fails { Error, E } {
+    let host = pin_host(mut ctx, queue, bytes)?
+    defer end_pin(mut ctx, host)?
+    let borrowed = host
+    borrowed.scoped = true
+    body(mut ctx, borrowed)?
 }
 
 pub fn stage(ctx: Context, host: Pinned, data: [u8]) needs { Driver } fails { Error } {
@@ -88,7 +137,7 @@ pub fn download_async(ctx: Context, dst: Pinned, src: Buffer) needs { Driver } f
     check(Driver.transfer_async(resolve(ctx, ctx.api.download_async)?, staging(ctx, dst)?, address(ctx, src)?, dst.bytes, dst.queue.handle))?
 }
 
-priv fn with_pinned<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails E) -> T
+priv fn with_host_bytes<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails E) -> T
     needs { Driver } fails { Error, E } {
     let .Some(slot) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
     let ptr = slot.replace(0)
@@ -102,7 +151,7 @@ priv fn with_pinned<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails E) 
 /// A failed or short write clears the allocation.
 pub fn fill_pinned(ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {
-    with_pinned(ctx, host) { ptr =>
+    with_host_bytes(ctx, host) { ptr =>
         errdefer { let _ = Driver.clear_host(ptr, 0, host.bytes) }
         if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
     }?
@@ -121,7 +170,7 @@ pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], 
 pub fn read_pinned(ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
     needs { Driver, std.Unsafe } fails { Error } {
     if read.is_null() { fail .BadCallback }
-    with_pinned(ctx, host) { ptr =>
+    with_host_bytes(ctx, host) { ptr =>
         Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), host.bytes, arg)
     }?
 }
@@ -157,7 +206,7 @@ priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fail
 @inline
 pub fn with_native_stream(ctx: Context, queue: Stream, submit: NativeStream -> () fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {
-    if queue.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
     let sync_stream = resolve(ctx, ctx.api.stream_sync)?
     let stream = NativeStream { ctx, queue }
     defer drain(move stream, sync_stream)?

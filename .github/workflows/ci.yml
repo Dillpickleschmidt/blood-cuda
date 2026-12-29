@@ -29,5 +29,6 @@ jobs:
       - run: blood lint
       - run: blood test
       - run: sh tests/pinned/borrows.sh
+      - run: sh tests/interop/types.sh
       - run: blood build parity.main -o parity
       - run: sh tests/cpu.sh

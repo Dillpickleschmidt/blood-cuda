@@ -35,7 +35,7 @@ priv fn release(move host: Registered, sync_stream: u64, unregister: u64)
 /// If cleanup returns RegistrationPending, do not access, free or unmap the range.
 pub fn with_registered(ctx: Context, queue: Stream, base: std.ffi.MutPtr<u8>, bytes: u64,
     body: Registered -> Result<(), Error>) needs { Driver, std.Unsafe } fails { Error } {
-    if queue.owner != ctx.owner { fail .WrongContext }
+    check_stream(ctx, queue)?
     let ptr = base.raw()
     if ptr == 0 || bytes == 0 || bytes > std.u64.MAX - ptr { fail .Bounds }
     let sync_stream = resolve(ctx, ctx.api.stream_sync)?
