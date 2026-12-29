@@ -97,6 +97,24 @@ pub fn fill_pinned(mut ctx: Context, host: Pinned, write: (u64, u64) -> u64 fail
     if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
 }
 
+/// Lend the whole allocation to a synchronous writer. The writer must return its size in bytes.
+pub fn write_pinned(mut ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], u64) -> u64>, arg: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if write.is_null() { fail .BadCallback }
+    fill_pinned(mut ctx, host) { ptr, bytes =>
+        Driver.write_pinned(write.raw(), std.ffi.MutPtr.from_raw(ptr), bytes, arg)
+    }?
+}
+
+/// Lend the bytes to a synchronous reader. Return its result without changing the allocation.
+pub fn read_pinned(mut ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
+    needs { Driver, std.Unsafe } fails { Error } {
+    if read.is_null() { fail .BadCallback }
+    let ptr = staging(ctx, host)?
+    finish(ctx, host.queue)?
+    Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), host.bytes, arg)
+}
+
 pub linear struct NativeStream {
     priv ctx: view Context
     priv queue: Stream

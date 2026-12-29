@@ -47,6 +47,8 @@ word once.
 - Before reusing or freeing device memory, wait for all streams using it
   with `cuda.finish(ctx, queue)?`. Here, `read_staged` already waits for
   the consumer, which depends on the producer's upload.
+- To avoid a staging copy, [borrow pinned bytes](interop.md#borrow-pinned-bytes)
+  with `cuda.write_pinned` or `cuda.read_pinned`. Both wait for the same stream.
 - Release pinned buffers early with `cuda.unpin(mut ctx, input)?`.
   Closing the context releases outstanding pinned buffers, events and streams.
 

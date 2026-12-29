@@ -1,0 +1,49 @@
+// Register caller-owned host memory for transfers on one nonblocking stream.
+namespace cuda
+
+pub linear struct Registered {
+    priv ctx: view Context
+    priv queue: Stream
+    priv ptr: u64
+    priv bytes: u64
+}
+
+/// Queue a copy of the full registered range to the device.
+pub fn Registered.upload(host: Registered, dst: Buffer) needs { Driver } fails { Error } {
+    bounds(dst.capacity, 0, host.bytes, 1)?
+    check(Driver.transfer_async(resolve(host.ctx, host.ctx.api.upload_async)?, address(host.ctx, dst)?,
+        host.ptr, host.bytes, host.queue.handle))?
+}
+
+/// Queue a copy from the device to the full registered range.
+pub fn Registered.download(host: Registered, src: Buffer) needs { Driver } fails { Error } {
+    bounds(src.capacity, 0, host.bytes, 1)?
+    check(Driver.transfer_async(resolve(host.ctx, host.ctx.api.download_async)?, host.ptr,
+        address(host.ctx, src)?, host.bytes, host.queue.handle))?
+}
+
+priv fn release(move host: Registered, sync_stream: u64, unregister: u64)
+    needs { Driver } fails { Error } {
+    let Registered { ctx: _, queue, ptr, bytes: _ } = host
+    let status = Driver.stream_sync(sync_stream, queue.handle)
+    if status != 0 { fail .RegistrationPending(status) }
+    let result = Driver.unregister_host(unregister, ptr)
+    if result != 0 { fail .RegistrationPending(result) }
+}
+
+/// Keep the writable range mapped and exclusive until unregistration succeeds.
+/// If cleanup returns RegistrationPending, do not access, free or unmap the range.
+pub fn with_registered(ctx: Context, queue: Stream, base: std.ffi.MutPtr<u8>, bytes: u64,
+    body: Registered -> Result<(), Error>) needs { Driver, std.Unsafe } fails { Error } {
+    if queue.owner != ctx.owner { fail .WrongContext }
+    let ptr = base.raw()
+    if ptr == 0 || bytes == 0 || bytes > std.u64.MAX - ptr { fail .Bounds }
+    let sync_stream = resolve(ctx, ctx.api.stream_sync)?
+    let unregister = resolve(ctx, ctx.api.unregister_host)?
+    check(Driver.register_host(resolve(ctx, ctx.api.register_host)?, ptr, bytes, 0))?
+    let host = Registered { ctx, queue, ptr, bytes }
+    // A failing defer would hide a cleanup failure behind the callback error.
+    let result = body(host)
+    release(move host, sync_stream, unregister)?
+    result?
+}

@@ -14,7 +14,7 @@ next token with argmax.
 
 ## Reproduce
 
-Use Linux x86-64, Blood 0.0.25, Clang 16+, Python 3.12, an NVIDIA GPU
+Use Linux x86-64, Blood 0.0.26, Clang 16+, Python 3.12, an NVIDIA GPU
 of compute capability 7.5+ and a local checkout of blood-incantation
 containing `decode_ptx()` (tested at `f88820c498e426166b139a587bea720e34308699`).
 Run from the blood-cuda root. Allow several GB for weights and temporary
@@ -51,10 +51,10 @@ warms up the model. The following runs reuse resident weights and overwrite
 the live cache prefix from position zero.
 
 | Warm run | First token (ms) | Decode (tokens/s) | Vocabulary GEMV (ms) |
-| --- | ---: | ---: | ---: |
-| 1 | 29.03 | 131.11 | 1.296 |
-| 2 | 29.25 | 132.68 | 1.301 |
-| 3 | 29.34 | 132.48 | 1.297 |
+| -------- | ---------------: | ----------------: | -------------------: |
+| 1        |            29.03 |            131.11 |                1.296 |
+| 2        |            29.25 |            132.68 |                1.301 |
+| 3        |            29.34 |            132.48 |                1.297 |
 
 Time to first token includes sequential prompt processing through the first
 token download. It excludes loading, PTX compilation and tokenization.

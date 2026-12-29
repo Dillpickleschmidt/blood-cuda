@@ -29,7 +29,43 @@ and the length of its payload. It returns `BadFatbin` if either is invalid.
 The driver reads the contents without a separate length argument.
 For NUL-terminated PTX, use `cuda.load`.
 
-## Fill pinned memory
+## Borrow pinned bytes
+
+Use `cuda.write_pinned` and `cuda.read_pinned` to work directly on a
+`cuda.Pinned` allocation. Each call waits for the buffer's stream and
+calls one function synchronously. The writer gets `mut [u8]`. The reader
+gets `[u8]`. Each function also receives one `u64` argument.
+
+Use `@export` and `@c_symbol` with matching names and signatures.
+Include both names in the package's `ffi.symbols`. The
+[GPU test](../tests/pinned/main.blood) uses these declarations.
+
+```blood
+extern service Native {
+    @c_symbol("pinned_write") fn writer() -> std.ffi.CFn<fn(mut [u8], u64) -> u64>
+    @c_symbol("pinned_check") fn reader() -> std.ffi.CFn<fn([u8], u64) -> u64>
+}
+```
+
+Provide `Native` and `cuda.Driver` inside `provide { std.Unsafe }`.
+Only pass trusted callbacks. Blood checks the declared callback type.
+It cannot verify the signature of a native symbol or prevent native code
+from keeping an address. Finish all access before returning.
+
+```blood
+cuda.write_pinned(mut ctx, input, Native.writer(), seed)?
+cuda.upload_async(ctx, gpu, input)?
+cuda.download_async(ctx, output, gpu)?
+let matched = cuda.read_pinned(mut ctx, output, Native.reader(), seed)?
+```
+
+The writer must return the allocation size in bytes. Any other count
+clears the allocation and returns `Bounds`. A read returns the callback's
+value unchanged. A result of zero does not clear the data. A null
+callback returns `BadCallback`. The callbacks cannot propagate Blood
+failures across the C ABI. Handle errors inside the callback.
+
+## Fill pinned memory from native code
 
 Use `cuda.fill_pinned` to let a native function write directly into a
 `cuda.Pinned` allocation. The [file read test](../tests/interop/main.blood)
@@ -46,6 +82,37 @@ Finish all writes before returning. Return the
 number of bytes written. A count other than the capacity causes `Bounds`.
 On a writer error or a count mismatch, the library clears the allocation.
 You can reuse it for the next fill.
+
+## Register existing host memory
+
+Use `cuda.with_registered` for transfers to or from an existing writable
+host allocation. Supply its base as a `std.ffi.MutPtr<u8>` and its size
+in bytes. This requires `std.Unsafe` and `cuda.Driver`. The caller owns
+the allocation. CUDA support depends on the device and the mapping.
+
+```blood
+cuda.with_registered(ctx, queue, base, bytes) { host =>
+    try host.upload(gpu)
+}?
+```
+
+The callback returns `Result<(), cuda.Error>`. Use `try { ... }` to group
+several calls. Each `host.upload(gpu)` or `host.download(gpu)` queues a
+copy of the entire host range on the selected stream. The scope waits
+for the stream and unregisters the range, including on callback failure.
+A cleanup error takes priority over the callback result.
+
+Keep the range mapped, at a stable address and under exclusive control.
+Prevent other threads and processes from reading, writing, resizing or
+unmapping it during the call. Registration cannot enforce exclusivity,
+so this interface exposes no host slice. Do not register an allocation
+that is already pinned. Do not change the current CUDA context.
+
+Only release the range after successful cleanup. If synchronization or
+unregistration fails, `RegistrationPending(code)` gives the driver error.
+Keep the memory reserved and inaccessible until CUDA has released it.
+A Blood trap skips cleanup. The [shared memory test](../tests/pinned/run.sh)
+uses a Linux `memfd` and an idle parent process.
 
 ## Submit native work
 
@@ -66,7 +133,7 @@ Group calls in one scope to avoid waits between them. To read a result
 inside the scope, use `stream.download(buffer, offset, mut dst)?`. It waits
 for the stream before it copies bytes to the host.
 
-Both native interfaces require `std.Unsafe` and `cuda.Driver`. Never
+The native interfaces require `std.Unsafe` and `cuda.Driver`. Never
 retain a raw address or stream handle. Stay within the checked range.
 Use only the supplied stream. Order work on other streams with
 [events](streams.md). The library cannot enforce these rules in native code.
@@ -167,6 +234,14 @@ Group columns in one solve to reduce waits. If the leading minor of order
 device results. `Status(code)` gives a cuSOLVER API error.
 
 ## Run the GPU tests
+
+Run the borrow checks without a GPU. The shared memory test requires
+an NVIDIA GPU and Python 3.8 or later with `os.memfd_create` on Linux.
+
+```sh
+sh tests/pinned/borrows.sh
+sh tests/pinned/run.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
+```
 
 Set `CUDA_HOME` to the toolkit directory or put `nvcc` on `PATH`.
 For a separate build, add the toolkit's `lib64` directory to

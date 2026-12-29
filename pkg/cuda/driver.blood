@@ -12,6 +12,11 @@ pub extern service Driver {
     priv fn size(dst: u64, @ptr src: [u64], bytes: u64) -> u64 = "memcpy";
     priv fn read_host(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy";
     priv fn clear_host(dst: u64, value: i32, bytes: u64) -> u64 = "memset";
+    // A Blood export receives a byte slice as a pointer and a size_t.
+    @indirect priv fn read_pinned(fp: u64, ptr: std.ffi.Ptr<u8>, bytes: u64, arg: u64) -> u64;
+    @indirect priv fn write_pinned(fp: u64, ptr: std.ffi.MutPtr<u8>, bytes: u64, arg: u64) -> u64;
+    @indirect priv fn register_host(fp: u64, ptr: u64, bytes: u64, flags: u32) -> i32;
+    @indirect priv fn unregister_host(fp: u64, ptr: u64) -> i32;
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
     @indirect priv fn stream_sync(fp: u64, stream: u64) -> i32;
     @indirect priv fn wait(fp: u64, stream: u64, event: u64, flags: u32) -> i32;
@@ -48,7 +53,10 @@ pub extern service Driver {
 }
 
 @derive(Copy, Eq)
-pub enum Error { NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadFatbin, BadLaunch, BadGlobal, HostAllocation }
+pub enum Error {
+    NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadFatbin,
+    BadLaunch, BadGlobal, HostAllocation, BadCallback, RegistrationPending(i32)
+}
 
 priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Cuda(status) }
@@ -67,6 +75,8 @@ priv struct Functions {
     priv wait: u64
     priv upload_async: u64
     priv download_async: u64
+    priv register_host: u64
+    priv unregister_host: u64
     priv pin: u64
     priv unpin: u64
     priv ctx_synchronize: u64
@@ -96,6 +106,8 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         wait: Driver.symbol(lib, c"cuStreamWaitEvent"),
         upload_async: Driver.symbol(lib, c"cuMemcpyHtoDAsync_v2"),
         download_async: Driver.symbol(lib, c"cuMemcpyDtoHAsync_v2"),
+        register_host: Driver.symbol(lib, c"cuMemHostRegister_v2"),
+        unregister_host: Driver.symbol(lib, c"cuMemHostUnregister"),
         pin: Driver.symbol(lib, c"cuMemAllocHost_v2"),
         unpin: Driver.symbol(lib, c"cuMemFreeHost"),
         ctx_synchronize: Driver.symbol(lib, c"cuCtxSynchronize"),

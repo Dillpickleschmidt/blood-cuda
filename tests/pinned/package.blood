@@ -1,0 +1,8 @@
+Package {
+    name: "pinned"
+    src: "."
+    entry: "pinned.main"
+    caps: [.Stdio]
+    ffi: Ffi { symbols: ["pinned_*", "mmap", "munmap"] }
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+}
