@@ -27,22 +27,29 @@ priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cu
 }
 
 priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cuda.Stream,
-    consumer: cuda.Stream, mode: Exit) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    consumer: cuda.Stream, mode: Exit)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
     let host = cuda.pin(mut ctx, consumer, 4)?
     defer cuda.unpin(mut ctx, host)?
     let saved: Option<cuda.Buffer> = .None
-    let failed = try {
-        cuda.with_allocation<u8>(mut ctx, 4, [producer, consumer]) { mut current, data =>
-            saved = .Some(data.raw())
+    let result = try cuda.with_allocation<u8>(mut ctx, 4, [producer, consumer]) { mut current, data =>
+        saved = .Some(data.raw())
+        try {
             cuda.upload_async(current, data.raw(), host)?
             let shape = cuda.Launch { grid_x: 1, block_x: 1 }
             entry.dispatch_on(current, consumer, shape, [.Device(data.raw()), .U32(1)])?
-            if mode is .Early { return }
-            leave(mode)?
-        }?
-        false
-    } catch { Failure.Expected => true, _ => ? }
-    expect(failed == (mode is .Failure), "The allocation scope must preserve the callback error")?
+            if mode is .Early { return .Ok(()) }
+            if mode is .Failure { let _ = data.slice(4, 1)? }
+        }
+    }
+    if mode is .Failure {
+        expect(result is .Err(.Bounds), "A failed slice must propagate after pending work finishes")?
+    } else {
+        result?
+    }
+    cuda.with_native_stream(ctx, consumer) { stream =>
+        expect(Native.query(stream.raw()) == 0, "Release must wait for the consumer on every exit")?
+    }?
     let .Some(raw) = saved else { fail .Mismatch }
     expect((try cuda.address(ctx, raw)) is .Err(.InvalidBuffer), "A raw copy must expire on every exit")?
 }

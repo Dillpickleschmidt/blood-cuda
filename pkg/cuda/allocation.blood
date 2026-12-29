@@ -39,10 +39,12 @@ pub fn release_owned<T>(mut ctx: Context, move owner: Allocation<T>) needs { Dri
     finish(ctx, first)?
 }
 
-/// Release the allocation on normal return, early return, or failure.
+/// Release the allocation after the callback returns.
+/// If both release and the callback fail, return the release error.
 pub fn with_allocation<T: std.Copy>(mut ctx: Context, count: u64, streams: [Stream],
-    body: (mut Context, DeviceView<T>) -> () fails E) needs { Driver } fails { Error, E } {
+    body: (mut Context, DeviceView<T>) -> Result<(), Error>) needs { Driver } fails { Error } {
     let owner = allocate_owned<T>(mut ctx, count, streams)?
-    defer release_owned(mut ctx, move owner)?
-    body(mut ctx, owner.get_view())?
+    let result = body(mut ctx, owner.get_view())
+    release_owned(mut ctx, move owner)?
+    result?
 }

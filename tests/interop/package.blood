@@ -3,7 +3,7 @@ Package {
     src: "."
     entry: "interop.main"
     caps: [.Fs, .Stdio]
-    ffi: Ffi { symbols: ["read", "memset", "cuMemsetD32Async", "interop_impulse", "interop_spectrum"], linux: Link { libs: ["cuda"] } }
+    ffi: Ffi { symbols: ["read", "memset", "cuMemsetD32Async", "cuStreamQuery", "interop_impulse", "interop_spectrum"], linux: Link { libs: ["cuda"] } }
     deps: [
         Dep { name: "cuda", caps: [], allow_ffi: true },
         Dep { name: "cufft", caps: [], allow_ffi: true }

@@ -75,7 +75,9 @@ Release consumes the owner and invalidates copied buffer handles. If a
 wait or release fails, do not reuse the memory. Close the context to
 reclaim outstanding allocations. For a single scope,
 [`cuda.with_allocation`](../tests/interop/ownership.blood) releases the
-buffer on return or failure.
+buffer after the callback returns. Return `Result<(), cuda.Error>` from
+the callback. If both release and the callback fail, `with_allocation`
+returns the release error.
 
 ## Time a kernel
 

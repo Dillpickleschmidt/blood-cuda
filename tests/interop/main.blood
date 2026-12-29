@@ -6,6 +6,7 @@ extern service Native {
     @c_symbol("interop_spectrum") fn spectrum() -> std.ffi.CFn<fn([u8], u64) -> u64>
     fn clear(ptr: u64, value: i32, bytes: u64) -> u64 = "memset";
     fn read(fd: i32, ptr: u64, bytes: u64) -> i64 = "read";
+    fn query(stream: u64) -> i32 = "cuStreamQuery";
     fn set(ptr: u64, value: u32, count: u64, stream: u64) -> i32 = "cuMemsetD32Async";
 }
 
