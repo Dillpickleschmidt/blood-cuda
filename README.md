@@ -11,7 +11,7 @@ Clang 16+ and a C compiler available as `cc`. If your default Clang is older,
 set `BLOOD_CC` to the path of the newer compiler.
 
 ```sh
-git clone https://github.com/thevilledev/blood-cuda.git
+git clone https://github.com/Dillpickleschmidt/blood-cuda.git
 cd blood-cuda
 blood build parity.main -o parity
 sh tests/cpu.sh

@@ -1,0 +1,60 @@
+// Check changing inputs on one cuFFT plan and exclusive access to pinned memory.
+namespace interop
+
+@export("interop_impulse")
+pub fn impulse(mut data: [u8], amplitude: u64) -> u64 {
+    for i in 0u64..data.len() { data[i] = 0 }
+    std.bytes.store_u32_le_slice(mut data, 0, amplitude.to_f32().to_bits())
+    data.len()
+}
+
+@export("interop_spectrum")
+pub fn spectrum(data: [u8], amplitude: u64) -> u64 {
+    for i in 0u64..data.len() / 8 {
+        let real = std.f32.from_bits(std.bytes.load_u32_le(data, i * 8))
+        let imag = std.f32.from_bits(std.bytes.load_u32_le(data, i * 8 + 4))
+        if real != amplitude.to_f32() || imag != 0.0 { return i }
+    }
+    data.len() / 8
+}
+
+priv fn check_reuse(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, Native, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let length = 1024i32
+    let bytes = length.to_u64() * 8
+    let input = cuda.pin(mut ctx, queue, bytes)?
+    let output = cuda.pin(mut ctx, queue, bytes)?
+    let gpu = cuda.allocate(mut ctx, bytes)?
+    let alias = input
+    let write = Native.impulse()
+    let read = Native.spectrum()
+    let completed = 0u64
+    cufft.with_plan(ctx, queue, cufft.Spec { length }, []) { plan =>
+        for iteration in 0u64..65u64 {
+            let amplitude = 64 - iteration
+            if amplitude == 0 {
+                cuda.fill_pinned(ctx, input) { ptr, n =>
+                    let nested = try cuda.read_pinned(ctx, alias, read, 0)
+                    expect(nested is .Err(.InvalidBuffer), "A reader must not see a partial native write")?
+                    let upload = try cuda.upload_async(ctx, gpu, alias)
+                    expect(upload is .Err(.InvalidBuffer), "A copied handle must not upload during a write")?
+                    let _ = Native.clear(ptr, 0, n)
+                    n
+                }?
+            } else {
+                cuda.write_pinned(ctx, input, write, amplitude)?
+            }
+            cuda.upload_async(ctx, gpu, input)?
+            cufft.forward(plan, gpu)?
+            cuda.download_async(ctx, output, gpu)?
+            let bin = cuda.read_pinned(ctx, output, read, amplitude)?
+            expect(bin == length.to_u64(), "Bin $bin must match the current impulse of amplitude $amplitude")?
+            completed += 1
+        }
+    }?
+    expect(completed == 65, "One plan must process all 65 inputs before its scope ends")?
+    cuda.unpin(mut ctx, input)?
+    cuda.unpin(mut ctx, output)?
+    cuda.free(mut ctx, gpu)?
+}

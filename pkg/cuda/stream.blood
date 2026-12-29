@@ -33,7 +33,8 @@ pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, ar
 }
 
 /// A staging allocation belongs to one stream for its entire lifetime.
-/// Host accesses wait for that stream before touching pinned bytes.
+/// Host access waits for that stream. During a callback, the handle and its copies
+/// reject other access with InvalidBuffer.
 @derive(Copy)
 pub struct Pinned { priv key: u64, priv queue: Stream, priv bytes: u64 }
 
@@ -45,12 +46,14 @@ pub fn pin(mut ctx: Context, queue: Stream, bytes: u64) -> Pinned needs { Driver
     check(Driver.alloc(resolve(ctx, ctx.api.pin)?, mut ptr, bytes))?
     let _ = Driver.clear_host(ptr, 0, bytes)
     let key = std.sync.next_unique_id()
-    ctx.buffers.insert(key, ptr)
+    ctx.buffers.insert(key, std.cell.Cell.new(ptr))
     Pinned { key, queue, bytes }
 }
 
 priv fn staging(ctx: Context, host: Pinned) -> u64 fails { Error } {
-    let .Some(ptr) = ctx.buffers.get_cloned(host.key) else { fail .InvalidBuffer }
+    let .Some(slot) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
+    let ptr = slot.get()
+    if ptr == 0 { fail .InvalidBuffer }
     ptr
 }
 
@@ -85,34 +88,42 @@ pub fn download_async(ctx: Context, dst: Pinned, src: Buffer) needs { Driver } f
     check(Driver.transfer_async(resolve(ctx, ctx.api.download_async)?, staging(ctx, dst)?, address(ctx, src)?, dst.bytes, dst.queue.handle))?
 }
 
+priv fn with_pinned<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails E) -> T
+    needs { Driver } fails { Error, E } {
+    let .Some(slot) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
+    let ptr = slot.replace(0)
+    if ptr == 0 { fail .InvalidBuffer }
+    defer slot.set(ptr)
+    finish(ctx, host.queue)?
+    use_bytes(ptr)?
+}
+
 /// Write exactly the supplied byte count before returning. Never retain the pointer.
 /// A failed or short write clears the allocation.
-@inline
-pub fn fill_pinned(mut ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
+pub fn fill_pinned(ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {
-    let .Some(ptr) = ctx.buffers.remove(host.key) else { fail .InvalidBuffer }
-    defer ctx.buffers.insert(host.key, ptr)
-    finish(ctx, host.queue)?
-    errdefer { let _ = Driver.clear_host(ptr, 0, host.bytes) }
-    if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
+    with_pinned(ctx, host) { ptr =>
+        errdefer { let _ = Driver.clear_host(ptr, 0, host.bytes) }
+        if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
+    }?
 }
 
 /// Lend the whole allocation to a synchronous writer. The writer must return its size in bytes.
-pub fn write_pinned(mut ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], u64) -> u64>, arg: u64)
+pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], u64) -> u64>, arg: u64)
     needs { Driver, std.Unsafe } fails { Error } {
     if write.is_null() { fail .BadCallback }
-    fill_pinned(mut ctx, host) { ptr, bytes =>
+    fill_pinned(ctx, host) { ptr, bytes =>
         Driver.write_pinned(write.raw(), std.ffi.MutPtr.from_raw(ptr), bytes, arg)
     }?
 }
 
 /// Lend the bytes to a synchronous reader. Return its result without changing the allocation.
-pub fn read_pinned(mut ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
+pub fn read_pinned(ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
     needs { Driver, std.Unsafe } fails { Error } {
     if read.is_null() { fail .BadCallback }
-    let ptr = staging(ctx, host)?
-    finish(ctx, host.queue)?
-    Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), host.bytes, arg)
+    with_pinned(ctx, host) { ptr =>
+        Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), host.bytes, arg)
+    }?
 }
 
 pub linear struct NativeStream {

@@ -14,7 +14,11 @@ reject() {
         echo "Blood accepted a forbidden operation ($1) in $2" >&2
         exit 1
     fi
-    grep -F "rejected $1" result || { cat result >&2; exit 1; }
+    grep -F "rejected $1" result || {
+        echo "Blood must reject this operation for $1 in $2" >&2
+        cat result >&2
+        exit 1
+    }
 }
 
 reject type_argument '
@@ -30,9 +34,17 @@ pub fn mutate(data: [u8], arg: u64) -> u64 {
     arg
 }'
 reject type_mismatch '
-priv fn wrong_reader(mut ctx: cuda.Context, host: cuda.Pinned)
+priv fn wrong_reader(ctx: cuda.Context, host: cuda.Pinned)
     needs { cuda.Driver, Native, std.Unsafe } fails { cuda.Error } {
-    let _ = cuda.read_pinned(mut ctx, host, Native.writer(), 0)?
+    let _ = cuda.read_pinned(ctx, host, Native.writer(), 0)?
 }'
 reject moved_read_param '
 priv fn keep(host: cuda.Registered) -> cuda.Registered { move host }'
+reject call_aliases '
+priv fn release_during_write(mut ctx: cuda.Context, host: cuda.Pinned)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    cuda.fill_pinned(ctx, host) { _, n =>
+        cuda.unpin(mut ctx, host)?
+        n
+    }?
+}'

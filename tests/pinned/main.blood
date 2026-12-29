@@ -48,24 +48,25 @@ priv fn check_slices(mut ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffer
     let before = std.perf.heap_allocs()
     let copies = std.perf.buffer_copies()
     for seed in 1u64..65u64 {
-        cuda.write_pinned(mut ctx, input, write, seed)?
+        cuda.write_pinned(ctx, input, write, seed)?
         cuda.upload_async(ctx, gpu, input)?
         cuda.download_async(ctx, output, gpu)?
-        expect(cuda.read_pinned(mut ctx, output, read, seed)? == BYTES,
+        expect(cuda.read_pinned(ctx, output, read, seed)? == BYTES,
             "The reader must see the completed download on each reuse")?
     }
     let allocated = std.perf.heap_allocs() - before
     let copied = std.perf.buffer_copies() - copies
-    std.sys.Stdio.eprintln("64 x 4 MiB, Blood heap allocations $allocated, buffer copies $copied")
-    expect(cuda.read_pinned(mut ctx, output, read, 1)? == 0 &&
-        cuda.read_pinned(mut ctx, output, read, 64)? == BYTES, "A failed comparison must leave the data intact")?
-    let missing = try cuda.read_pinned(mut ctx, output, std.ffi.CFn.null<fn([u8], u64) -> u64>(), 0)
+    expect(copied == 0, "Pinned transfers made $copied Blood buffer copies")?
+    expect(allocated == 0, "Pinned transfers made $allocated Blood heap allocations")?
+    expect(cuda.read_pinned(ctx, output, read, 1)? == 0 &&
+        cuda.read_pinned(ctx, output, read, 64)? == BYTES, "A failed comparison must leave the data intact")?
+    let missing = try cuda.read_pinned(ctx, output, std.ffi.CFn.null<fn([u8], u64) -> u64>(), 0)
     expect(missing is .Err(.BadCallback), "A null reader must fail before the indirect call")?
-    let short = try cuda.write_pinned(mut ctx, output, write, 0)
-    expect(short is .Err(.Bounds) && cuda.read_pinned(mut ctx, output, read, 0)? == BYTES,
+    let short = try cuda.write_pinned(ctx, output, write, 0)
+    expect(short is .Err(.Bounds) && cuda.read_pinned(ctx, output, read, 0)? == BYTES,
         "A short write must clear the whole allocation and restore access")?
     cuda.unpin(mut ctx, output)?
-    let stale = try cuda.read_pinned(mut ctx, output, read, 0)
+    let stale = try cuda.read_pinned(ctx, output, read, 0)
     expect(stale is .Err(.InvalidBuffer), "A reader must reject an unpinned allocation")?
     cuda.unpin(mut ctx, input)?
 }
@@ -104,7 +105,7 @@ priv fn check_mapping(mut ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffe
     expect(Native.unmap(ptr, BYTES) == 0, "Release the mapping after the second registration")?
     let output = cuda.pin(mut ctx, queue, BYTES)?
     cuda.download_async(ctx, output, gpu)?
-    expect(cuda.read_pinned(mut ctx, output, Native.reader(), 64)? == BYTES,
+    expect(cuda.read_pinned(ctx, output, Native.reader(), 64)? == BYTES,
         "The full upload from the mapping must finish before unmap")?
     cuda.unpin(mut ctx, output)?
 }

@@ -2,6 +2,9 @@
 namespace interop
 
 extern service Native {
+    @c_symbol("interop_impulse") fn impulse() -> std.ffi.CFn<fn(mut [u8], u64) -> u64>
+    @c_symbol("interop_spectrum") fn spectrum() -> std.ffi.CFn<fn([u8], u64) -> u64>
+    fn clear(ptr: u64, value: i32, bytes: u64) -> u64 = "memset";
     fn read(fd: i32, ptr: u64, bytes: u64) -> i64 = "read";
     fn set(ptr: u64, value: u32, count: u64, stream: u64) -> i32 = "cuMemsetD32Async";
 }
@@ -42,18 +45,18 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     let fd = std.sys.Fs.open("input.bin", .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     for i in 0u64..2u64 {
-        cuda.fill_pinned(mut ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+        cuda.fill_pinned(ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
         let part = cuda.slice(data, i * 4, 4)?
         cuda.upload_async(ctx, part, host)?
         cuda.dispatch_on(ctx, queue, entry, shape, [.Device(part), .U32(2)])?
     }
     let interrupted = try {
-        cuda.fill_pinned(mut ctx, host) { _, _ => fail .Expected }?
+        cuda.fill_pinned(ctx, host) { _, _ => fail .Expected }?
         false
     } catch { Failure.Expected => true, _ => ? }
     expect(interrupted && cleared(ctx, host)?, "A writer error must propagate and clear the buffer")?
     let short = try {
-        cuda.fill_pinned(mut ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+        cuda.fill_pinned(ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
         false
     } catch { cuda.Error.Bounds => true, _ => ? }
     expect(short && cleared(ctx, host)?, "A short read must return Bounds and clear the buffer")?
@@ -63,7 +66,7 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     expect(std.bytes.load_u32_le(result, 0) == 7 && std.bytes.load_u32_le(result, 4) == 11,
         "The kernel must increment both words across reuse of the pinned buffer")?
     cuda.unpin(mut ctx, host)?
-    let stale = try cuda.fill_pinned(mut ctx, host) { _, n => n }
+    let stale = try cuda.fill_pinned(ctx, host) { _, n => n }
     expect(stale is .Err(.InvalidBuffer), "An unpinned buffer must reject writes")?
     cuda.free(mut ctx, data)?
 }
@@ -75,7 +78,7 @@ priv fn check_stream(mut ctx: cuda.Context, queue: cuda.Stream)
         cuda.with_native_stream(ctx, queue) { stream =>
             expect((try stream.device(data, 9)) is .Err(.Bounds), "A native write cannot exceed the buffer")?
             expect(stream.raw() != 0, "Native work must use the nondefault stream")?
-            expect(Native.set(stream.device(data, 8)?, 42, 2, stream.raw()) == 0, "cuMemsetD32Async failed")?
+            expect(Native.set(stream.device(data, 8)?, 42, 2, stream.raw()) == 0, "The nondefault stream must accept a native fill of both words")?
             fail .Expected
         }?
         false
@@ -99,6 +102,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
             try {
                 check_transfer(mut ctx, queue)?
                 check_stream(mut ctx, queue)?
+                check_reuse(mut ctx, queue)?
                 check_callbacks(mut ctx, queue)?
                 check_workspace(mut ctx, queue)?
                 check_double_callbacks(mut ctx, queue)?

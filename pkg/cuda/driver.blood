@@ -138,7 +138,7 @@ pub linear struct Context {
     priv destroy: u64
     priv current: u64
     priv owner: u64
-    priv buffers: Map<u64, u64>
+    priv buffers: Map<u64, std.cell.Cell<u64>>
 }
 
 pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {

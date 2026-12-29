@@ -35,6 +35,8 @@ Use `cuda.write_pinned` and `cuda.read_pinned` to work directly on a
 `cuda.Pinned` allocation. Each call waits for the buffer's stream and
 calls one function synchronously. The writer gets `mut [u8]`. The reader
 gets `[u8]`. Each function also receives one `u64` argument.
+During a callback, access through the same handle or a copy returns
+`InvalidBuffer`.
 
 Use `@export` and `@c_symbol` with matching names and signatures.
 Include both names in the package's `ffi.symbols`. The
@@ -53,10 +55,10 @@ It cannot verify the signature of a native symbol or prevent native code
 from keeping an address. Finish all access before returning.
 
 ```blood
-cuda.write_pinned(mut ctx, input, Native.writer(), seed)?
+cuda.write_pinned(ctx, input, Native.writer(), seed)?
 cuda.upload_async(ctx, gpu, input)?
 cuda.download_async(ctx, output, gpu)?
-let matched = cuda.read_pinned(mut ctx, output, Native.reader(), seed)?
+let matched = cuda.read_pinned(ctx, output, Native.reader(), seed)?
 ```
 
 The writer must return the allocation size in bytes. Any other count
@@ -72,7 +74,7 @@ Use `cuda.fill_pinned` to let a native function write directly into a
 uses the Linux `read` function.
 
 ```blood
-cuda.fill_pinned(mut ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
+cuda.fill_pinned(ctx, host) { ptr, bytes => read_value(fd, ptr, bytes)? }?
 cuda.upload_async(ctx, data, host)?
 ```
 
@@ -168,7 +170,11 @@ The default layout stores each transform in consecutive samples.
 For interleaved batches, adjacent samples belong to different transforms.
 Use positive dimensions with at most 2,147,483,647 samples in total.
 
-Reuse the plan inside the scope. Both `forward` and `inverse` queue work.
+To [reuse one plan with changing inputs](../tests/interop/reuse.blood),
+pin both host buffers on the plan's stream before `cufft.with_plan`.
+Inside the scope, repeat the write, upload, transform, download, and read.
+
+Both `forward` and `inverse` queue work.
 The scope waits for the stream before it destroys the plan.
 cuFFT allocates its own workspace by default. To reuse device memory,
 set `workspace: .Some(work)` in the spec. Align the workspace like the
