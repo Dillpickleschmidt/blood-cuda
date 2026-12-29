@@ -52,6 +52,31 @@ word once.
 - Release pinned buffers early with `cuda.unpin(mut ctx, input)?`.
   Closing the context releases outstanding pinned buffers, events and streams.
 
+## Own a device allocation
+
+Blood requires one release for each `cuda.Allocation<T>`. Keep the context
+and all listed streams alive until release. The driver must support
+`cuMemFreeAsync`.
+
+```blood
+let transfers = cuda.default_stream(ctx)
+let owner = cuda.allocate_owned<u8>(mut ctx, 4, [producer, consumer, transfers])?
+defer cuda.release_owned(mut ctx, move owner)?
+let data = owner.get_view()
+```
+
+List every stream that can use the buffer, including on error paths.
+Include the default stream for synchronous transfers and default launches.
+The library cannot detect work on an omitted stream.
+
+Before recycling a slot, stop new submissions and wait for
+`owner.finish(ctx)?` to succeed. Events still order work between streams.
+Release consumes the owner and invalidates copied buffer handles. If a
+wait or release fails, do not reuse the memory. Close the context to
+reclaim outstanding allocations. For a single scope,
+[`cuda.with_allocation`](../tests/interop/ownership.blood) releases the
+buffer on return or failure.
+
 ## Time a kernel
 
 Create two reusable events with `cuda.event(ctx)?`. On the default stream,

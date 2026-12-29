@@ -1,0 +1,48 @@
+// Check stream completion and the lifetime of views from linear allocations.
+namespace interop
+
+priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cuda.Stream, consumer: cuda.Stream)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let ready = cuda.event(ctx)?
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let host = cuda.pin(mut ctx, producer, 4)?
+    defer cuda.unpin(mut ctx, host)?
+    let default_queue = cuda.default_stream(ctx)
+    let owner = cuda.allocate_owned<u8>(mut ctx, 4, [producer, consumer, default_queue])?
+    defer cuda.release_owned(mut ctx, move owner)?
+    let data = owner.get_view()
+    let manual = try cuda.free(mut ctx, data.raw())
+    expect(manual is .Err(.InvalidBuffer), "A borrowed buffer must not release its allocation")?
+    let result: [u8; 4] = [0; 4]
+    for value in [3u8, 9u8] {
+        cuda.stage(ctx, host, [value, 0, 0, 0])?
+        cuda.upload_async(ctx, data.raw(), host)?
+        cuda.record_on(ctx, producer, ready)?
+        cuda.wait_on(ctx, consumer, ready)?
+        entry.dispatch_on(ctx, consumer, shape, [.Device(data.raw()), .U32(2)])?
+        owner.finish(ctx)?
+        data.download(ctx, mut result)?
+        expect(result[0] == value + 2, "Reuse must wait for the consumer kernel after the event")?
+    }
+}
+
+priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, producer: cuda.Stream,
+    consumer: cuda.Stream, mode: Exit) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let host = cuda.pin(mut ctx, consumer, 4)?
+    defer cuda.unpin(mut ctx, host)?
+    let saved: Option<cuda.Buffer> = .None
+    let failed = try {
+        cuda.with_allocation<u8>(mut ctx, 4, [producer, consumer]) { mut current, data =>
+            saved = .Some(data.raw())
+            cuda.upload_async(current, data.raw(), host)?
+            let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+            entry.dispatch_on(current, consumer, shape, [.Device(data.raw()), .U32(1)])?
+            if mode is .Early { return }
+            leave(mode)?
+        }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    expect(failed == (mode is .Failure), "The allocation scope must preserve the callback error")?
+    let .Some(raw) = saved else { fail .Mismatch }
+    expect((try cuda.address(ctx, raw)) is .Err(.InvalidBuffer), "A raw copy must expire on every exit")?
+}

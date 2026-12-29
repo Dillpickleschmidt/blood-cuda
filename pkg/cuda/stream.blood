@@ -9,6 +9,9 @@ priv fn check_stream(ctx: Context, queue: Stream) fails { Error } {
     if queue.scope != 0 && !ctx.scopes.contains(queue.scope) { fail .InvalidStream }
 }
 
+/// Include the default stream for default launches and synchronous transfers.
+pub fn default_stream(ctx: Context) -> Stream { Stream { owner: ctx.owner, handle: 0 } }
+
 /// Nonblocking streams require explicit ordering with the default stream.
 pub fn stream(ctx: Context) -> Stream needs { Driver } fails { Error } {
     let handle: u64 = 0

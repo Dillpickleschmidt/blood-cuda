@@ -33,6 +33,7 @@ pub extern service Driver {
     @indirect priv fn zero(fp: u64, dst: u64, value: u8, bytes: u64) -> i32;
     @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
     @indirect priv fn alloc(fp: u64, mut ptr: u64, bytes: u64) -> i32;
+    @indirect priv fn free_async(fp: u64, ptr: u64, stream: u64) -> i32;
     @indirect priv fn free(fp: u64, ptr: u64) -> i32;
     @indirect priv fn upload(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32;
     @indirect priv fn download(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32;
@@ -87,6 +88,7 @@ priv struct Functions {
     priv param_info: u64
     priv launch_kernel: u64
     priv mem_alloc_v2: u64
+    priv mem_free_async: u64
     priv mem_free_v2: u64
     priv mem_get_info_v2: u64
     priv memcpy_dto_d_v2: u64
@@ -119,6 +121,7 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         param_info: Driver.symbol(lib, c"cuFuncGetParamInfo"),
         launch_kernel: Driver.symbol(lib, c"cuLaunchKernel"),
         mem_alloc_v2: Driver.symbol(lib, c"cuMemAlloc_v2"),
+        mem_free_async: Driver.symbol(lib, c"cuMemFreeAsync"),
         mem_free_v2: Driver.symbol(lib, c"cuMemFree_v2"),
         mem_get_info_v2: Driver.symbol(lib, c"cuMemGetInfo_v2"),
         memcpy_dto_d_v2: Driver.symbol(lib, c"cuMemcpyDtoD_v2"),

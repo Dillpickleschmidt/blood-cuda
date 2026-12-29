@@ -40,10 +40,13 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     let module = cuda.load_fatbin(ctx, code)?
     let entry = cuda.kernel(ctx, module, c"increment")?
     let bound = cuda.bind(ctx, entry, [.Device, .U32])?
+    let consumer = cuda.stream(ctx)?
+    check_owner(mut ctx, bound, queue, consumer)?
     let exits: [Exit; 3] = [.Normal, .Early, .Failure]
     for mode in exits {
         check_context(ctx, mode)?
         check_scopes(mut ctx, bound, mode)?
+        check_release(mut ctx, bound, queue, consumer, mode)?
     }
     let shape = cuda.Launch { grid_x: 1, block_x: 1 }
     let host = cuda.pin(mut ctx, queue, 4)?

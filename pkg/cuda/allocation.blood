@@ -1,0 +1,48 @@
+// Own a device allocation and wait for its streams before release.
+namespace cuda
+
+pub linear struct Allocation<T> {
+    priv data: DeviceView<T>
+    priv first: Stream
+    priv others: Vec<Stream>
+}
+
+/// List every stream that can use the allocation, including on failure paths.
+/// An empty list returns InvalidStream. Release requires cuMemFreeAsync.
+pub fn allocate_owned<T: std.Copy>(mut ctx: Context, count: u64, streams: [Stream]) -> Allocation<T>
+    needs { Driver } fails { Error } {
+    if streams.is_empty() { fail .InvalidStream }
+    for queue in streams { check_stream(ctx, queue)? }
+    if ctx.api.mem_free_async == 0 || ctx.api.stream_sync == 0 { fail .MissingSymbol }
+    let data = allocate_typed<T>(mut ctx, count)?
+    data.buffer.borrowed = true
+    Allocation<T> { data, first: streams[0], others: streams[1..].to_vec() }
+}
+
+/// Borrow the typed view. free rejects the underlying buffer with InvalidBuffer.
+pub fn Allocation.get_view<T>(owner: Allocation<T>) -> view DeviceView<T> { owner.data }
+
+/// Reuse the storage only after all listed streams finish successfully.
+pub fn Allocation.finish<T>(owner: Allocation<T>, ctx: Context) needs { Driver } fails { Error } {
+    finish(ctx, owner.first)?
+    for queue in owner.others { finish(ctx, queue)? }
+}
+
+/// Release in the allocating context before any listed stream expires.
+/// Wait for the other streams, then queue the free on the first and wait for it.
+pub fn release_owned<T>(mut ctx: Context, move owner: Allocation<T>) needs { Driver } fails { Error } {
+    let Allocation { data, first, others } = move owner
+    let .Some(ptr) = ctx.buffers.remove(data.buffer.key) else { fail .InvalidBuffer }
+    check_stream(ctx, first)?
+    for queue in others { finish(ctx, queue)? }
+    check(Driver.free_async(resolve(ctx, ctx.api.mem_free_async)?, ptr.get(), first.handle))?
+    finish(ctx, first)?
+}
+
+/// Release the allocation on normal return, early return, or failure.
+pub fn with_allocation<T: std.Copy>(mut ctx: Context, count: u64, streams: [Stream],
+    body: (mut Context, DeviceView<T>) -> () fails E) needs { Driver } fails { Error, E } {
+    let owner = allocate_owned<T>(mut ctx, count, streams)?
+    defer release_owned(mut ctx, move owner)?
+    body(mut ctx, owner.get_view())?
+}
