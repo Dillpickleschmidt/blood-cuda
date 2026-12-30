@@ -5,7 +5,7 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R pkg/cuda pkg/cufft tests/interop "$dir/"
 cd "$dir"
-echo 'Workspace { members: ["cuda", "cufft", "interop"], toolchain: "0.0.26" }' > workspace.blood
+echo 'Workspace { members: ["cuda", "cufft", "interop"], toolchain: "0.0.27" }' > workspace.blood
 blood check
 
 reject() {

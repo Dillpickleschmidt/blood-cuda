@@ -5,7 +5,7 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R pkg/cuda pkg/cusolver tests/solver "$dir/"
 cd "$dir"
-echo 'Workspace { members: ["cuda", "cusolver", "solver"], toolchain: "0.0.26" }' > workspace.blood
+echo 'Workspace { members: ["cuda", "cusolver", "solver"], toolchain: "0.0.27" }' > workspace.blood
 if [ -n "${CUDA_HOME:-}" ]; then
     lib="$CUDA_HOME/lib64"
 else

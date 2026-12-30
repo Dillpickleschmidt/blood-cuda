@@ -14,7 +14,7 @@ next token with argmax.
 
 ## Reproduce
 
-Use Linux x86-64, Blood 0.0.26, Clang 16+, Python 3.12, an NVIDIA GPU
+Use Linux x86-64, Blood 0.0.27, Clang 16+, Python 3.12, an NVIDIA GPU
 of compute capability 7.5+ and a local checkout of blood-incantation
 containing `decode_ptx()` (tested at `f88820c498e426166b139a587bea720e34308699`).
 Run from the blood-cuda root. Allow several GB for weights and temporary

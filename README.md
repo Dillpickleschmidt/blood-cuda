@@ -6,7 +6,7 @@ You can build and test without a GPU or the CUDA Toolkit.
 
 ## Try it on a CPU
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
+Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27),
 Clang 16+ and a C compiler available as `cc`. If your default Clang is older,
 set `BLOOD_CC` to the path of the newer compiler.
 
