@@ -1,4 +1,4 @@
-// Check parameter layouts, GPU results, and heap use for small bound launches.
+/// Check parameter layouts, GPU results, and heap use for small bound launches.
 namespace layout
 
 @derive(Copy)

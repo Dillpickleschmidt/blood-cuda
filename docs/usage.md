@@ -55,7 +55,7 @@ Use `cuda.allocate_typed<T>` or `cuda.device_view<T>` to count elements in
 asynchronous copies, or `cuda.free`. Free only the root allocation.
 [Typed FFTs](../tests/interop/scopes.blood) use two scalars per complex value.
 
-The helpers wait on return, early exit, or failure. A callback error takes
+The helpers wait on return, early exit, or failure. For the three helpers below, a callback error takes
 precedence over a cleanup error.
 
 - `cuda.with_context` waits for all context work before closing.
@@ -63,7 +63,7 @@ precedence over a cleanup error.
 - Use `cuda.with_pinned` for host buffers on a scoped stream. It waits for
   that stream before freeing the buffer.
 
-## Load and launch PTX
+## Load PTX and choose an argument format
 
 Pass trusted PTX bytes with a single trailing NUL to `cuda.load`.
 Look up the entry by name with `cuda.kernel`. The
@@ -81,6 +81,43 @@ Keep allocations alive until `cuda.sync(ctx)?` completes. Raw addresses from
 `cuda.address` become invalid when the allocation is freed. For work on
 other streams, see [stream ordering](streams.md).
 
+## Launch a kernel in Blood
+
+For the [parity example](../examples/parity/main.blood)'s `double_values` entry, you can replace the manual argument
+packing and first `cuda.launch` call with a typed dispatch. Each thread handles
+one float, so the block must match the four-element buffer.
+
+```blood
+let shape = cuda.Launch { grid_x: 1, block_x: 4 }
+cuda.dispatch(ctx, twice, shape, [.Device(buffer)])?
+```
+
+Keep `ptr` for the second kernel's `cuda.write_global` call and synchronize
+before reading the result.
+
+### Check a kernel layout
+
+Bind the parameter types once before a loop. For the same `double_values`
+entry, use the bound kernel for each launch.
+
+```blood
+let checked = cuda.bind(ctx, twice, [.Device])?
+checked.dispatch(ctx, shape, [.Device(buffer)])?
+```
+
+`cuda.bind` checks the parameter count, offsets and sizes against the driver.
+CUDA cannot distinguish `U32` from `F32` or `Device` from `U64`. Use the
+types in the kernel declaration. Each call to `checked.dispatch` or
+`checked.dispatch_on` checks the arguments against your declaration without
+another layout query. A mismatch returns `BadLaunch`.
+
+If the driver lacks `cuFuncGetParamCount` or `cuFuncGetParamInfo`, binding
+returns `MissingSymbol`. You can still use `cuda.dispatch` and
+`cuda.dispatch_on` without layout checks, or pass raw bytes to `cuda.launch`.
+
+Run `blood run layout.main` on a GPU with both driver functions to
+[test the layout checks](../tests/layout/main.blood).
+
 ## Handle errors
 
 Catch `cuda.Error.NoDriver` if your app can fall back to the CPU when
@@ -88,11 +125,3 @@ the library is missing. `cuda.Error.Cuda(status)` carries the numeric
 driver status. A synchronization call can report a failure from earlier
 work. See the [parity entry point](../examples/parity/main.blood) for
 an example that maps errors to process exit codes.
-
-## Related libraries
-
-| Project                                                                                          | Focus                                                                                                                                                                   | Difference here                                                                    |
-| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| [atbender/blood-kernels](https://github.com/atbender/blood-kernels/blob/main/cuda/package.blood) | Links CUDA on Linux, generates PTX and [checks typed arguments](https://github.com/atbender/blood-kernels/blob/main/cuda/launch.blood) using driver parameter metadata. | Runtime loading, caller-packed argument bytes and whole u64 module globals.        |
-| [Blood gpu](https://github.com/anomalyco/blood/tree/dev/pkg/gpu)                                 | Portable GPU host primitives, resource tracking and a simulated backend.                                                                                                | Direct NVIDIA driver execution with a private context.                             |
-| [BML bml.gpu](https://github.com/mozayed007/BML/tree/main/packages/gpu)                          | CPU-default ML backend with optional CUDA through a runtime-loaded C shim.                                                                                              | Direct Blood FFI for user-supplied PTX. The application chooses fallback behavior. |

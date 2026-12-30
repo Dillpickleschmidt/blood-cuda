@@ -1,4 +1,4 @@
-// Verify f32 and f64 Hermitian eigendecomposition residuals, orthonormality, and errors.
+/// Verify f32 and f64 Hermitian eigendecomposition residuals, orthonormality, and errors.
 namespace solver
 
 priv struct HermitianCase {

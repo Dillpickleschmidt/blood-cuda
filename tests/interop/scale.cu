@@ -1,4 +1,4 @@
-// Scale the complex input by the factor in the callback data.
+/** Scale the complex input by the factor in the callback data. */
 #include <cufft.h>
 
 __device__ cufftComplex scale(void *input, unsigned long long offset, void *info, void *) {

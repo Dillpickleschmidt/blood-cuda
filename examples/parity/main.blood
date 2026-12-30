@@ -1,4 +1,4 @@
-// Compare two PTX kernels on CUDA device 0 with the expected values.
+/// Compare two PTX kernels on CUDA device 0 with the expected values.
 namespace parity
 
 // Exercise both parameter conventions on the same four f32 values.

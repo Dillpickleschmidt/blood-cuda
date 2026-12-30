@@ -1,4 +1,4 @@
-// Compute eigenvalues and optional eigenvectors of Hermitian complex matrices.
+/// Compute eigenvalues and optional eigenvectors of Hermitian complex matrices.
 namespace cusolver
 
 /// Select eigenvalues only or eigenvalues with in-place eigenvectors.

@@ -1,4 +1,4 @@
-// Multiply the output of each transform by two.
+/** Multiply the output of each transform by two. */
 #include <cufft.h>
 
 __device__ void twice(void *output, unsigned long long offset, cufftComplex point, void *, void *) {

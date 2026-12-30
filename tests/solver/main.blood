@@ -1,4 +1,4 @@
-// Check complex Cholesky solves and Hermitian eigensystems on nonblocking streams.
+/// Check complex Cholesky solves and Hermitian eigensystems on nonblocking streams.
 namespace solver
 
 @derive(Copy)

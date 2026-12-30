@@ -1,4 +1,4 @@
-// Pass the lower triangle from cuBLAS directly to cuSOLVER on a nondefault stream.
+/// Pass the lower triangle from cuBLAS directly to cuSOLVER on a nondefault stream.
 namespace joint
 
 @derive(Copy)

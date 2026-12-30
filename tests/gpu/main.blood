@@ -1,4 +1,4 @@
-// Check buffer lifetimes, stream handoffs, typed launches, and projection results.
+/// Check buffer lifetimes, stream handoffs, typed launches, and projection results.
 namespace projection
 
 @derive(Copy)

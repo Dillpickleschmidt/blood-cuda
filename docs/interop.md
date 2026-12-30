@@ -1,9 +1,11 @@
 # Use native code, cuFFT, cuBLAS, and cuSOLVER
 
-The `cuda` package loads the driver at runtime. You can use it without
-the CUDA Toolkit. Each math package links its own NVIDIA library.
-Keep the same CUDA context current on the calling thread for each scope.
+Start with [the CUDA package](usage.md). Keep the same context current on the calling thread.
 Use `cuda.on(ctx, queue)` to pass the context and stream together.
+
+- [Load a fatbin](#load-a-cuda-c-kernel) or [submit work to a native library](#submit-native-work).
+- For pinned memory, [borrow a slice](#borrow-pinned-bytes), [write through a pointer](#fill-pinned-memory-from-native-code), or [register your own allocation](#register-existing-host-memory).
+- For math operations, [add the required package](#add-a-math-package).
 
 ## Load a CUDA C++ kernel
 
@@ -142,13 +144,22 @@ Use only the supplied stream. Order work on other streams with
 [events](streams.md). The library cannot enforce these rules in native code.
 A Blood trap skips deferred cleanup.
 
+## Add a math package
+
+Add `pkg/cuda` and the package you need to your workspace. Grant both dependencies FFI access.
+Inside `provide { std.Unsafe }`, provide `cuda.Driver` and the service in the table.
+
+| Operation                                                                                                | Package                         | Service            | Example manifest                          |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------ | ----------------------------------------- |
+| [Fourier transforms](#run-cufft)                                                                         | [pkg/cufft](../pkg/cufft)       | `cufft.Library`    | [cuFFT](../tests/interop/package.blood)   |
+| [Matrix products and triangular solves](#queue-complex-products-and-triangular-solves)                   | [pkg/cublas](../pkg/cublas)     | `cublas.Library`   | [cuBLAS](../tests/blas/package.blood)     |
+| [Cholesky solves](#solve-a-complex-hermitian-system) and [eigenvalues](#compute-a-hermitian-eigensystem) | [pkg/cusolver](../pkg/cusolver) | `cusolver.Library` | [cuSOLVER](../tests/solver/package.blood) |
+
+Each package links its own NVIDIA library. See [library paths and tests](#run-the-gpu-tests).
+
 ## Run cuFFT
 
-Add [pkg/cufft](../pkg/cufft) to your workspace alongside `pkg/cuda`.
-Give both dependencies FFI access as in the [test manifest](../tests/interop/package.blood).
-Provide `cufft.Library` with `cuda.Driver` inside `provide { std.Unsafe }`.
-The optional package links `libcufft`. Use matching cuFFT, nvJitLink,
-NVRTC and nvcc versions. The tests use CUDA Toolkit 13.5.
+Use matching cuFFT, nvJitLink, NVRTC, and nvcc versions. The tests use CUDA Toolkit 13.5.
 
 ```blood
 let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved }
@@ -197,12 +208,6 @@ See the [two-callback transform](../tests/interop/transforms.blood).
 Plans without callbacks request LTO with `NVFFT_PLAN_PROPERTY_INT64_PATIENT_JIT`.
 Allow extra time for the first plan. `cufft.Error.Status` carries the native error code.
 
-On an RTX 3080 Laptop GPU with cuFFT 12.5.0.65, Compute Sanitizer
-reported one 4,335,936-byte allocation after destruction of a contiguous
-8,192-point double plan. A native cuFFT program gave the same result
-after one or three plans. The interleaved two-transform case passed
-the leak check with patient JIT enabled.
-
 ## View complex matrices
 
 Store columns contiguously. Each complex element has two scalars, real part first.
@@ -224,10 +229,6 @@ not extend the allocation's lifetime. After release, operations that resolve
 its device address return `cuda.Error.InvalidBuffer`.
 
 ## Queue complex products and triangular solves
-
-Add [pkg/cublas](../pkg/cublas) and `pkg/cuda` to the workspace.
-Give both packages FFI access as in the [cuBLAS test](../tests/blas/package.blood).
-Provide `cuda.Driver` and `cublas.Library` inside `provide { std.Unsafe }`.
 
 Wrap each input in `cublas.Operand`. The default operation is `.Normal`.
 Use `.Adjoint` for a conjugate transpose. For two column vectors with the same
@@ -256,11 +257,6 @@ for queued work on exit. After an error, confirm completion before reuse.
   not test for singularity.
 
 ## Solve a complex Hermitian system
-
-Add [pkg/cusolver](../pkg/cusolver) and `pkg/cuda` to the workspace.
-Give both packages FFI access as in the [solver test](../tests/solver/package.blood).
-Provide `cusolver.Library` and `cuda.Driver` inside `provide { std.Unsafe }`.
-Only the solver package links `libcusolver`.
 
 For the raw buffer API, use a positive-definite Hermitian matrix with `n` rows and `n` columns.
 Store each column contiguously. Use pairs of `f64` values (real first)
@@ -323,24 +319,35 @@ the solver did not converge.
 
 ## Run the GPU tests
 
-Run the borrow checks without a GPU. The shared memory test requires
-an NVIDIA GPU and Python 3.8 or later with `os.memfd_create` on Linux.
+Run `sh tests/reject.sh` without a GPU.
+The shared memory test requires an NVIDIA GPU and Python with `os.memfd_create` on Linux.
+The command below also runs Compute Sanitizer.
 
 ```sh
-sh tests/pinned/borrows.sh
 sh tests/pinned/run.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 ```
 
 Set `CUDA_HOME` to the toolkit directory or put `nvcc` on `PATH`.
 For a separate build, add the toolkit's `lib64` directory to
-`LIBRARY_PATH` and `LD_LIBRARY_PATH`. The test scripts set these paths.
+`LIBRARY_PATH` and `LD_LIBRARY_PATH`. `tests/math.sh` sets these paths.
 
 ```sh
-sh tests/interop.sh
-sh tests/blas.sh
-sh tests/solver.sh
+sh tests/math.sh interop
+sh tests/math.sh blas
+sh tests/math.sh solver
 sh tests/math.sh joint
-sh tests/interop.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
-sh tests/blas.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
-sh tests/solver.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 ```
+
+To check device memory, pass Compute Sanitizer to `sh tests/math.sh <name>`.
+
+```sh
+sh tests/math.sh interop compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
+```
+
+### Known cuFFT diagnostic
+
+On an RTX 3080 Laptop GPU with cuFFT 12.5.0.65, Compute Sanitizer
+reported one 4,335,936-byte allocation after destruction of a contiguous
+8,192-point double plan. A native cuFFT program gave the same result
+after one or three plans. The interleaved two-transform case passed
+the leak check with patient JIT enabled.

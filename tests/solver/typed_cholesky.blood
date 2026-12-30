@@ -1,4 +1,4 @@
-// Verify typed f32 and f64 Cholesky factorization, solves, and validation errors.
+/// Verify typed f32 and f64 Cholesky factorization, solves, and validation errors.
 namespace solver
 
 priv fn two_by_two_f64() -> Vec<f64> {

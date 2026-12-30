@@ -1,4 +1,4 @@
-// Check buffer bounds, PTX termination, and launch dimensions.
+/// Check buffer bounds, PTX termination, and launch dimensions.
 namespace cuda
 
 test "byte bounds include the final element without wrapping" {

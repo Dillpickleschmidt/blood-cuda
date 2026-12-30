@@ -1,4 +1,4 @@
-// Record CUDA events and measure the time between them.
+/// Record CUDA events and measure the time between them.
 namespace cuda
 
 /// Context-owned. Re-record an event to reuse it between iterations.

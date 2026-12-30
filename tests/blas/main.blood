@@ -1,4 +1,4 @@
-// Verify typed complex cuBLAS operations, error paths, and stream cleanup on the GPU.
+/// Verify typed complex cuBLAS operations, error paths, and stream cleanup on the GPU.
 namespace blas
 
 @derive(Copy, Eq)

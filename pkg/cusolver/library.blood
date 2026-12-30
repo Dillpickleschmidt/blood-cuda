@@ -1,4 +1,4 @@
-// Bind cuSOLVER dense operations and share handle and workspace helpers.
+/// Bind cuSOLVER dense operations and share handle and workspace helpers.
 namespace cusolver
 
 pub extern service Library {

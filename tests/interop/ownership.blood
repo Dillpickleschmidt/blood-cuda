@@ -1,4 +1,4 @@
-// Check stream completion and the lifetime of views from linear allocations.
+/// Check stream completion and the lifetime of views from linear allocations.
 namespace interop
 
 @derive(Copy)

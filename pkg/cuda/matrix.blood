@@ -1,4 +1,4 @@
-// View interleaved complex values as a dense column-major matrix.
+/// View interleaved complex values as a dense column-major matrix.
 namespace cuda
 
 /// Each element stores its real part followed by its imaginary part.

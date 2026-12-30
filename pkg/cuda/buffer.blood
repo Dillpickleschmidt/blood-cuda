@@ -1,4 +1,4 @@
-// Manage device allocations, slices, and transfers.
+/// Manage device allocations, slices, and transfers.
 namespace cuda
 
 @derive(Copy)

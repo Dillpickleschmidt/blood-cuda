@@ -1,4 +1,4 @@
-// Verify complex lower HERK scaling/accumulation and left lower non-unit TRSM solves.
+/// Verify complex lower HERK scaling/accumulation and left lower non-unit TRSM solves.
 namespace blas
 
 priv fn herk_sentinel() -> Vec<f64> {

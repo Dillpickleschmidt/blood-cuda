@@ -1,4 +1,4 @@
-// Manage CUDA streams, pinned transfers, and native stream scopes.
+/// Manage CUDA streams, pinned transfers, and native stream scopes.
 namespace cuda
 
 @derive(Copy)

@@ -1,4 +1,4 @@
-// Run scoped complex cuBLAS matrix operations on a CUDA stream.
+/// Run scoped complex cuBLAS matrix operations on a CUDA stream.
 namespace cublas
 
 pub extern service Library {

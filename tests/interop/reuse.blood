@@ -1,4 +1,4 @@
-// Check changing inputs on one cuFFT plan and exclusive access to pinned memory.
+/// Check changing inputs on one cuFFT plan and exclusive access to pinned memory.
 namespace interop
 
 @export("interop_impulse")

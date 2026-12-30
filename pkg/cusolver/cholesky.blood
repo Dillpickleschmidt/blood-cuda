@@ -1,4 +1,4 @@
-// Factor complex Hermitian positive-definite matrices and solve with the lower factor.
+/// Factor complex Hermitian positive-definite matrices and solve with the lower factor.
 namespace cusolver
 
 /// A square column-major complex f64 matrix. Align the buffer to 16 bytes.

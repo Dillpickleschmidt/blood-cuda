@@ -1,4 +1,4 @@
-// Load PTX or fatbin modules, bind parameter layouts, and submit kernel launches.
+/// Load PTX or fatbin modules, bind parameter layouts, and submit kernel launches.
 namespace cuda
 
 @derive(Copy)

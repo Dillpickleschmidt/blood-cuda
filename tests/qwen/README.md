@@ -1,20 +1,13 @@
 # Qwen3-0.6B on a single GPU
 
-This batch-one benchmark runs all 28 transformer layers in Blood with PTX
-from [blood-incantation #49](https://github.com/thevilledev/blood-incantation/pull/49).
-Python prepares the fixture and checks the result against CPU Transformers.
-The decoder executable uses Blood and the NVIDIA driver alone.
-
-The fixture uses the five-token prompt “The capital of France is” and
-32 greedy steps. Model dimensions, tied embeddings and a 64-position KV
-cache are fixed in the runner. Matrices use f16 weights with f32 accumulation.
-Scales, activations, rotary tables and cache entries use f32. Each layer writes
-keys and values directly into its current cache row. The GPU chooses the
-next token with argmax.
+Compare GPU output with a CPU Transformers reference, then measure single-request latency and throughput.
+The benchmark uses [generated PTX](https://github.com/thevilledev/blood-incantation/pull/49),
+the prompt "The capital of France is", and 32 greedy steps.
+Python prepares and checks the fixture. The decoder needs only Blood and the NVIDIA driver.
 
 ## Reproduce
 
-Use Linux x86-64, Blood 0.0.27, Clang 16+, Python 3.12, an NVIDIA GPU
+Use Linux x86-64, Blood 0.0.28, Clang 16+, Python 3.12, an NVIDIA GPU
 of compute capability 7.5+ and a local checkout of blood-incantation
 containing `decode_ptx()` (tested at `f88820c498e426166b139a587bea720e34308699`).
 Run from the blood-cuda root. Allow several GB for weights and temporary

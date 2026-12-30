@@ -1,4 +1,4 @@
-// Check direct native writes and asynchronous work on a nonblocking stream.
+/// Check direct native writes and asynchronous work on a nonblocking stream.
 namespace interop
 
 extern service Native {

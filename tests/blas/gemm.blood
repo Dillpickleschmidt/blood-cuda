@@ -1,4 +1,4 @@
-// Verify non-square complex GEMM across all normal and adjoint combinations.
+/// Verify non-square complex GEMM across all normal and adjoint combinations.
 namespace blas
 
 priv fn data_a23() -> Vec<f64> {

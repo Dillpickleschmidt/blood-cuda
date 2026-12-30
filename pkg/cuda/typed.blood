@@ -1,4 +1,4 @@
-// View device buffers as typed elements and expose the underlying buffer.
+/// View device buffers as typed elements and expose the underlying buffer.
 namespace cuda
 
 @derive(Copy)

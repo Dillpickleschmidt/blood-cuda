@@ -2,31 +2,31 @@
 set -eu
 app=$1
 shift
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
 case "$app" in
-    blas|solver)
-        cp -R "pkg/cu$app" "$dir/"
-        libs="\"cu$app\""
-        ;;
-    joint)
-        cp -R pkg/cublas pkg/cusolver "$dir/"
-        libs='"cublas", "cusolver"'
-        ;;
+    blas|solver|joint|interop) ;;
     *) exit 2 ;;
 esac
-cp -R pkg/cuda "tests/$app" "$dir/"
-cd "$dir"
-printf 'Workspace { members: ["cuda", %s, "%s"], toolchain: "0.0.27" }\n' "$libs" "$app" > workspace.blood
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
 if [ -n "${CUDA_HOME:-}" ]; then
-    lib="$CUDA_HOME/lib64"
+    nvcc="$CUDA_HOME/bin/nvcc"
 else
     nvcc=$(readlink -f "$(command -v nvcc)")
-    lib="${nvcc%/bin/nvcc}/lib64"
 fi
+lib="${nvcc%/bin/nvcc}/lib64"
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 blood check
 blood lint
-blood build "$app.main" --opt 1 -o "$app-test"
+blood build "$app.main" --opt 1 -o "$dir/$app-test"
+if [ "$app" = interop ]; then
+    "$nvcc" --fatbin -arch=native tests/interop/increment.cu -o "$dir/increment.fatbin"
+    for name in scale store; do
+        "$nvcc" --fatbin -arch=native -dc -dlto "tests/interop/$name.cu" -o "$dir/$name.fatbin"
+    done
+    printf '\005\000\000\000\011\000\000\000\007' > "$dir/input.bin"
+fi
+cd "$dir"
 "$@" "./$app-test"

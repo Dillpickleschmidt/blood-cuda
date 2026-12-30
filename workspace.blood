@@ -1,4 +1,13 @@
 Workspace {
-    members: ["pkg/cuda", "examples/parity", "tests/layout", "tests/pinned"]
-    toolchain: "0.0.27"
+    members: [
+        "pkg/*",
+        "examples/parity",
+        "tests/layout",
+        "tests/pinned",
+        "tests/interop",
+        "tests/blas",
+        "tests/solver",
+        "tests/joint"
+    ]
+    toolchain: "0.0.28"
 }

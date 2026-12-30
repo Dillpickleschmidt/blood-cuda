@@ -1,4 +1,4 @@
-// Run greedy Qwen decoding, write validation logits, and time vocabulary GEMV.
+/// Run greedy Qwen decoding, write validation logits, and time vocabulary GEMV.
 namespace qwen
 
 priv fn next_token(ctx: cuda.Context, m: Model, mut token_bytes: Vec<u8>) needs { cuda.Driver } fails { cuda.Error } {

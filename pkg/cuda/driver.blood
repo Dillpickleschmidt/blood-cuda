@@ -1,4 +1,4 @@
-// Load the CUDA driver and manage the current context.
+/// Load the CUDA driver and manage the current context.
 namespace cuda
 
 // Linux x86-64: pointers, CUdeviceptr and size_t all occupy one u64.

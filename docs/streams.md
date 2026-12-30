@@ -1,9 +1,7 @@
 # Order transfers across streams
 
-The [two-stream test](../tests/gpu/main.blood) uploads four bytes on a
-producer stream. A consumer stream waits for the upload, increments one
-32-bit word and downloads it. The host can queue both streams before
-waiting for the result.
+Use an event to pass a buffer between streams without a wait on the host.
+The [two-stream example](../tests/gpu/main.blood) uploads data on one stream and runs a kernel on the other.
 
 ## Hand off a device buffer
 
@@ -35,8 +33,7 @@ let result: [u8; 4] = [0; 4]
 cuda.read_staged(ctx, output, mut result)?
 ```
 
-The result is `[2, 2, 3, 4]`. The kernel increments the little-endian
-word once.
+`read_staged` waits for the download. The result is `[2, 2, 3, 4]`.
 
 ## Reuse memory safely
 

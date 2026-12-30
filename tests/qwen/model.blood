@@ -1,4 +1,4 @@
-// Load Qwen GPU weights and kernels, and run single-token forward passes.
+/// Load Qwen GPU weights and kernels, and run single-token forward passes.
 namespace qwen
 
 priv const VOCAB: u64 = 151936

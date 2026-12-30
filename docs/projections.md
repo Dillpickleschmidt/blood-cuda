@@ -9,10 +9,8 @@ git clone https://github.com/thevilledev/blood-incantation.git ../blood-incantat
 sh tests/gpu.sh ../blood-incantation
 ```
 
-The script builds a temporary workspace with `pkg/ptx`. It checks byte
-offsets, context ownership and stream ordering, times kernel launches,
-then compares every output against a CPU dot product for 1, 32 and 33
-rows, with and without bias.
+The script builds a temporary workspace with `pkg/ptx`. It checks stream ordering,
+times the kernels, and compares GPU results with CPU dot products.
 
 ## Launch without bias
 

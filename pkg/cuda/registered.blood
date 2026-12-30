@@ -1,4 +1,4 @@
-// Register caller-owned host memory for transfers on one nonblocking stream.
+/// Register caller-owned host memory for transfers on one nonblocking stream.
 namespace cuda
 
 pub linear struct Registered {

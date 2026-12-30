@@ -1,4 +1,4 @@
-// Run in-place complex transforms on a CUDA stream.
+/// Run in-place complex transforms on a CUDA stream.
 namespace cufft
 
 pub extern service Library {

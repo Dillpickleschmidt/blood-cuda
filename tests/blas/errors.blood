@@ -1,4 +1,4 @@
-// Verify shape checks, aliasing rejection, buffer liveness, and callback cleanup.
+/// Verify shape checks, aliasing rejection, buffer liveness, and callback cleanup.
 namespace blas
 
 priv fn gemm_invalid(blas: cublas.Blas, a: cublas.Operand<f32>,

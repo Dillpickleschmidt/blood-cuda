@@ -1,4 +1,4 @@
-// Check element bounds, FFT precision, and resource cleanup on every scope exit.
+/// Check element bounds, FFT precision, and resource cleanup on every scope exit.
 namespace interop
 
 priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)

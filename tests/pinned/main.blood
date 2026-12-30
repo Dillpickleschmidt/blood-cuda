@@ -1,4 +1,4 @@
-// Reuse pinned slices and a shared file mapping on a nonblocking CUDA stream.
+/// Reuse pinned slices and a shared file mapping on a nonblocking CUDA stream.
 namespace pinned
 
 extern service Native {

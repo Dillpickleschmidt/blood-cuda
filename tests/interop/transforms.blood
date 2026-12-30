@@ -1,4 +1,4 @@
-// Check interleaved batches, JIT callbacks, and caller-managed work areas.
+/// Check interleaved batches, JIT callbacks, and caller-managed work areas.
 namespace interop
 
 priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
