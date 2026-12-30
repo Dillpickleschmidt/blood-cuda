@@ -31,7 +31,6 @@ Exit code `77` means the process cannot load `libcuda.so.1`. For exit code `1`, 
 - [Coordinate streams and release memory safely](docs/streams.md).
 - [Use pinned memory, native code, cuFFT, cuBLAS, and cuSOLVER](docs/interop.md).
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.
-- [Test a language model on the GPU](tests/qwen/README.md) with the optional Qwen3-0.6B benchmark.
 
 Run `blood check && blood lint && blood test` for the offline workspace checks.
 See [GPU tests](docs/interop.md#run-the-gpu-tests) for the optional packages.
