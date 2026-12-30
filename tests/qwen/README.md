@@ -1,17 +1,14 @@
 # Qwen3-0.6B on a single GPU
 
-Compare GPU output with a CPU Transformers reference, then measure single-request latency and throughput.
-The benchmark uses [generated PTX](https://github.com/thevilledev/blood-incantation/pull/49),
-the prompt "The capital of France is", and 32 greedy steps.
-Python prepares and checks the fixture. The decoder needs only Blood and the NVIDIA driver.
+This optional benchmark runs a language model on one NVIDIA GPU.
+Python prepares the weights and compares 32 generated tokens with a CPU reference.
+Only the benchmark needs the model and Python.
 
-## Reproduce
+## Run the benchmark
 
-Use Linux x86-64, Blood 0.0.28, Clang 16+, Python 3.12, an NVIDIA GPU
-of compute capability 7.5+ and a local checkout of blood-incantation
-containing `decode_ptx()` (tested at `f88820c498e426166b139a587bea720e34308699`).
-Run from the blood-cuda root. Allow several GB for weights and temporary
-files. The CPU reference uses PyTorch and Transformers.
+Use Linux x86-64, Blood 0.0.28, Clang 16 or later, Python 3.12, and an NVIDIA GPU with compute capability 7.5 or later.
+Clone [blood-incantation](https://github.com/thevilledev/blood-incantation) next to this checkout for [`decode_ptx()`](https://github.com/thevilledev/blood-incantation/blob/main/pkg/ptx/decode.blood).
+Allow several GB for the weights and temporary files. Run these commands at the blood-cuda root.
 
 ```sh
 sh tests/qwen/build.sh ../blood-incantation
@@ -30,32 +27,5 @@ sh ../tests/qwen/run.sh
 ref/bin/python ../tests/qwen/reference.py
 ```
 
-The first Python command exports the packed weights, prompt and reference
-logits. The last checks every logit within 0.001 absolute error, exact greedy
-IDs from the validation logits and every timed token sequence. Reuse the
-fixture by repeating the final two commands.
-
-## Tesla T4 results
-
-Driver 580.196.07, one GPU. All 32 tokens matched in every run. Across
-4,861,952 logits the maximum absolute error was 0.0000248 and the mean
-was 0.00000268. The first pass downloads full logits for validation and
-warms up the model. The following runs reuse resident weights and overwrite
-the live cache prefix from position zero.
-
-| Warm run | First token (ms) | Decode (tokens/s) | Vocabulary GEMV (ms) |
-| -------- | ---------------: | ----------------: | -------------------: |
-| 1        |            29.03 |            131.11 |                1.296 |
-| 2        |            29.25 |            132.68 |                1.301 |
-| 3        |            29.34 |            132.48 |                1.297 |
-
-Time to first token includes sequential prompt processing through the first
-token download. It excludes loading, PTX compilation and tokenization.
-Decode measures the remaining 31 steps. Each timed step downloads one
-four-byte token ID. This counts explicit buffer transfers and excludes
-kernel arguments and driver traffic. A separate event benchmark averages
-100 launches per trial for the 151,936 × 1,024 vocabulary matrix.
-
-GPU 0 memory sampled every 20 ms with `nvidia-smi` peaked at 1,259 MiB
-from a 1 MiB baseline. Sampling covers the whole device and can miss short
-peaks. Use an idle GPU 0 for comparable results.
+To reuse the weights and CPU reference, repeat the last two commands in `target`.
+All 32 tokens must match on every run. The absolute error for each logit must be at most 0.001.
