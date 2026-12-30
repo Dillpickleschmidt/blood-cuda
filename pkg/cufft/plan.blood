@@ -63,6 +63,10 @@ priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Status(status) }
 }
 
+/// # Safety
+/// Use a live plan and a trusted load or store callback that matches its precision.
+/// # Errors
+/// The callback image or data is invalid, or cuFFT rejects the callback.
 priv fn attach(stream: cuda.NativeStream, handle: i32, precision: Precision, cb: Callback)
     needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     cuda.validate_fatbin(cb.code)?
@@ -89,6 +93,10 @@ priv fn plan_many(handle: i32, spec: Spec) -> u64 needs { Library } fails { Erro
     bytes
 }
 
+/// # Safety
+/// Use a new plan. Keep its workspace and callback data valid for the full plan lifetime.
+/// # Errors
+/// The callback, layout, or workspace is invalid, or cuFFT cannot configure the plan.
 priv fn make(stream: cuda.NativeStream, handle: i32, spec: Spec, callbacks: [Callback]) -> u64
     needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     if spec.workspace is .Some(_) { check(Library.auto_allocate(handle, 0))? }
@@ -109,7 +117,13 @@ priv fn destroy(handle: i32) needs { Library } fails { Error } {
     if handle != -1 { check(Library.destroy(handle))? }
 }
 
-/// Reuse the plan inside the scope. Drain its stream before destruction.
+/// Reuse the plan inside the callback.
+/// # Safety
+/// Use trusted callbacks that match the plan precision and callback type.
+/// Reserve the workspace and callback data until the callback returns and GPU work finishes.
+/// # Errors
+/// Invalid dimensions, callbacks, or storage prevent setup. Workspace gives the required byte count.
+/// The callback, stream wait, or plan cleanup can also fail.
 pub fn with_plan(target: cuda.Execution, spec: Spec, callbacks: [Callback],
     body: Plan -> () fails E) needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
     if spec.length <= 0 || spec.batch <= 0 { fail .InvalidLayout }
@@ -135,6 +149,10 @@ priv fn reject_overlap(data: cuda.Buffer, callbacks: [Callback]) fails { Error }
     }
 }
 
+/// # Safety
+/// Use direction -1 or 1. Reserve the input for this stream until the transform finishes.
+/// # Errors
+/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
 priv fn execute(plan: Plan, data: cuda.Buffer, direction: i32) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     let ptr = plan.stream.device(data, plan.bytes)?
     if ptr % width(plan.precision) != 0 { fail .InvalidLayout }
@@ -151,32 +169,56 @@ priv fn execute(plan: Plan, data: cuda.Buffer, direction: i32) needs { Library, 
 }
 
 /// Queue an in-place forward transform.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep the buffer exclusive to the stream until the transform finishes.
+/// # Errors
+/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
 pub fn forward(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     execute(plan, data, -1)?
 }
 
 /// Queue an in-place inverse transform. cuFFT does not divide by the length.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep the buffer exclusive to the stream until the transform finishes.
+/// # Errors
+/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
 pub fn inverse(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     execute(plan, data, 1)?
 }
 
-/// Each complex value uses two scalars, real part first. Typed transforms
-/// return InvalidLayout if the plan precision does not match the scalar type.
+/// # Safety
+/// Follow the buffer and stream requirements of forward.
+/// # Errors
+/// A precision mismatch returns InvalidLayout. Other failures match forward.
 pub fn forward_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     if !(plan.precision is .Single) { fail .InvalidLayout }
     forward(plan, data.raw())?
 }
 
+/// # Safety
+/// Follow the buffer and stream requirements of inverse.
+/// # Errors
+/// A precision mismatch returns InvalidLayout. Other failures match inverse.
 pub fn inverse_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     if !(plan.precision is .Single) { fail .InvalidLayout }
     inverse(plan, data.raw())?
 }
 
+/// # Safety
+/// Follow the buffer and stream requirements of forward.
+/// # Errors
+/// A precision mismatch returns InvalidLayout. Other failures match forward.
 pub fn forward_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     if !(plan.precision is .Double) { fail .InvalidLayout }
     forward(plan, data.raw())?
 }
 
+/// # Safety
+/// Follow the buffer and stream requirements of inverse.
+/// # Errors
+/// A precision mismatch returns InvalidLayout. Other failures match inverse.
 pub fn inverse_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
     if !(plan.precision is .Double) { fail .InvalidLayout }
     inverse(plan, data.raw())?

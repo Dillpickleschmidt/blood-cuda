@@ -50,6 +50,10 @@ priv fn matrix_range(data: cuda.Buffer, rows: i32, columns: i32) -> cuda.Buffer 
     cuda.slice(data, 0, count * COMPLEX_BYTES)?
 }
 
+/// # Safety
+/// Use the address only within this stream scope and the supplied range.
+/// # Errors
+/// The buffer is invalid, empty, or misaligned.
 priv fn pointer(stream: cuda.NativeStream, data: cuda.Buffer) -> u64
     needs { std.Unsafe } fails { cuda.Error, Error } {
     let ptr = stream.device(data, cuda.size(data))?
@@ -64,7 +68,12 @@ priv fn read_info(factor: Factor) -> i32 needs { cuda.Driver } fails { cuda.Erro
 }
 
 /// Overwrite the lower triangle of a column-major complex f64 matrix with L.
-/// Use the factor only in the callback. Reserve the matrix and workspace until it returns.
+/// # Safety
+/// Initialize the lower triangle. Keep the matrix and workspace exclusive to the factor
+/// until the callback returns and all its GPU work finishes.
+/// # Errors
+/// An invalid layout, insufficient workspace, or a nonpositive leading minor stops factorization.
+/// The driver, solver, callback, or cleanup can also fail.
 pub fn with_cholesky(target: cuda.Execution, input: Matrix,
     workspace: cuda.Buffer, body: Factor -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
@@ -94,7 +103,11 @@ pub fn with_cholesky(target: cuda.Execution, input: Matrix,
     }?
 }
 
-/// Replace each column of the right-hand side with its solution. Wait for solver status.
+/// Replace each column of the right-hand side with its solution.
+/// # Safety
+/// Supply column-major complex f64 values. Reserve the buffer for the factor stream until completion.
+/// # Errors
+/// The layout is invalid, the buffers overlap, or the solver or status transfer fails.
 pub fn solve(factor: Factor, data: cuda.Buffer, columns: i32)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
     let n = factor.n

@@ -9,6 +9,8 @@ pub linear struct Registered {
 }
 
 /// Queue a copy of the full registered range to the device.
+/// # Errors
+/// The destination is invalid or too small, or the driver rejects the transfer.
 pub fn Registered.upload(host: Registered, dst: Buffer) needs { Driver } fails { Error } {
     bounds(dst.capacity, 0, host.bytes, 1)?
     check(Driver.transfer_async(resolve(host.ctx, host.ctx.api.upload_async)?, address(host.ctx, dst)?,
@@ -16,6 +18,8 @@ pub fn Registered.upload(host: Registered, dst: Buffer) needs { Driver } fails {
 }
 
 /// Queue a copy from the device to the full registered range.
+/// # Errors
+/// The source is invalid or too small, or the driver rejects the transfer.
 pub fn Registered.download(host: Registered, src: Buffer) needs { Driver } fails { Error } {
     bounds(src.capacity, 0, host.bytes, 1)?
     check(Driver.transfer_async(resolve(host.ctx, host.ctx.api.download_async)?, host.ptr,
@@ -31,8 +35,13 @@ priv fn release(move host: Registered, sync_stream: u64, unregister: u64)
     if result != 0 { fail .RegistrationPending(result) }
 }
 
+/// Register host memory for transfers on one stream.
+/// # Safety
 /// Keep the writable range mapped and exclusive until unregistration succeeds.
-/// If cleanup returns RegistrationPending, do not access, free or unmap the range.
+/// After RegistrationPending, do not access, free, or unmap the range.
+/// # Errors
+/// Invalid ranges, registration failures, and callback errors can stop the transfer.
+/// RegistrationPending takes priority if the stream wait or unregistration fails.
 pub fn with_registered(target: Execution, base: std.ffi.MutPtr<u8>, bytes: u64,
     body: Registered -> Result<(), Error>) needs { Driver, std.Unsafe } fails { Error } {
     let Execution { ctx, queue } = target

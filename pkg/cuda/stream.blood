@@ -159,8 +159,11 @@ priv fn with_host_bytes<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails
     use_bytes(ptr)?
 }
 
-/// Write exactly the supplied byte count before returning. Never retain the pointer.
-/// A failed or short write clears the allocation.
+/// Lend the allocation to a synchronous writer.
+/// # Safety
+/// Write only within the supplied range. Initialize all bytes on success. Do not retain the pointer.
+/// # Errors
+/// An invalid buffer or a failed wait prevents access. A failed or short write clears the allocation.
 pub fn fill_pinned(ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {
     with_host_bytes(ctx, host) { ptr =>
@@ -169,7 +172,11 @@ pub fn fill_pinned(ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
     }?
 }
 
-/// Lend the whole allocation to a synchronous writer. The writer must return its size in bytes.
+/// Lend the full allocation to a native writer.
+/// # Safety
+/// Use a valid C callback and argument. Fill the slice before returning its length. Do not retain it.
+/// # Errors
+/// The callback is null, the buffer is unavailable, the wait fails, or the byte count is wrong.
 pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], u64) -> u64>, arg: u64)
     needs { Driver, std.Unsafe } fails { Error } {
     if write.is_null() { fail .BadCallback }
@@ -178,7 +185,11 @@ pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], 
     }?
 }
 
-/// Lend the bytes to a synchronous reader. Return its result without changing the allocation.
+/// Read the allocation after its stream finishes.
+/// # Safety
+/// Use a valid C callback and argument. Do not modify or retain the slice.
+/// # Errors
+/// The callback is null, the buffer is unavailable, or the wait fails.
 pub fn read_pinned(ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
     needs { Driver, std.Unsafe } fails { Error } {
     if read.is_null() { fail .BadCallback }
@@ -192,9 +203,15 @@ pub linear struct NativeStream {
     priv queue: Stream
 }
 
+/// # Safety
+/// Use the handle only during the callback. Do not destroy the stream.
 pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stream.queue.handle }
 
-/// Check the allocation and the range before passing the pointer to native code.
+/// Return the device address for a native call.
+/// # Safety
+/// Use only the checked byte range on this stream. Do not retain the address.
+/// # Errors
+/// The allocation is invalid or the requested range is empty or too large.
 pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> u64
     needs { std.Unsafe } fails { Error } {
     if bytes == 0 || bytes > buffer.capacity { fail .Bounds }
@@ -202,6 +219,8 @@ pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> 
 }
 
 /// Wait for native work before reading its result on the host.
+/// # Errors
+/// The wait or copy fails, or the source range is invalid.
 pub fn NativeStream.download(stream: NativeStream, buffer: Buffer, offset: u64, mut dst: [u8])
     needs { Driver } fails { Error } {
     finish(stream.ctx, stream.queue)?
@@ -213,8 +232,13 @@ priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fail
     check(Driver.stream_sync(sync_stream, queue.handle))?
 }
 
-/// Keep native work on this stream. Do not retain the handle or device pointers.
-/// The context borrow prevents frees until the stream finishes, including on failure.
+/// Wait for submitted work when the callback exits.
+/// # Safety
+/// Submit all work on this stream. Do not retain handles or pointers.
+/// After an error, confirm completion before you reuse a buffer.
+/// A callback error can hide a failed stream wait.
+/// # Errors
+/// The stream is invalid, the callback fails, or the driver cannot synchronize the stream.
 @inline
 pub fn with_native_stream(ctx: Context, queue: Stream, submit: NativeStream -> () fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {

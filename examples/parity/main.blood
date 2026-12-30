@@ -1,3 +1,4 @@
+// Compare two PTX kernels on CUDA device 0 with the expected values.
 namespace parity
 
 // Exercise both parameter conventions on the same four f32 values.
@@ -72,6 +73,7 @@ priv fn run() -> bool needs { cuda.Driver } fails { cuda.Error } {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
+    // SAFETY: Each of the four threads uses one element. Both kernels finish before the host reads it.
     provide { std.Unsafe } {
         provide { cuda.Driver } {
             let matches = run() catch {

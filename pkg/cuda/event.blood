@@ -1,21 +1,30 @@
+// Record CUDA events and measure the time between them.
 namespace cuda
 
 /// Context-owned. Re-record an event to reuse it between iterations.
 @derive(Copy)
 pub struct Event { priv owner: u64, priv handle: u64 }
 
+/// Create an event for the current context.
+/// # Errors
+/// The driver cannot create the event or the context is not current.
 pub fn event(ctx: Context) -> Event needs { Driver } fails { Error } {
     let handle: u64 = 0
     check(Driver.event_create(resolve(ctx, ctx.api.event_create)?, mut handle, 0))?
     Event { owner: ctx.owner, handle }
 }
 
+/// Record the event on the default stream.
+/// # Errors
+/// The event belongs to another context or the driver cannot record it.
 pub fn record(ctx: Context, marker: Event) needs { Driver } fails { Error } {
     if marker.owner != ctx.owner { fail .WrongContext }
     check(Driver.record(resolve(ctx, ctx.api.event_record)?, marker.handle, 0))?
 }
 
 /// Wait for the end marker and return GPU time in milliseconds.
+/// # Errors
+/// The events belong to another context or the driver cannot time the interval.
 pub fn elapsed_ms(ctx: Context, start: Event, end: Event) -> f32 needs { Driver } fails { Error } {
     if start.owner != ctx.owner || end.owner != ctx.owner { fail .WrongContext }
     check(Driver.event_sync(resolve(ctx, ctx.api.event_synchronize)?, end.handle))?
