@@ -1,8 +1,8 @@
-// Solve three complex systems with one Cholesky factor on a nonblocking stream.
+// Check complex Cholesky solves and Hermitian eigensystems on nonblocking streams.
 namespace solver
 
 @derive(Copy)
-priv enum Failure { Mismatch }
+priv enum Failure { Mismatch, Aborted }
 
 priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
     if !ok {
@@ -146,7 +146,9 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cusolver.Error, Failur
             defer { let _ = cuda.close(move ctx) }
             let queue = cuda.stream(ctx)?
             check_solve(mut ctx, queue)?
-            std.sys.Stdio.eprintln("GPU Cholesky checks passed")
+            check_typed_cholesky(mut ctx)?
+            check_eigen(mut ctx)?
+            std.sys.Stdio.eprintln("GPU cuSOLVER checks passed")
         }
     }
 }

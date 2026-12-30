@@ -1,0 +1,98 @@
+// Verify non-square complex GEMM across all normal and adjoint combinations.
+namespace blas
+
+priv fn data_a23() -> Vec<f64> {
+    [1.0, 2.0, 3.0, -1.0, -1.0, 3.0, 2.0, 1.0, 2.0, -1.0, -2.0, 2.0]
+}
+
+priv fn data_b34() -> Vec<f64> {
+    [2.0, -1.0, -1.0, 2.0, 1.0, 3.0, 1.0, 1.0, 2.0, -3.0, -2.0, 1.0,
+        -1.0, 2.0, 1.0, -1.0, 3.0, 2.0, 3.0, 1.0, -2.0, 1.0, 1.0, -2.0]
+}
+
+priv fn data_a32() -> Vec<f64> {
+    [1.0, -2.0, -2.0, 1.0, 3.0, 1.0, 2.0, 1.0, 1.0, 3.0, -1.0, -2.0]
+}
+
+priv fn data_b43() -> Vec<f64> {
+    [1.0, 1.0, 2.0, -1.0, -1.0, 3.0, 3.0, 2.0, -2.0, 1.0, 1.0, 2.0,
+        2.0, -1.0, -1.0, -1.0, 2.0, -3.0, -1.0, 1.0, 1.0, 2.0, 2.0, 1.0]
+}
+
+priv fn expected_nn() -> Vec<f64> {
+    [4.0, 3.0, -7.0, -6.0, 3.0, 16.0, 13.0, -8.0,
+        5.0, 5.0, -8.0, 8.0, 0.0, -5.0, 7.0, 6.0]
+}
+
+priv fn expected_na() -> Vec<f64> {
+    [15.0, 0.0, -11.0, -10.0, 2.0, 9.0, 15.0, -2.0,
+        0.0, -5.0, -1.0, 2.0, 8.0, -4.0, 2.0, -2.0]
+}
+
+priv fn expected_an() -> Vec<f64> {
+    [14.0, 8.0, 1.0, 0.0, -13.0, 12.0, -4.0, -13.0,
+        3.0, 4.0, -9.0, 5.0, 7.0, 0.0, 11.0, 10.0]
+}
+
+priv fn expected_aa() -> Vec<f64> {
+    [15.0, 12.0, -12.0, 3.0, -8.0, 6.0, 3.0, -6.0,
+        3.0, -16.0, 3.0, -6.0, 15.0, -2.0, 6.0, 2.0]
+}
+
+priv fn expected_self() -> Vec<f64> {
+    [20.0, 0.0, -4.0, 7.0, -4.0, -7.0, 20.0, 0.0]
+}
+
+priv fn run_gemm<T>(target: cuda.Execution, a: cublas.Operand<T>,
+    b: cublas.Operand<T>, c: cuda.ComplexMatrix<T>)
+    needs { cuda.Driver, cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    cublas.with_blas(target) { blas =>
+        cublas.gemm(blas, a, b, c)?
+    }?
+}
+
+priv fn check_gemm<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a23 = upload<T>(mut ctx, data_a23(), 2, 3)?
+    let b34 = upload<T>(mut ctx, data_b34(), 3, 4)?
+    let a32 = upload<T>(mut ctx, data_a32(), 3, 2)?
+    let b43 = upload<T>(mut ctx, data_b43(), 4, 3)?
+    let out = upload<T>(mut ctx, filled(16, 0.0), 2, 4)?
+    let sq = upload<T>(mut ctx, filled(8, 0.0), 2, 2)?
+    cuda.sync(ctx)?
+    run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a23.matrix },
+        cublas.Operand { matrix: b34.matrix }, out.matrix)?
+    check_matrix(ctx, out.matrix, expected_nn(), "gemm $tag NN")?
+    run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a23.matrix },
+        cublas.Operand { matrix: b43.matrix, op: .Adjoint }, out.matrix)?
+    check_matrix(ctx, out.matrix, expected_na(), "gemm $tag NA")?
+    run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
+        cublas.Operand { matrix: b34.matrix }, out.matrix)?
+    check_matrix(ctx, out.matrix, expected_an(), "gemm $tag AN")?
+    run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
+        cublas.Operand { matrix: b43.matrix, op: .Adjoint }, out.matrix)?
+    check_matrix(ctx, out.matrix, expected_aa(), "gemm $tag AA")?
+    run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
+        cublas.Operand { matrix: a32.matrix }, sq.matrix)?
+    check_matrix(ctx, sq.matrix, expected_self(), "gemm $tag self")?
+    free_all(mut ctx, [a23.root, b34.root, a32.root, b43.root, out.root, sq.root])?
+}
+
+priv fn check_vectors<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a = upload<T>(mut ctx, [1.0, 1.0, 4.0, 4.0, 1.0, 0.0, 0.0, 1.0], 2, 2)?
+    let y = upload<T>(mut ctx, [1.0, 0.0, 0.0, 1.0], 2, 1)?
+    let x = upload<T>(mut ctx, filled(4, 0.0), 2, 1)?
+    let dot = upload<T>(mut ctx, filled(2, 0.0), 1, 1)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        let vector = cublas.Operand { matrix: y.matrix }
+        cublas.gemm(blas, cublas.Operand { matrix: a.matrix }, vector, x.matrix)?
+        cublas.gemm(blas, cublas.Operand { matrix: x.matrix, op: .Adjoint }, vector, dot.matrix)?
+    }?
+    check_matrix(ctx, x.matrix, [1.0, 2.0, 3.0, 4.0], "matrix-vector product")?
+    check_matrix(ctx, dot.matrix, [5.0, 1.0], "conjugate dot product")?
+    free_all(mut ctx, [a.root, y.root, x.root, dot.root])?
+}

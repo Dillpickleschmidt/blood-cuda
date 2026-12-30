@@ -5,7 +5,10 @@ Package {
     deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
     ffi: Ffi {
         symbols: ["cusolverDnCreate", "cusolverDnDestroy", "cusolverDnSetStream",
-            "cusolverDnZpotrf_bufferSize", "cusolverDnZpotrf", "cusolverDnZpotrs"]
+            "cusolverDnCpotrf_bufferSize", "cusolverDnCpotrf", "cusolverDnCpotrs",
+            "cusolverDnZpotrf_bufferSize", "cusolverDnZpotrf", "cusolverDnZpotrs",
+            "cusolverDnCheevd_bufferSize", "cusolverDnCheevd",
+            "cusolverDnZheevd_bufferSize", "cusolverDnZheevd"]
         linux: Link { libs: ["cusolver"] }
     }
 }

@@ -1,0 +1,12 @@
+Package {
+    name: "cublas"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["cublasCreate_v2", "cublasDestroy_v2", "cublasSetStream_v2",
+            "cublasSetPointerMode_v2", "cublasCgemm_v2", "cublasZgemm_v2",
+            "cublasCherk_v2", "cublasZherk_v2", "cublasCtrsm_v2", "cublasZtrsm_v2"]
+        linux: Link { libs: ["cublas"] }
+    }
+}

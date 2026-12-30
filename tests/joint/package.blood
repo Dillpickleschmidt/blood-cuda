@@ -1,0 +1,12 @@
+Package {
+    name: "joint"
+    src: "."
+    entry: "joint.main"
+    caps: [.Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "cublas", caps: [], allow_ffi: true },
+        Dep { name: "cusolver", caps: [], allow_ffi: true }
+    ]
+}

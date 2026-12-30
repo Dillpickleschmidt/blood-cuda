@@ -1,0 +1,244 @@
+// Verify typed f32 and f64 Cholesky factorization, solves, and validation errors.
+namespace solver
+
+priv fn two_by_two_f64() -> Vec<f64> {
+    [4.0, 0.0, 2.0, 2.0, 99.0, -77.0, 6.0, 0.0]
+}
+
+priv fn two_rhs_f64() -> Vec<f64> {
+    [6.0, -2.0, 12.0, -2.0, 2.0, 14.0, -6.0, 20.0]
+}
+
+priv fn expected_two_x() -> Vec<f64> {
+    [1.0, 1.0, 2.0, -1.0, -1.0, 2.0, 0.0, 3.0]
+}
+
+priv fn expected_two_lower() -> Vec<f64> {
+    [2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0, 0.0]
+}
+
+priv fn check_close_f64(actual: [f64], expected: [f64], tol: f64, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(actual.len() == expected.len(), label)?
+    for i in 0u64..actual.len() {
+        expect((actual[i] - expected[i]).abs() < tol, "$label mismatch at $i")?
+    }
+}
+
+priv fn check_lower_two_f64(actual: [f64], tol: f64) needs { std.sys.Stdio } fails { Failure } {
+    let want = expected_two_lower()
+    let indices: [u64; 6] = [0, 1, 2, 3, 6, 7]
+    for k in 0u64..6u64 {
+        let idx = indices[k]
+        expect((actual[idx] - want[idx]).abs() < tol, "Cholesky factor mismatch at $idx")?
+    }
+}
+
+priv fn query_factor_work<T>(target: cuda.Execution, matrix: cuda.ComplexMatrix<T>) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let small = cuda.slice(matrix.raw(), 0, 0)?
+    let bytes = try {
+        cusolver.with_factor(target, matrix, small) { _ =>
+            expect(false, "Zero workspace must fail with required byte count")?
+        }?
+        0u64
+    } catch { cusolver.Error.Workspace(required) => required, _ => ? }
+    expect(bytes >= 4, "Workspace requirement must include 4-byte devInfo")?
+    bytes
+}
+
+priv fn factor_rejected<T>(target: cuda.Execution, matrix: cuda.ComplexMatrix<T>,
+    work: cuda.Buffer, expected: cusolver.Error) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    try {
+        cusolver.with_factor(target, matrix, work) { _ =>
+            expect(false, "Invalid typed Cholesky input must not expose a factor")?
+        }?
+        false
+    } catch {
+        cusolver.Error.InvalidLayout => expected is .InvalidLayout,
+        cusolver.Error.NotPositiveDefinite(pivot) => expected == cusolver.Error.NotPositiveDefinite(pivot),
+        _ => ?
+    }
+}
+
+priv fn solve_typed_rejected<T>(factor: cusolver.TypedFactor<T>, rhs: cuda.ComplexMatrix<T>) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try {
+        cusolver.solve_typed(factor, rhs)?
+        false
+    } catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+priv struct F32FactorFixture {
+    a_view: cuda.DeviceView<f32>
+    a_mat: cuda.ComplexMatrix<f32>
+    rect: cuda.ComplexMatrix<f32>
+    scratch: cuda.Buffer
+    work: cuda.Buffer
+}
+
+priv fn check_typed_f32_errors(mut ctx: cuda.Context, queue: cuda.Stream, fx: F32FactorFixture)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    expect(factor_rejected(cuda.on(ctx, queue), fx.rect, fx.work, .InvalidLayout)?,
+        "Non-square f32 matrix must fail Cholesky")?
+    expect(factor_rejected(cuda.on(ctx, queue), fx.a_mat, fx.a_mat.raw(), .InvalidLayout)?,
+        "Overlapping f32 workspace must fail Cholesky")?
+    let shifted = cuda.slice(fx.scratch, 4, cuda.size(fx.work))?
+    expect(factor_rejected(cuda.on(ctx, queue), fx.a_mat, shifted, .InvalidLayout)?,
+        "Four-byte shift must break f32 complex workspace alignment")?
+    let bad_pd: Vec<f32> = [4.0, 0.0, 2.0, 2.0, 0.0, 0.0, 1.0, 0.0]
+    fx.a_view.upload_f32(ctx, bad_pd)?
+    cuda.sync(ctx)?
+    expect(factor_rejected(cuda.on(ctx, queue), fx.a_mat, fx.work, .NotPositiveDefinite(2))?,
+        "Indefinite f32 matrix must fail at pivot 2")?
+    let temp = cuda.allocate(mut ctx, cuda.size(fx.work))?
+    let short = cuda.slice(temp, 0, 1)?
+    cuda.free(mut ctx, temp)?
+    for freed in [temp, short] {
+        let stale = try {
+            cusolver.with_factor(cuda.on(ctx, queue), fx.a_mat, freed) { _ => () }?
+            false
+        } catch {
+            cuda.Error.InvalidBuffer => true,
+            cusolver.Error.Workspace(_) => false,
+            _ => ?
+        }
+        expect(stale, "Freed workspace must return InvalidBuffer regardless of size")?
+    }
+}
+
+priv fn check_factor_cleanup(target: cuda.Execution, matrix: cuda.ComplexMatrix<f32>, work: cuda.Buffer)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let aborted = try {
+        cusolver.with_factor(target, matrix, work) { _ =>
+            fail .Aborted
+        }?
+        false
+    } catch { Failure.Aborted => true, _ => ? }
+    expect(aborted, "with_factor must propagate callback errors")?
+    cuda.finish(target.ctx, target.queue)?
+    matrix.scalars().upload_f32(target.ctx, to_f32_vec(two_by_two_f64()))?
+    cuda.sync(target.ctx)?
+}
+
+priv fn check_typed_f32_two(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_view = cuda.allocate_typed<f32>(mut ctx, 8)?
+    let b_view = cuda.allocate_typed<f32>(mut ctx, 8)?
+    let bad_rhs_view = cuda.allocate_typed<f32>(mut ctx, 12)?
+    a_view.upload_f32(ctx, to_f32_vec(two_by_two_f64()))?
+    b_view.upload_f32(ctx, to_f32_vec(two_rhs_f64()))?
+    cuda.sync(ctx)?
+    let a_mat = cuda.complex_matrix_f32(ctx, a_view, 2, 2)?
+    let b_mat = cuda.complex_matrix_f32(ctx, b_view, 2, 2)?
+    let rect = cuda.complex_matrix_f32(ctx, bad_rhs_view, 3, 2)?
+    let bytes = query_factor_work(cuda.on(ctx, queue), a_mat)?
+    let scratch = cuda.allocate(mut ctx, std.num.max(bytes + 4, 32))?
+    let work = cuda.slice(scratch, 0, bytes)?
+    let work_mat = cuda.complex_matrix_f32(ctx, cuda.device_view<f32>(ctx, scratch)?, 2, 2)?
+    check_factor_cleanup(cuda.on(ctx, queue), a_mat, work)?
+    cusolver.with_factor(cuda.on(ctx, queue), a_mat, work) { factor =>
+        expect(solve_typed_rejected(factor, rect)?, "Row mismatch in f32 solve_typed must fail")?
+        expect(solve_typed_rejected(factor, a_mat)?, "Factor overlap in f32 solve_typed must fail")?
+        expect(solve_typed_rejected(factor, work_mat)?, "Workspace overlap in f32 solve_typed must fail")?
+        cusolver.solve_typed(factor, b_mat)?
+    }?
+    let l_out: Vec<f32> = Vec.filled(8, 0.0)
+    let x_out: Vec<f32> = Vec.filled(8, 0.0)
+    let l_dst = l_out.view_of_mut()
+    let x_dst = x_out.view_of_mut()
+    a_view.download_f32(ctx, mut l_dst)?
+    b_view.download_f32(ctx, mut x_dst)?
+    check_lower_two_f64(to_f64_vec(l_out), 1e-5)?
+    check_close_f64(to_f64_vec(x_out), expected_two_x(), 1e-5, "f32 2x2 Cholesky solve")?
+    let fx = F32FactorFixture { a_view, a_mat, rect, scratch, work }
+    check_typed_f32_errors(mut ctx, queue, fx)?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, bad_rhs_view.raw())?
+    cuda.free(mut ctx, b_view.raw())?
+    cuda.free(mut ctx, a_view.raw())?
+}
+
+priv fn check_typed_f64_two(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_view = cuda.allocate_typed<f64>(mut ctx, 8)?
+    let b_view = cuda.allocate_typed<f64>(mut ctx, 8)?
+    a_view.upload_f64(ctx, two_by_two_f64())?
+    b_view.upload_f64(ctx, two_rhs_f64())?
+    cuda.sync(ctx)?
+    let a_mat = cuda.complex_matrix_f64(ctx, a_view, 2, 2)?
+    let b_mat = cuda.complex_matrix_f64(ctx, b_view, 2, 2)?
+    let bytes = query_factor_work(cuda.on(ctx, queue), a_mat)?
+    let scratch = cuda.allocate(mut ctx, bytes + 8)?
+    let work = cuda.slice(scratch, 0, bytes)?
+    cusolver.with_factor(cuda.on(ctx, queue), a_mat, work) { factor =>
+        cusolver.solve_typed(factor, b_mat)?
+    }?
+    let l_out: Vec<f64> = Vec.filled(8, 0.0)
+    let x_out: Vec<f64> = Vec.filled(8, 0.0)
+    let l_dst = l_out.view_of_mut()
+    let x_dst = x_out.view_of_mut()
+    a_view.download_f64(ctx, mut l_dst)?
+    b_view.download_f64(ctx, mut x_dst)?
+    check_lower_two_f64(l_out, 1e-12)?
+    check_close_f64(x_out, expected_two_x(), 1e-12, "f64 2x2 Cholesky solve")?
+    let shifted = cuda.slice(scratch, 8, bytes)?
+    expect(factor_rejected(cuda.on(ctx, queue), a_mat, shifted, .InvalidLayout)?,
+        "Eight-byte shift must break f64 complex workspace alignment")?
+    let bad_pd: Vec<f64> = [4.0, 0.0, 2.0, 2.0, 0.0, 0.0, 1.0, 0.0]
+    a_view.upload_f64(ctx, bad_pd)?
+    cuda.sync(ctx)?
+    expect(factor_rejected(cuda.on(ctx, queue), a_mat, work, .NotPositiveDefinite(2))?,
+        "Indefinite f64 matrix must fail at pivot 2")?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, b_view.raw())?
+    cuda.free(mut ctx, a_view.raw())?
+}
+
+priv fn check_typed_f32_system(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_view = cuda.allocate_typed<f32>(mut ctx, 2 * N * N)?
+    let b_view = cuda.allocate_typed<f32>(mut ctx, 6 * N)?
+    a_view.upload_f32(ctx, to_f32_vec(coefficients()))?
+    b_view.upload_f32(ctx, to_f32_vec(right_hand_sides()))?
+    cuda.sync(ctx)?
+    let a_mat = cuda.complex_matrix_f32(ctx, a_view, N.to_i32(), N.to_i32())?
+    let b_mat = cuda.complex_matrix_f32(ctx, b_view, N.to_i32(), 3)?
+    let bytes = query_factor_work(cuda.on(ctx, queue), a_mat)?
+    let work = cuda.allocate(mut ctx, bytes)?
+    cusolver.with_factor(cuda.on(ctx, queue), a_mat, work) { factor =>
+        cusolver.solve_typed(factor, b_mat)?
+    }?
+    let out: Vec<f32> = Vec.filled(6 * N, 0.0)
+    let dst = out.view_of_mut()
+    b_view.download_f32(ctx, mut dst)?
+    for col in 0u64..3u64 {
+        for row in 0u64..N {
+            let at = 2 * (col * N + row)
+            expect((out[at].to_f64() - row.to_f64() - 1.0).abs() < 1e-4 &&
+                (out[at + 1].to_f64() - col.to_f64() + 0.5).abs() < 1e-4,
+                "f32 tridiagonal solve mismatch at row $row, col $col")?
+        }
+    }
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, b_view.raw())?
+    cuda.free(mut ctx, a_view.raw())?
+}
+
+priv fn check_typed_cholesky(mut ctx: cuda.Context)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    cuda.with_stream(mut ctx) { mut inner, queue =>
+        check_typed_f32_two(mut inner, queue)?
+        check_typed_f64_two(mut inner, queue)?
+        check_typed_f32_system(mut inner, queue)?
+    }?
+}

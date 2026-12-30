@@ -1,0 +1,60 @@
+// View interleaved complex values as a dense column-major matrix.
+namespace cuda
+
+/// Each element stores its real part followed by its imaginary part.
+/// The view covers the first rows * columns pairs. It does not own the allocation.
+@derive(Copy)
+pub struct ComplexMatrix<T> {
+    priv data: DeviceView<T>
+    priv rows: i32
+    priv columns: i32
+}
+
+/// # Errors
+/// Return Bounds for invalid dimensions, insufficient storage, or 8-byte misalignment.
+/// Return InvalidBuffer if the storage is unavailable in ctx.
+pub fn complex_matrix_f32(ctx: Context, data: DeviceView<f32>, rows: i32, columns: i32)
+    -> ComplexMatrix<f32> fails { Error } {
+    complex_matrix(ctx, data, rows, columns)?
+}
+
+/// # Errors
+/// Return Bounds for invalid dimensions, insufficient storage, or 16-byte misalignment.
+/// Return InvalidBuffer if the storage is unavailable in ctx.
+pub fn complex_matrix_f64(ctx: Context, data: DeviceView<f64>, rows: i32, columns: i32)
+    -> ComplexMatrix<f64> fails { Error } {
+    complex_matrix(ctx, data, rows, columns)?
+}
+
+priv fn complex_matrix<T>(ctx: Context, data: DeviceView<T>, rows: i32, columns: i32)
+    -> ComplexMatrix<T> fails { Error } {
+    if rows <= 0 || columns <= 0 { fail .Bounds }
+    let width = std.mem.size_of<T>()
+    if width != 4 && width != 8 { fail .Bounds }
+    let scalars = 2 * rows.to_u64() * columns.to_u64()
+    let range = data.slice(0, scalars)?
+    if address(ctx, range.raw())? % (2 * width) != 0 { fail .Bounds }
+    ComplexMatrix<T> { data: range, rows, columns }
+}
+
+/// The row count is also the leading dimension.
+pub fn ComplexMatrix.rows<T>(matrix: ComplexMatrix<T>) -> i32 { matrix.rows }
+
+pub fn ComplexMatrix.columns<T>(matrix: ComplexMatrix<T>) -> i32 { matrix.columns }
+
+/// Borrow the interleaved scalars for typed transfers or transforms.
+pub fn ComplexMatrix.scalars<T>(matrix: ComplexMatrix<T>) -> DeviceView<T> { matrix.data }
+
+/// Return the exact borrowed byte range for overlap checks.
+pub fn ComplexMatrix.raw<T>(matrix: ComplexMatrix<T>) -> Buffer { matrix.data.raw() }
+
+/// Resolve the range against the stream context at the point of native use.
+/// # Safety
+/// Access only this range on this stream. Do not retain the address.
+/// # Errors
+/// The allocation is unavailable in the stream context.
+pub fn ComplexMatrix.device<T>(matrix: ComplexMatrix<T>, stream: NativeStream) -> u64
+    needs { std.Unsafe } fails { Error } {
+    let range = matrix.raw()
+    stream.device(range, size(range))?
+}

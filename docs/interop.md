@@ -1,7 +1,7 @@
-# Use native code, cuFFT and cuSOLVER
+# Use native code, cuFFT, cuBLAS, and cuSOLVER
 
 The `cuda` package loads the driver at runtime. You can use it without
-the CUDA Toolkit. The two math packages are independent.
+the CUDA Toolkit. Each math package links its own NVIDIA library.
 Keep the same CUDA context current on the calling thread for each scope.
 Use `cuda.on(ctx, queue)` to pass the context and stream together.
 
@@ -203,6 +203,58 @@ reported one 4,335,936-byte allocation after destruction of a contiguous
 after one or three plans. The interleaved two-transform case passed
 the leak check with patient JIT enabled.
 
+## View complex matrices
+
+Store columns contiguously. Each complex element has two scalars, real part first.
+Use `cuda.complex_matrix_f32` for 8-byte aligned pairs or
+`cuda.complex_matrix_f64` for 16-byte aligned pairs.
+
+```blood
+let data = cuda.allocate_typed<f32>(mut ctx, 24)?
+let first = cuda.complex_matrix_f32(ctx, data, 2, 3)?
+let second = cuda.complex_matrix_f32(ctx, data.slice(12, 12)?, 2, 3)?
+```
+
+Each view covers six complex elements in the same allocation.
+Use `first.scalars()` for typed transfers or a cuFFT transform on those 12 scalars.
+Keep it live until all streams that use it finish. Release the allocation with
+`cuda.free(mut ctx, data.raw())?`. For a linear allocation, use the owner's
+`get_view()` and `cuda.release_owned` instead. A copied matrix view does
+not extend the allocation's lifetime. After release, operations that resolve
+its device address return `cuda.Error.InvalidBuffer`.
+
+## Queue complex products and triangular solves
+
+Add [pkg/cublas](../pkg/cublas) and `pkg/cuda` to the workspace.
+Give both packages FFI access as in the [cuBLAS test](../tests/blas/package.blood).
+Provide `cuda.Driver` and `cublas.Library` inside `provide { std.Unsafe }`.
+
+Wrap each input in `cublas.Operand`. The default operation is `.Normal`.
+Use `.Adjoint` for a conjugate transpose. For two column vectors with the same
+length, this product writes their conjugate dot product to a 1 × 1 matrix.
+
+```blood
+cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+    cublas.gemm(blas, cublas.Operand { matrix: x, op: .Adjoint },
+        cublas.Operand { matrix: y }, result)?
+}?
+```
+
+Reuse the handle for several operations on the same stream.
+Use one scalar type throughout each operation. Keep the output separate
+from the inputs. Order uploads before the first operation. The scope waits
+for queued work on exit. After an error, confirm completion before reuse.
+
+- `gemm` overwrites the output with the matrix product. Use a one-column
+  right operand for a matrix-vector product.
+- `herk` updates only the lower triangle of `C`. For the selected operand
+  `X`, it computes `alpha * X * Xᴴ + beta * C`. The default `cublas.Scale {}`
+  uses 1 and 0. For single precision, cuBLAS receives both factors rounded to
+  `f32`. Initialize the lower triangle before using a nonzero `beta`.
+- `trsm` solves `L X = B` or `Lᴴ X = B` in place in `B`. Supply the lower
+  triangle of a nonsingular matrix `L`, including its diagonal. cuBLAS does
+  not test for singularity.
+
 ## Solve a complex Hermitian system
 
 Add [pkg/cusolver](../pkg/cusolver) and `pkg/cuda` to the workspace.
@@ -210,7 +262,7 @@ Give both packages FFI access as in the [solver test](../tests/solver/package.bl
 Provide `cusolver.Library` and `cuda.Driver` inside `provide { std.Unsafe }`.
 Only the solver package links `libcusolver`.
 
-Use a positive-definite Hermitian matrix with `n` rows and `n` columns.
+For the raw buffer API, use a positive-definite Hermitian matrix with `n` rows and `n` columns.
 Store each column contiguously. Use pairs of `f64` values (real first)
 and align each buffer to 16 bytes. Initialize the lower triangle.
 The factorization replaces it with the lower Cholesky factor. Treat
@@ -229,7 +281,7 @@ column has `n` complex values. Keep the matrix, workspace and right-hand
 sides in separate ranges. Do not change the matrix or workspace during
 the scope. Order all input transfers before the first use on the stream.
 
-If the workspace is too small, `cusolver.Error.Workspace(bytes)` gives the
+If a live workspace is too small, `cusolver.Error.Workspace(bytes)` gives the
 required size before the matrix changes. This includes the device status
 word. To get the size, pass a zero-length slice as in the
 [GPU test](../tests/solver/main.blood). Allocate that many bytes and reuse
@@ -240,6 +292,34 @@ Group columns in one solve to reduce waits. If the leading minor of order
 `k` fails, the call returns `NotPositiveDefinite(k)` and skips the callback.
 `Info(code)` gives other nonzero
 device results. `Status(code)` gives a cuSOLVER API error.
+
+For typed single or double precision, pass a square `cuda.ComplexMatrix`
+to `with_factor`. Use the same scalar type for the right-hand sides.
+The factor and solver handle are valid only in the callback.
+
+```blood
+cusolver.with_factor(cuda.on(ctx, queue), a, work) { factor =>
+    cusolver.solve_typed(factor, b)?
+}?
+```
+
+## Compute a Hermitian eigensystem
+
+Use the same cuSOLVER setup and workspace rules as for Cholesky.
+Supply the lower triangle of a square complex matrix `a`. The matrix
+need not be positive definite. Reserve a separate real `cuda.DeviceView`
+named `values` with at least one scalar per row and the same precision as `a`.
+
+```blood
+let output = cusolver.Eigen { values, mode: .Vectors }
+cusolver.eigh(cuda.on(ctx, queue), a, output, work)?
+```
+
+The eigenvalues are in ascending order. Column `j` of `a` contains the
+normalized eigenvector for eigenvalue `j`. Use `.Values` to omit eigenvectors.
+Both modes overwrite the input. Query the workspace for the selected mode.
+The call waits for the device status. A positive `Info` indicates that
+the solver did not converge.
 
 ## Run the GPU tests
 
@@ -253,11 +333,14 @@ sh tests/pinned/run.sh compute-sanitizer --tool memcheck --leak-check full --err
 
 Set `CUDA_HOME` to the toolkit directory or put `nvcc` on `PATH`.
 For a separate build, add the toolkit's `lib64` directory to
-`LIBRARY_PATH` and `LD_LIBRARY_PATH`. Both scripts set these paths.
+`LIBRARY_PATH` and `LD_LIBRARY_PATH`. The test scripts set these paths.
 
 ```sh
 sh tests/interop.sh
+sh tests/blas.sh
 sh tests/solver.sh
+sh tests/math.sh joint
 sh tests/interop.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
+sh tests/blas.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 sh tests/solver.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 ```

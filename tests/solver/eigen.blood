@@ -1,0 +1,267 @@
+// Verify f32 and f64 Hermitian eigendecomposition residuals, orthonormality, and errors.
+namespace solver
+
+priv struct HermitianCase {
+    n: u64
+    lower_f64: Vec<f64>
+    full_f64: Vec<f64>
+    expected: Vec<f64>
+}
+
+priv fn case_two() -> HermitianCase {
+    HermitianCase {
+        n: 2,
+        lower_f64: two_by_two_f64(),
+        full_f64: [4.0, 0.0, 2.0, 2.0, 2.0, -2.0, 6.0, 0.0],
+        expected: [2.0, 8.0]
+    }
+}
+
+priv fn indefinite() -> HermitianCase {
+    HermitianCase {
+        n: 2,
+        lower_f64: [0.0, 0.0, 0.0, 1.0, 99.0, -77.0, 0.0, 0.0],
+        full_f64: [0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+        expected: [-1.0, 1.0]
+    }
+}
+
+priv fn case_three() -> HermitianCase {
+    HermitianCase {
+        n: 3,
+        lower_f64: [
+            5.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+            -42.0, 13.0, 5.0, 0.0, 1.0, 1.0,
+            17.0, -9.0, 31.0, 4.0, 5.0, 0.0
+        ],
+        full_f64: [
+            5.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+            1.0, -1.0, 5.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 1.0, -1.0, 5.0, 0.0
+        ],
+        expected: [3.0, 5.0, 7.0]
+    }
+}
+
+priv fn to_f32_vec(src: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].to_f32()) }
+    move out
+}
+
+priv fn to_f64_vec(src: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].to_f64()) }
+    move out
+}
+
+priv fn upload_as<T>(ctx: cuda.Context, dst: cuda.Buffer, src: [f64])
+    needs { cuda.Driver } fails { cuda.Error } {
+    if std.mem.size_of<T>() == 4 {
+        cuda.upload_f32(ctx, dst, 0, to_f32_vec(src))?
+    } else {
+        cuda.upload_f64(ctx, dst, 0, src)?
+    }
+}
+
+priv fn download_as_f64<T>(ctx: cuda.Context, src: cuda.Buffer, len: u64) -> Vec<f64>
+    needs { cuda.Driver } fails { cuda.Error } {
+    if std.mem.size_of<T>() == 4 {
+        let raw: Vec<f32> = Vec.filled(len, 0.0)
+        let dst = raw.view_of_mut()
+        cuda.download_f32(ctx, src, 0, mut dst)?
+        to_f64_vec(raw)
+    } else {
+        let raw: Vec<f64> = Vec.filled(len, 0.0)
+        let dst = raw.view_of_mut()
+        cuda.download_f64(ctx, src, 0, mut dst)?
+        move raw
+    }
+}
+
+priv fn check_eigen_residuals(spec: HermitianCase, vals: [f64], vecs: [f64], tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    let n = spec.n
+    for col in 0u64..n {
+        let lam = vals[col]
+        for row in 0u64..n {
+            let re = 0.0
+            let im = 0.0
+            for k in 0u64..n {
+                let a_at = 2 * (k * n + row)
+                let v_at = 2 * (col * n + k)
+                re += spec.full_f64[a_at] * vecs[v_at] - spec.full_f64[a_at + 1] * vecs[v_at + 1]
+                im += spec.full_f64[a_at] * vecs[v_at + 1] + spec.full_f64[a_at + 1] * vecs[v_at]
+            }
+            let rhs_at = 2 * (col * n + row)
+            expect((re - lam * vecs[rhs_at]).abs() < tol &&
+                (im - lam * vecs[rhs_at + 1]).abs() < tol,
+                "Eigen residual Av = lambda v failed at row $row, col $col")?
+        }
+    }
+}
+
+priv fn check_orthonormal(n: u64, vecs: [f64], tol: f64) needs { std.sys.Stdio } fails { Failure } {
+    for i in 0u64..n {
+        for j in 0u64..n {
+            let re = 0.0
+            let im = 0.0
+            for k in 0u64..n {
+                let a = 2 * (i * n + k)
+                let b = 2 * (j * n + k)
+                re += vecs[a] * vecs[b] + vecs[a + 1] * vecs[b + 1]
+                im += vecs[a] * vecs[b + 1] - vecs[a + 1] * vecs[b]
+            }
+            let want_re = if i == j { 1.0 } else { 0.0 }
+            expect((re - want_re).abs() < tol && im.abs() < tol,
+                "Eigenvector orthonormality failed at ($i, $j)")?
+        }
+    }
+}
+
+priv fn query_eigh_work<T>(target: cuda.Execution, input: cuda.ComplexMatrix<T>,
+    output: cusolver.Eigen<T>) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let small = cuda.slice(input.raw(), 0, 0)?
+    let bytes = try {
+        cusolver.eigh(target, input, output, small)?
+        0u64
+    } catch { cusolver.Error.Workspace(required) => required, _ => ? }
+    expect(bytes >= 4, "eigh workspace requirement must include 4-byte devInfo")?
+    bytes
+}
+
+@derive(Copy)
+priv struct EigenBuffers<T> {
+    matrix: cuda.ComplexMatrix<T>
+    values: cuda.DeviceView<T>
+}
+
+priv fn run_eigh_both<T>(mut ctx: cuda.Context, queue: cuda.Stream,
+    bufs: EigenBuffers<T>, spec: HermitianCase)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let tol = if std.mem.size_of<T>() == 4 { 1e-5 } else { 1e-12 }
+    let vec_out = cusolver.Eigen<T> { values: bufs.values, mode: .Vectors }
+    let val_out = cusolver.Eigen<T> { values: bufs.values, mode: .Values }
+    let vec_bytes = query_eigh_work(cuda.on(ctx, queue), bufs.matrix, vec_out)?
+    let val_bytes = query_eigh_work(cuda.on(ctx, queue), bufs.matrix, val_out)?
+    let work = cuda.allocate(mut ctx, std.num.max(vec_bytes, val_bytes))?
+    upload_as<T>(ctx, bufs.matrix.raw(), spec.lower_f64)?
+    cuda.sync(ctx)?
+    cusolver.eigh(cuda.on(ctx, queue), bufs.matrix, vec_out, cuda.slice(work, 0, vec_bytes)?)?
+    let vals = download_as_f64<T>(ctx, bufs.values.raw(), spec.n)?
+    let vecs = download_as_f64<T>(ctx, bufs.matrix.raw(), 2 * spec.n * spec.n)?
+    check_close_f64(vals, spec.expected, tol, "eigh Vectors eigenvalues")?
+    check_eigen_residuals(spec, vals, vecs, tol)?
+    check_orthonormal(spec.n, vecs, tol)?
+    upload_as<T>(ctx, bufs.matrix.raw(), spec.lower_f64)?
+    cuda.zero(ctx, bufs.values.raw())?
+    cuda.sync(ctx)?
+    cusolver.eigh(cuda.on(ctx, queue), bufs.matrix, val_out, cuda.slice(work, 0, val_bytes)?)?
+    let vals_only = download_as_f64<T>(ctx, bufs.values.raw(), spec.n)?
+    check_close_f64(vals_only, spec.expected, tol, "eigh Values eigenvalues")?
+    cuda.free(mut ctx, work)?
+}
+
+priv fn check_eigh_pair(mut ctx: cuda.Context, queue: cuda.Stream, spec: HermitianCase)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let n = spec.n
+    let a64 = cuda.allocate_typed<f64>(mut ctx, 2 * n * n)?
+    let w64 = cuda.allocate_typed<f64>(mut ctx, n + 1)?
+    let m64 = cuda.complex_matrix_f64(ctx, a64, n.to_i32(), n.to_i32())?
+    run_eigh_both(mut ctx, queue, EigenBuffers<f64> { matrix: m64, values: w64 }, spec)?
+    cuda.free(mut ctx, w64.raw())?
+    cuda.free(mut ctx, a64.raw())?
+    let a32 = cuda.allocate_typed<f32>(mut ctx, 2 * n * n)?
+    let w32 = cuda.allocate_typed<f32>(mut ctx, n + 1)?
+    let m32 = cuda.complex_matrix_f32(ctx, a32, n.to_i32(), n.to_i32())?
+    run_eigh_both(mut ctx, queue, EigenBuffers<f32> { matrix: m32, values: w32 }, spec)?
+    cuda.free(mut ctx, w32.raw())?
+    cuda.free(mut ctx, a32.raw())?
+}
+
+priv fn eigh_invalid<T>(target: cuda.Execution, input: cuda.ComplexMatrix<T>,
+    output: cusolver.Eigen<T>, work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try {
+        cusolver.eigh(target, input, output, work)?
+        false
+    } catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+priv fn check_eigh_errors_f32(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_view = cuda.allocate_typed<f32>(mut ctx, 12)?
+    let w_view = cuda.allocate_typed<f32>(mut ctx, 4)?
+    let a_mat = cuda.complex_matrix_f32(ctx, a_view, 2, 2)?
+    let rect = cuda.complex_matrix_f32(ctx, a_view, 2, 3)?
+    let out = cusolver.Eigen<f32> { values: w_view, mode: .Vectors }
+    let bytes = query_eigh_work(cuda.on(ctx, queue), a_mat, out)?
+    let scratch = cuda.allocate(mut ctx, bytes + 4)?
+    let work = cuda.slice(scratch, 0, bytes)?
+    expect(eigh_invalid(cuda.on(ctx, queue), rect, out, work)?, "Non-square f32 matrix must fail eigh")?
+    let short_out = cusolver.Eigen<f32> { values: w_view.slice(0, 1)?, mode: .Values }
+    let short_err = try {
+        cusolver.eigh(cuda.on(ctx, queue), a_mat, short_out, work)?
+        false
+    } catch { cuda.Error.Bounds => true, _ => ? }
+    expect(short_err, "Short values view must fail eigh with Bounds")?
+    let alias_out = cusolver.Eigen<f32> { values: a_view.slice(0, 2)?, mode: .Values }
+    expect(eigh_invalid(cuda.on(ctx, queue), a_mat, alias_out, work)?,
+        "Overlapping input and values must fail eigh")?
+    expect(eigh_invalid(cuda.on(ctx, queue), a_mat, out, a_mat.raw())?,
+        "Overlapping input and workspace must fail eigh")?
+    expect(eigh_invalid(cuda.on(ctx, queue), a_mat, out, w_view.raw())?,
+        "Overlapping values and workspace must fail eigh")?
+    let shifted = cuda.slice(scratch, 4, bytes)?
+    expect(eigh_invalid(cuda.on(ctx, queue), a_mat, out, shifted)?,
+        "Misaligned f32 workspace must fail eigh")?
+    let temp = cuda.allocate_typed<f32>(mut ctx, 2)?
+    cuda.free(mut ctx, temp.raw())?
+    let stale = try {
+        cusolver.eigh(cuda.on(ctx, queue), a_mat, cusolver.Eigen<f32> { values: temp, mode: .Values }, work)?
+        false
+    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(stale, "Freed values buffer must fail eigh with InvalidBuffer")?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, w_view.raw())?
+    cuda.free(mut ctx, a_view.raw())?
+}
+
+priv fn check_eigh_errors_f64(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_view = cuda.allocate_typed<f64>(mut ctx, 8)?
+    let w_view = cuda.allocate_typed<f64>(mut ctx, 2)?
+    let a_mat = cuda.complex_matrix_f64(ctx, a_view, 2, 2)?
+    let out = cusolver.Eigen<f64> { values: w_view, mode: .Values }
+    let bytes = query_eigh_work(cuda.on(ctx, queue), a_mat, out)?
+    let scratch = cuda.allocate(mut ctx, bytes + 8)?
+    let shifted = cuda.slice(scratch, 8, bytes)?
+    expect(eigh_invalid(cuda.on(ctx, queue), a_mat, out, shifted)?,
+        "Misaligned f64 workspace must fail eigh")?
+    cuda.free(mut ctx, a_view.raw())?
+    let freed_in = try {
+        cusolver.eigh(cuda.on(ctx, queue), a_mat, out, cuda.slice(scratch, 0, bytes)?)?
+        false
+    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(freed_in, "Freed input matrix must fail eigh with InvalidBuffer")?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, w_view.raw())?
+}
+
+priv fn check_eigen(mut ctx: cuda.Context)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    cuda.with_stream(mut ctx) { mut inner, queue =>
+        check_eigh_pair(mut inner, queue, case_two())?
+        check_eigh_pair(mut inner, queue, case_three())?
+        check_eigh_pair(mut inner, queue, indefinite())?
+        check_eigh_errors_f32(mut inner, queue)?
+        check_eigh_errors_f64(mut inner, queue)?
+    }?
+}

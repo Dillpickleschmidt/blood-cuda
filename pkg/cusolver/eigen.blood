@@ -1,0 +1,87 @@
+// Compute eigenvalues and optional eigenvectors of Hermitian complex matrices.
+namespace cusolver
+
+/// Select eigenvalues only or eigenvalues with in-place eigenvectors.
+@derive(Copy, Eq)
+pub enum EigenMode { Values, Vectors }
+
+/// Output specification for Hermitian eigendecomposition.
+@derive(Copy)
+pub struct Eigen<T> {
+    pub values: cuda.DeviceView<T>
+    pub mode: EigenMode
+}
+
+priv const EIG_VALUES: i32 = 0
+priv const EIG_VECTORS: i32 = 1
+
+@derive(Copy)
+priv struct EigenCall {
+    mode: i32
+    n: i32
+    a: u64
+    w: u64
+    single: bool
+}
+
+priv fn mode_flag(mode: EigenMode) -> i32 {
+    if mode is .Vectors { EIG_VECTORS } else { EIG_VALUES }
+}
+
+priv fn heevd_size(handle: Handle, call: EigenCall) -> i32 needs { Library } fails { Error } {
+    let count = 0i32
+    if call.single {
+        check(Library.cheevd_size(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w, mut count))?
+    } else {
+        check(Library.zheevd_size(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w, mut count))?
+    }
+    count
+}
+
+priv fn heevd(handle: Handle, call: EigenCall, work: WorkArea) needs { Library } fails { Error } {
+    if call.single {
+        check(Library.cheevd(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w,
+            work.ptr, work.count, work.info_ptr))?
+    } else {
+        check(Library.zheevd(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w,
+            work.ptr, work.count, work.info_ptr))?
+    }
+}
+
+priv fn check_eigen_overlap(matrix: cuda.Buffer, values: cuda.Buffer, workspace: cuda.Buffer)
+    fails { Error } {
+    if cuda.overlaps(matrix, values) { fail .InvalidLayout }
+    if cuda.overlaps(matrix, workspace) { fail .InvalidLayout }
+    if cuda.overlaps(values, workspace) { fail .InvalidLayout }
+}
+
+/// Compute ascending real eigenvalues from the lower triangle of a Hermitian matrix.
+/// In Vectors mode, input is overwritten in place with orthonormal eigenvectors.
+/// In Values mode, treat the input as scratch storage.
+/// # Safety
+/// Initialize the lower triangle of input. Keep input, output.values, and workspace
+/// exclusive to the target stream until GPU work finishes. Confirm completion after an error.
+/// # Errors
+/// A non-square input, short values view, buffer overlap, misaligned or small workspace,
+/// convergence failure, or driver/solver error stops the decomposition.
+pub fn eigh<T>(target: cuda.Execution, input: cuda.ComplexMatrix<T>,
+    output: Eigen<T>, workspace: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let n = input.rows()
+    if n != input.columns() { fail .InvalidLayout }
+    let values = output.values.slice(0, n.to_u64())?
+    let vals_buf = values.raw()
+    check_eigen_overlap(input.raw(), vals_buf, workspace)?
+    let single = is_single<T>()
+    let mode = mode_flag(output.mode)
+    with_handle(target) { stream, handle =>
+        let a = input.device(stream)?
+        let w = pointer(stream, vals_buf, scalar_bytes(single))?
+        let call = EigenCall { mode, n, a, w, single }
+        let count = heevd_size(handle, call)?
+        let work = prepare_work(target.ctx, workspace, count, complex_bytes(single))?
+        heevd(handle, call, work)?
+        let result = read_info(stream, work.info)?
+        if result != 0 { fail .Info(result) }
+    }?
+}

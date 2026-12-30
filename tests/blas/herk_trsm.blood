@@ -1,0 +1,74 @@
+// Verify complex lower HERK scaling/accumulation and left lower non-unit TRSM solves.
+namespace blas
+
+priv fn herk_sentinel() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(18)
+    for _ in 0u64..9u64 {
+        out.push(99.0)
+        out.push(77.0)
+    }
+    out
+}
+
+priv fn expected_herk1() -> Vec<f64> {
+    [20.0, 0.0, 2.0, 4.0, -6.0, 8.0, 99.0, 77.0, 30.0, 0.0,
+        -24.0, -8.0, 99.0, 77.0, 99.0, 77.0, 30.0, 0.0]
+}
+
+priv fn expected_herk2() -> Vec<f64> {
+    [22.5, 0.0, -2.0, 11.0, -5.0, 11.5, 99.0, 77.0, 37.5, 0.0,
+        -32.5, -11.5, 99.0, 77.0, 99.0, 77.0, 38.5, 0.0]
+}
+
+priv fn data_lower() -> Vec<f64> {
+    [2.0, 1.0, 1.0, -2.0, -1.0, 1.0, 50.0, -40.0, 3.0, -1.0,
+        2.0, 3.0, -30.0, 20.0, 60.0, 10.0, 1.0, 2.0]
+}
+
+priv fn expected_x() -> Vec<f64> {
+    [1.0, -1.0, -2.0, 1.0, 3.0, 2.0, 2.0, 3.0, 1.0, -2.0, -1.0, 1.0]
+}
+
+priv fn data_b_norm() -> Vec<f64> {
+    [3.0, -1.0, -6.0, 2.0, -8.0, 6.0, 1.0, 8.0, 9.0, -8.0, 0.0, -3.0]
+}
+
+priv fn data_b_adj() -> Vec<f64> {
+    [-4.0, -11.0, 5.0, -4.0, 7.0, -4.0, 14.0, 4.0, 6.0, 0.0, 1.0, 3.0]
+}
+
+priv fn check_herk<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a32 = upload<T>(mut ctx, data_a32(), 3, 2)?
+    let a23 = upload<T>(mut ctx, data_a23(), 2, 3)?
+    let c = upload<T>(mut ctx, herk_sentinel(), 3, 3)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.herk(blas, cublas.Operand { matrix: a32.matrix },
+            cublas.Scale { alpha: 2.0, beta: 0.0 }, c.matrix)?
+    }?
+    check_matrix(ctx, c.matrix, expected_herk1(), "herk $tag normal")?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.herk(blas, cublas.Operand { matrix: a23.matrix, op: .Adjoint },
+            cublas.Scale { alpha: -0.5, beta: 1.5 }, c.matrix)?
+    }?
+    check_matrix(ctx, c.matrix, expected_herk2(), "herk $tag adjoint accumulate")?
+    free_all(mut ctx, [a32.root, a23.root, c.root])?
+}
+
+priv fn check_trsm<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let l = upload<T>(mut ctx, data_lower(), 3, 3)?
+    let bn = upload<T>(mut ctx, data_b_norm(), 3, 2)?
+    let ba = upload<T>(mut ctx, data_b_adj(), 3, 2)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.trsm(blas, cublas.Operand { matrix: l.matrix }, bn.matrix)?
+        cublas.trsm(blas, cublas.Operand { matrix: l.matrix, op: .Adjoint }, ba.matrix)?
+    }?
+    check_matrix(ctx, bn.matrix, expected_x(), "trsm $tag normal")?
+    check_matrix(ctx, ba.matrix, expected_x(), "trsm $tag adjoint")?
+    free_all(mut ctx, [l.root, bn.root, ba.root])?
+}
