@@ -18,8 +18,6 @@ lib="${nvcc%/bin/nvcc}/lib64"
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-blood check
-blood lint
 blood build "$app.main" --opt 1 -o "$dir/$app-test"
 if [ "$app" = interop ]; then
     "$nvcc" --fatbin -arch=native tests/interop/increment.cu -o "$dir/increment.fatbin"

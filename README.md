@@ -3,7 +3,7 @@
 Run PTX and nvcc fatbin kernels from [Blood](https://github.com/anomalyco/blood) on Linux x86-64.
 The core package loads the NVIDIA driver at runtime. Only the optional math packages require their NVIDIA libraries.
 
-## Try the example without a GPU
+## Build the example
 
 Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 Clang 16 or later, and a C compiler available as `cc`.
@@ -16,8 +16,8 @@ blood build parity.main -o parity
 sh tests/cpu.sh
 ```
 
-The [CPU test](tests/cpu.sh) first prints `CUDA results match CPU`.
-The second run simulates a synchronization failure. Expect `CUDA driver status 700`.
+The [CPU test](tests/cpu.sh) uses a simulated driver to check calls and cleanup after errors.
+You can run it without a GPU.
 
 ## Run on an NVIDIA GPU
 
@@ -32,7 +32,10 @@ Exit code `77` means the process cannot load `libcuda.so.1`. For exit code `1`, 
 - [Use pinned memory, native code, cuFFT, cuBLAS, and cuSOLVER](docs/interop.md).
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.
 
-Run `blood check && blood lint && blood test` for the offline workspace checks.
-See [GPU tests](docs/interop.md#run-the-gpu-tests) for the optional packages.
+## Run the tests
+
+Run `sh tests/check.sh` for the compiler checks and GPU tests, including graph replay.
+You need the CUDA Toolkit and Python 3.8 or later on Linux.
+See [GPU tests](docs/interop.md#run-the-gpu-tests) to run one suite with Compute Sanitizer.
 
 [Apache License 2.0](LICENSE)

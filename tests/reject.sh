@@ -17,7 +17,7 @@ reject() {
         echo "Blood accepted an invalid operation ($reason) in $code" >&2
         exit 1
     fi
-    grep -F "rejected $reason" result || {
+    grep -Fq "rejected $reason" result || {
         echo "Blood must reject this operation for $reason in $code" >&2
         cat result >&2
         exit 1
