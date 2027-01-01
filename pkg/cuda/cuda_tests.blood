@@ -1,4 +1,4 @@
-/// Check buffer bounds, PTX termination, and launch dimensions.
+/// Check buffer bounds, PTX termination, launch dimensions, and query status.
 namespace cuda
 
 test "byte bounds include the final element without wrapping" {
@@ -25,6 +25,8 @@ test "grid and block limits" {
     assert (try validate(Launch { grid_x: 1, grid_y: 65536, block_x: 1 })) is .Err(.BadLaunch)
     assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 33 })) is .Err(.BadLaunch)
     assert (try validate(Launch { grid_x: 1, block_x: 1, block_z: 65 })) is .Err(.BadLaunch)
+    // The 1024-thread limit applies to the whole block across all three dimensions.
+    assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 32, block_z: 2 })) is .Err(.BadLaunch)
 }
 
 test "nested slices respect the parent range" {
@@ -34,4 +36,13 @@ test "nested slices respect the parent range" {
     assert inner.start == 12 && size(inner) == 12 && inner.borrowed
     assert (try slice(part, 4, 13)) is .Err(.Bounds)
     assert size(slice(part, 16, 0)?) == 0
+}
+
+test "Only a pending query reports incomplete work" {
+    // CUDA_SUCCESS permits the caller to reuse the buffer.
+    assert query_complete(0)?
+    // CUDA_ERROR_NOT_READY leaves the work pending.
+    assert !query_complete(600)?
+    // A failed launch must stop a polling loop.
+    assert (try query_complete(700)) is .Err(.Cuda(700))
 }

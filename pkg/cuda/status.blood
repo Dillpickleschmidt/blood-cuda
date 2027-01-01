@@ -1,0 +1,53 @@
+/// Resolve CUDA driver status codes to names and descriptions.
+namespace cuda
+
+priv const CUDA_ERROR_INVALID_VALUE: i32 = 1
+
+/// Owned enum name and description for a raw CUDA driver status code.
+pub struct StatusInfo {
+    pub status: i32
+    pub name: str
+    pub description: str
+}
+
+// Copy the string before closing libcuda because the driver owns the pointer.
+priv fn copy_cstr(ptr: u64) -> str needs { Driver } fails { Error } {
+    if ptr == 0 { fail .Cuda(CUDA_ERROR_INVALID_VALUE) }
+    let len = Driver.text_length(ptr)
+    let bytes = std.bytes.Bytes.zeroed(len)
+    if len != 0 {
+        let dst = bytes.slice_mut(0, len)
+        let _ = Driver.read_host(mut dst, ptr, len)
+    }
+    bytes.into_str_lossy()
+}
+
+/// Look up a driver error even if context creation failed.
+/// # Errors
+/// The driver is unavailable or does not recognize the status code.
+pub fn status_info(status: i32) -> StatusInfo needs { Driver } fails { Error } {
+    let lib = open_library()?
+    defer { let _ = Driver.close(lib) }
+    let get_name = symbol(lib, c"cuGetErrorName")?
+    let get_string = symbol(lib, c"cuGetErrorString")?
+    let name_ptr = 0u64
+    check(Driver.error_name(get_name, status, mut name_ptr))?
+    let desc_ptr = 0u64
+    check(Driver.error_string(get_string, status, mut desc_ptr))?
+    let name = copy_cstr(name_ptr)?
+    let description = copy_cstr(desc_ptr)?
+    StatusInfo { status, name, description }
+}
+
+/// Format a readable diagnostic for a raw CUDA status code.
+/// Falls back to a numeric string when the driver or status text is unavailable.
+pub fn describe_status(status: i32) -> str needs { Driver } {
+    match try status_info(status) {
+        .Ok(info) => {
+            let name = info.name
+            let description = info.description
+            "$name ($status): $description"
+        },
+        .Err(_) => "CUDA driver status $status",
+    }
+}

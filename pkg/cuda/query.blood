@@ -1,0 +1,45 @@
+/// Poll stream or event completion and query kernel occupancy.
+namespace cuda
+
+priv const CUDA_ERROR_NOT_READY: i32 = 600
+
+priv fn query_complete(status: i32) -> bool fails { Error } {
+    if status == 0 { return true }
+    if status == CUDA_ERROR_NOT_READY { return false }
+    fail .Cuda(status)
+}
+
+/// Return false while work remains on the stream.
+/// # Errors
+/// The stream has expired, the context is wrong, or the driver query failed.
+pub fn stream_ready(ctx: Context, queue: Stream) -> bool needs { Driver } fails { Error } {
+    check_stream(ctx, queue)?
+    let fp = resolve(ctx, ctx.api.stream_query)?
+    query_complete(Driver.stream_query(fp, queue.handle))?
+}
+
+/// Return true if the event is unrecorded or its latest record is complete.
+/// # Errors
+/// The context is wrong or the driver query failed.
+pub fn event_ready(ctx: Context, marker: Event) -> bool needs { Driver } fails { Error } {
+    if marker.owner != ctx.owner { fail .WrongContext }
+    let fp = resolve(ctx, ctx.api.event_query)?
+    query_complete(Driver.event_query(fp, marker.handle))?
+}
+
+/// Return the maximum resident blocks per multiprocessor for this launch.
+/// # Errors
+/// The context is wrong, the block size is invalid, or the driver query failed.
+pub fn max_active_blocks_per_multiprocessor(
+    ctx: Context,
+    entry: Kernel,
+    block_size: u32,
+    dynamic_shared_bytes: u64
+) -> u32 needs { Driver } fails { Error } {
+    if ctx.owner != entry.owner { fail .WrongContext }
+    if block_size == 0 || block_size > std.i32.MAX.to_u32() { fail .BadLaunch }
+    let fp = resolve(ctx, ctx.api.max_active_blocks)?
+    let blocks = 0i32
+    check(Driver.max_active_blocks(fp, mut blocks, entry.handle, block_size.to_i32(), dynamic_shared_bytes))?
+    non_negative_u32(blocks)?
+}

@@ -1,0 +1,163 @@
+/// Discover CUDA devices and read their properties.
+namespace cuda
+
+priv const DEVICE_NAME_BYTES: u64 = 256
+priv const ATTR_MAX_THREADS_PER_BLOCK: i32 = 1
+priv const ATTR_MAX_BLOCK_DIM_X: i32 = 2
+priv const ATTR_MAX_BLOCK_DIM_Y: i32 = 3
+priv const ATTR_MAX_BLOCK_DIM_Z: i32 = 4
+priv const ATTR_MAX_GRID_DIM_X: i32 = 5
+priv const ATTR_MAX_GRID_DIM_Y: i32 = 6
+priv const ATTR_MAX_GRID_DIM_Z: i32 = 7
+priv const ATTR_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8
+priv const ATTR_WARP_SIZE: i32 = 10
+priv const ATTR_MAX_REGISTERS_PER_BLOCK: i32 = 12
+priv const ATTR_MULTIPROCESSOR_COUNT: i32 = 16
+priv const ATTR_MAX_THREADS_PER_MULTIPROCESSOR: i32 = 39
+priv const ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75
+priv const ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76
+priv const ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 81
+priv const ATTR_MEMORY_POOLS_SUPPORTED: i32 = 115
+
+@derive(Copy, Eq)
+pub struct ComputeCapability {
+    pub major: u32
+    pub minor: u32
+}
+
+@derive(Copy, Eq)
+pub struct Dimensions {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+@derive(Copy, Eq)
+pub struct DeviceLimits {
+    pub multiprocessor_count: u32
+    pub warp_size: u32
+    pub max_threads_per_block: u32
+    pub max_threads_per_multiprocessor: u32
+    pub max_block_dim: Dimensions
+    pub max_grid_dim: Dimensions
+    pub max_shared_memory_per_block: u64
+    pub max_shared_memory_per_multiprocessor: u64
+    pub max_registers_per_block: u32
+}
+
+pub struct DeviceInfo {
+    pub ordinal: i32
+    pub name: str
+    pub compute_capability: ComputeCapability
+    pub total_memory: u64
+    pub supports_memory_pools: bool
+    pub limits: DeviceLimits
+}
+
+@derive(Copy)
+priv struct DeviceReader {
+    dev: i32
+    get_name: u64
+    get_mem: u64
+    get_attr: u64
+}
+
+@derive(Copy)
+priv struct AxisAttrs { x: i32, y: i32, z: i32 }
+
+priv fn non_negative_u32(value: i32) -> u32 fails { Error } {
+    if value < 0 { fail .Bounds }
+    value.to_u32()
+}
+
+priv fn read_attr(reader: DeviceReader, attrib: i32) -> u32 needs { Driver } fails { Error } {
+    let value = 0i32
+    check(Driver.device_attribute(reader.get_attr, mut value, attrib, reader.dev))?
+    non_negative_u32(value)?
+}
+
+priv fn read_dimensions(reader: DeviceReader, axes: AxisAttrs) -> Dimensions
+    needs { Driver } fails { Error } {
+    Dimensions {
+        x: read_attr(reader, axes.x)?,
+        y: read_attr(reader, axes.y)?,
+        z: read_attr(reader, axes.z)?,
+    }
+}
+
+priv fn read_device_limits(reader: DeviceReader) -> DeviceLimits needs { Driver } fails { Error } {
+    DeviceLimits {
+        multiprocessor_count: read_attr(reader, ATTR_MULTIPROCESSOR_COUNT)?,
+        warp_size: read_attr(reader, ATTR_WARP_SIZE)?,
+        max_threads_per_block: read_attr(reader, ATTR_MAX_THREADS_PER_BLOCK)?,
+        max_threads_per_multiprocessor: read_attr(reader, ATTR_MAX_THREADS_PER_MULTIPROCESSOR)?,
+        max_block_dim: read_dimensions(reader, AxisAttrs {
+            x: ATTR_MAX_BLOCK_DIM_X, y: ATTR_MAX_BLOCK_DIM_Y, z: ATTR_MAX_BLOCK_DIM_Z
+        })?,
+        max_grid_dim: read_dimensions(reader, AxisAttrs {
+            x: ATTR_MAX_GRID_DIM_X, y: ATTR_MAX_GRID_DIM_Y, z: ATTR_MAX_GRID_DIM_Z
+        })?,
+        max_shared_memory_per_block: read_attr(reader, ATTR_MAX_SHARED_MEMORY_PER_BLOCK)?.to_u64(),
+        max_shared_memory_per_multiprocessor: read_attr(reader,
+            ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?.to_u64(),
+        max_registers_per_block: read_attr(reader, ATTR_MAX_REGISTERS_PER_BLOCK)?,
+    }
+}
+
+priv fn read_device_name(reader: DeviceReader) -> str needs { Driver } fails { Error } {
+    let bytes = std.bytes.Bytes.zeroed(DEVICE_NAME_BYTES)
+    {
+        let dst = bytes.slice_mut(0, DEVICE_NAME_BYTES)
+        check(Driver.device_name(reader.get_name, mut dst, DEVICE_NAME_BYTES.to_i32(), reader.dev))?
+    }
+    let end = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0)
+    bytes.truncate(end)
+    bytes.into_str_lossy()
+}
+
+priv fn read_total_memory(reader: DeviceReader) -> u64 needs { Driver } fails { Error } {
+    let bytes = 0u64
+    check(Driver.device_total_mem(reader.get_mem, mut bytes, reader.dev))?
+    bytes
+}
+
+/// Return the number of available CUDA devices without creating a context.
+/// # Errors
+/// The driver is unavailable or cannot count the devices.
+pub fn device_count() -> i32 needs { Driver } fails { Error } {
+    let lib = init_driver()?
+    defer { let _ = Driver.close(lib) }
+    let count = 0i32
+    check(Driver.device_count(symbol(lib, c"cuDeviceGetCount")?, mut count))?
+    if count < 0 { fail .Bounds }
+    count
+}
+
+/// Read device properties without creating a context. Memory sizes are in bytes.
+/// # Errors
+/// The driver cannot read this device or the ordinal is invalid.
+pub fn device_info(ordinal: i32) -> DeviceInfo needs { Driver } fails { Error } {
+    let lib = init_driver()?
+    defer { let _ = Driver.close(lib) }
+    let dev = 0i32
+    check(Driver.device(symbol(lib, c"cuDeviceGet")?, mut dev, ordinal))?
+    let reader = DeviceReader {
+        dev,
+        get_name: symbol(lib, c"cuDeviceGetName")?,
+        get_mem: symbol(lib, c"cuDeviceTotalMem_v2")?,
+        get_attr: symbol(lib, c"cuDeviceGetAttribute")?,
+    }
+    let async_alloc = Driver.symbol(lib, c"cuMemAllocAsync") != 0
+    let compute_capability = ComputeCapability {
+        major: read_attr(reader, ATTR_COMPUTE_CAPABILITY_MAJOR)?,
+        minor: read_attr(reader, ATTR_COMPUTE_CAPABILITY_MINOR)?,
+    }
+    DeviceInfo {
+        ordinal,
+        name: read_device_name(reader)?,
+        compute_capability,
+        total_memory: read_total_memory(reader)?,
+        supports_memory_pools: async_alloc && read_attr(reader, ATTR_MEMORY_POOLS_SUPPORTED)? != 0,
+        limits: read_device_limits(reader)?,
+    }
+}
