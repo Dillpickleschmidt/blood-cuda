@@ -23,3 +23,6 @@ sh tests/pinned/run.sh
 for suite in interop blas solver joint rtc jit; do
     sh tests/toolkit.sh "$suite"
 done
+if [ -n "${MATHDX_LIB_ROOT:-}" ]; then
+    sh tests/cufftdx/run.sh
+fi

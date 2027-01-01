@@ -1,0 +1,38 @@
+/// Check the normalized spectrum of an impulse in a caller kernel.
+namespace device_fft
+
+priv const SIZE: u32 = 1024
+
+@derive(Copy)
+priv enum Failure { Mismatch }
+
+/// # Errors
+/// The program fails if cuFFTDx, NVRTC, nvJitLink, or CUDA reports an error.
+/// Failure.Mismatch means an output bin differs from the expected impulse spectrum.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, cufftdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    // SAFETY: The kernel reads and writes one complex row. The context owns both buffers.
+    provide { std.Unsafe, cuda.Driver, cufftdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let target = cufftdx.Target.from_device(cuda.device_info(0)?)
+        let code = cufftdx.generate(cufftdx.Spec { size: SIZE, target })?
+        let shape = code.requirements().launch(1)?
+        cuda.with_context(0) { mut ctx =>
+            let kernel = fft_kernel.prepare(ctx, code)?
+            let values = Vec.filled(2 * SIZE.to_u64(), 0.0f32)
+            values[0] = 1.0
+            let input = cuda.allocate_typed<f32>(mut ctx, values.len())?
+            defer cuda.free(mut ctx, input.raw())?
+            let output = cuda.allocate_typed<f32>(mut ctx, values.len())?
+            defer cuda.free(mut ctx, output.raw())?
+            let scale = 1.0f32 / SIZE.to_f32()
+            input.upload_f32(ctx, values)?
+            let args: [cuda.Arg; 4] = [.Device(input.raw()), .Device(output.raw()), .U32(1), .F32(scale)]
+            kernel.dispatch(ctx, shape, args)?
+            output.download_f32(ctx, mut values)?
+            for k in 0u64..SIZE.to_u64() {
+                if values[2 * k] != scale || values[2 * k + 1] != 0.0 { fail .Mismatch }
+            }
+            std.sys.Stdio.eprintln("Verified $SIZE bins with ${shape.block_x} threads per FFT")
+        }?
+    }
+}

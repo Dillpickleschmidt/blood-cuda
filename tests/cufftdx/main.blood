@@ -1,0 +1,138 @@
+/// Verify cuFFTDx requirements, direct dispatch, and graph replay on device 0.
+namespace dx
+
+@derive(Copy)
+priv enum Failure { Contract, Input, Support }
+
+priv struct Data {
+    name: view str
+    input: cuda.Buffer
+    output: cuda.Buffer
+    size: u32
+    width: u64
+}
+
+priv fn sample(target: cuda.Execution, data: Data, index: u32, run: cuda.Execution -> () fails E)
+    needs { cuda.Driver, std.sys.Fs } fails { cuda.Error, std.sys.IoError, Failure, E } {
+    let bytes = std.sys.Fs.read("${data.size}-${data.width}-$index.bin")?
+    if bytes.len() != cuda.size(data.input) { fail .Input }
+    cuda.upload(target.ctx, data.input, 0, bytes)?
+    cuda.sync(target.ctx)?
+    run(target)?
+    cuda.finish(target.ctx, target.queue)?
+    cuda.download(target.ctx, data.output, 0, mut bytes)?
+    std.sys.Fs.write("${data.name}-$index.out", bytes)?
+}
+
+priv fn exercise(mut ctx: cuda.Context, code: cufftdx.Generated, name: str, format: nvjitlink.Output)
+    needs { cuda.Driver, std.Unsafe, nvrtc.Library, nvjitlink.Library, std.sys.Fs }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
+    let req = code.requirements()
+    let shape = req.launch(3)?
+    let kernel = fft_kernel.prepare(ctx, code, format)?
+    let size = req.spec().size
+    let width = if req.spec().precision is .Single { 8u64 } else { 16u64 }
+    let bytes = 3 * size.to_u64() * width
+    let input = cuda.allocate(mut ctx, bytes)?
+    defer cuda.free(mut ctx, input)?
+    let output = cuda.allocate(mut ctx, bytes)?
+    defer cuda.free(mut ctx, output)?
+    let data = Data { name, input, output, size, width }
+    let args: [cuda.Arg; 4] = [.Device(input), .Device(output), .U32(3), .F32(1.0)]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        sample(target, data, 0) { exec => kernel.dispatch_on(exec, shape, args)? }?
+        cuda.with_graph(target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
+            for index in 1u32..3 {
+                sample(target, data, index) { _ => graph.launch()? }?
+            }
+        }?
+    }?
+}
+
+priv fn verify(mut ctx: cuda.Context, spec: cufftdx.Spec, name: str, format: nvjitlink.Output = .Cubin)
+    needs { cuda.Driver, std.Unsafe, cufftdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Fs }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
+    let req = cufftdx.query(spec)?
+    let code = cufftdx.generate(spec)?
+    if req != code.requirements() || req.spec() != spec { fail .Contract }
+    if req.traits().workspace_bytes != 0 || code.lto_ir().is_empty() { fail .Contract }
+    exercise(mut ctx, code, name, format)?
+}
+
+priv fn reject_invalid(target: cufftdx.Target) needs { cufftdx.Library } fails { Failure } {
+    let base = cufftdx.Spec { target, size: 1024 }
+    for spec in [
+        cufftdx.Spec { size: 0, ..base }, cufftdx.Spec { size: 1, ..base },
+        cufftdx.Spec { elements_per_thread: .Some(0), ..base },
+        cufftdx.Spec { ffts_per_block: .Some(0), ..base }
+    ] {
+        if !((try cufftdx.query(spec)) is .Err(.InvalidSpec)) { fail .Support }
+    }
+}
+
+priv fn reject_unsupported(target: cufftdx.Target) needs { cufftdx.Library } fails { Failure } {
+    let limited = cufftdx.Target { max_shared_bytes: 1024, ..target }
+    let oversize = cufftdx.Spec { size: 8192, target: limited, ffts_per_block: .Some(4) }
+    if !((try cufftdx.query(oversize)) is .Err(.Unsupported)) { fail .Support }
+    for count in [1u32, 9u32] {
+        let bad = cufftdx.Spec { size: 1024, target, elements_per_thread: .Some(count) }
+        if !((try cufftdx.generate(bad)) is .Err(.Unsupported)) { fail .Support }
+    }
+    let huge = cufftdx.Spec { size: 1024, target, elements_per_thread: .Some(8), ffts_per_block: .Some(16) }
+    if !((try cufftdx.query(huge)) is .Err(.Unsupported)) { fail .Support }
+    let legacy = cufftdx.Target { capability: cuda.ComputeCapability { major: 6, minor: 0 }, ..target }
+    let old = cufftdx.Spec { size: 1024, target: legacy }
+    if !((try cufftdx.query(old)) is .Err(.Unsupported)) { fail .Support }
+}
+
+priv fn check_batch(req: cufftdx.Requirements) needs { nvrtc.Library } fails { Failure, cufftdx.Error, nvrtc.Error } {
+    if req.launch(3)?.grid_x != 2 || req.traits().block.y != 2 { fail .Contract }
+    for count in [0u64, std.u64.MAX] {
+        if !((try req.launch(count)) is .Err(.InvalidBatch)) { fail .Contract }
+    }
+    if !((try req.cuda_header("bad-name")) is .Err(.InvalidIdentifier)) { fail .Contract }
+    let headers = [nvrtc.Header { name: "size.cuh", source: req.cuda_header("size")? }]
+    let _ = nvrtc.compile_lto("""
+        #include "size.cuh"
+        static_assert(size::size == 1024, "Unexpected transform size");
+        """, "alias.cu", [], headers)?
+}
+
+priv fn cases(mut ctx: cuda.Context, target: cufftdx.Target)
+    needs { cuda.Driver, std.Unsafe, cufftdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Fs }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
+    reject_invalid(target)?
+    reject_unsupported(target)?
+    let base = cufftdx.Spec { size: 1024, target }
+    let tuned = cufftdx.Spec { elements_per_thread: .Some(8), ffts_per_block: .Some(1), ..base }
+    let pair = cufftdx.Spec { ffts_per_block: .Some(2), ..tuned }
+    let req = cufftdx.query(pair)?
+    check_batch(req)?
+    verify(mut ctx, base, "default")?
+    verify(mut ctx, tuned, "tuned")?
+    verify(mut ctx, pair, "partial", .Ptx)?
+    verify(mut ctx, cufftdx.Spec { direction: .Inverse, precision: .Double, ..base }, "inverse")?
+    verify(mut ctx, cufftdx.Spec { size: 16, target }, "small")?
+    verify(mut ctx, cufftdx.Spec { size: 16384, target }, "large")?
+    let prime = cufftdx.Spec { size: 1019, target }
+    if req.version().minor == 3 {
+        if !((try cufftdx.query(prime)) is .Err(.Unsupported)) { fail .Support }
+        std.sys.Fs.write("prime.unsupported", [])?
+    } else {
+        verify(mut ctx, prime, "prime")?
+    }
+}
+
+/// # Errors
+/// A CUDA, cuFFTDx, NVRTC, nvJitLink, or file operation fails or the requirements do not match.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
+    // SAFETY: Each buffer holds three complex rows. The stream scope ends before the buffers are freed.
+    provide { std.Unsafe, cuda.Driver, cufftdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let target = cufftdx.Target.from_device(cuda.device_info(0)?)
+        let version = cufftdx.version()?
+        std.sys.Stdio.eprintln("libmathdx ${version.major}.${version.minor}.${version.patch} on SM ${target.capability.major}.${target.capability.minor}")
+        cuda.with_context(0) { mut ctx => cases(mut ctx, target)? }?
+    }
+}
