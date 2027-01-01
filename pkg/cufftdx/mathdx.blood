@@ -1,0 +1,209 @@
+/// Load libmathdx and scope each cuFFTDx descriptor to one operation.
+namespace cufftdx
+
+pub extern service Library {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn lookup(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(lib: u64) -> i32 = "dlclose";
+    @indirect priv fn version(fp: u64, mut major: i32, mut minor: i32, mut patch: i32) -> i32;
+    @indirect priv fn create(fp: u64, mut handle: i64) -> i32;
+    @indirect priv fn destroy(fp: u64, handle: i64) -> i32;
+    @indirect priv fn set(fp: u64, handle: i64, key: i32, value: i64) -> i32;
+    @indirect priv fn supported(fp: u64, handle: i64, mut result: i32) -> i32;
+    @indirect priv fn scalar(fp: u64, handle: i64, key: i32, mut value: i64) -> i32;
+    @indirect priv fn data_type(fp: u64, handle: i64, key: i32, mut value: i32) -> i32;
+    @indirect priv fn dimensions(fp: u64, handle: i64, key: i32, count: std.ffi.CSize, @ptr mut out: [i64]) -> i32;
+    @indirect priv fn name_size(fp: u64, handle: i64, key: i32, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn name(fp: u64, handle: i64, key: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+    @indirect priv fn ir_size(fp: u64, handle: i64, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn ir(fp: u64, handle: i64, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+    @indirect priv fn status_name(fp: u64, status: i32) -> Option<std.ffi.CStr>;
+    @indirect priv fn log_size(fp: u64, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn log(fp: u64, mut status: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+}
+
+@derive(Copy)
+priv struct LibraryHandle { raw: u64 }
+
+@derive(Copy)
+priv struct Descriptor {
+    lib: LibraryHandle
+    version: Version
+    handle: i64
+}
+
+priv fn resolve(lib: LibraryHandle, name: std.ffi.CStr) -> u64 needs { Library } fails { Error } {
+    let fp = Library.lookup(lib.raw, name)
+    if fp == 0 { fail .MissingSymbol(name.to_str() ?? "") }
+    fp
+}
+
+priv const COMPILATION_ERROR: i32 = 3
+
+priv fn compilation_log(lib: LibraryHandle) -> str needs { Library } {
+    let size_fn = Library.lookup(lib.raw, c"commondxGetLastErrorStrSize")
+    let read_fn = Library.lookup(lib.raw, c"commondxGetLastErrorStr")
+    if size_fn == 0 || read_fn == 0 { return "" }
+    let bytes = std.ffi.CSize.from_u64(0)
+    if Library.log_size(size_fn, mut bytes) != 0 { return "" }
+    let size = bytes.to_u64()
+    if size <= 1 || size > std.i64.MAX.to_u64() { return "" }
+    let out = std.bytes.Bytes.zeroed(size)
+    let code = 0i32
+    let dst = out.slice_mut(0, size)
+    if Library.log(read_fn, mut code, bytes, mut dst) != 0 || code != COMPILATION_ERROR { return "" }
+    out.truncate(size - 1)
+    out.into_str_lossy()
+}
+
+priv fn diagnostic(lib: LibraryHandle, status: i32) -> str needs { Library } {
+    if status == COMPILATION_ERROR {
+        let log = compilation_log(lib)
+        if !log.is_empty() { return log }
+    }
+    let fp = Library.lookup(lib.raw, c"commondxStatusToStr")
+    if fp == 0 { return "" }
+    let .Some(name) = Library.status_name(fp, status) else { return "" }
+    name.to_str() ?? ""
+}
+
+priv fn check(lib: LibraryHandle, operation: str, status: i32) needs { Library } fails { Error } {
+    if status != 0 {
+        fail .Status { operation: operation.clone(), status, log: diagnostic(lib, status) }
+    }
+}
+
+priv const V032: Version = Version { major: 0, minor: 3, patch: 2 }
+priv const V050: Version = Version { major: 0, minor: 5, patch: 0 }
+
+priv fn revision(lib: LibraryHandle) -> Version needs { Library } fails { Error } {
+    let fp = resolve(lib, c"mathdxGetVersionEx")?
+    let major = -1i32
+    let minor = -1i32
+    let patch = -1i32
+    let status = Library.version(fp, mut major, mut minor, mut patch)
+    if status != 0 { fail .Status { operation: "mathdxGetVersionEx", status, log: "" } }
+    let version = Version { major, minor, patch }
+    if version == V032 { return version }
+    if version == V050 { return version }
+    fail .IncompatibleVersion(version)
+}
+
+priv fn validate(spec: Spec) fails { Error } {
+    if spec.size < 2 { fail .InvalidSpec }
+    if spec.target.capability.major == 0 || spec.target.capability.minor > 9 { fail .InvalidSpec }
+    if spec.elements_per_thread is .Some(0) || spec.ffts_per_block is .Some(0) { fail .InvalidSpec }
+}
+
+priv const OP_SIZE: i32 = 0
+priv const OP_DIRECTION: i32 = 1
+priv const OP_TYPE: i32 = 2
+priv const OP_PRECISION: i32 = 3
+priv const OP_SM: i32 = 4
+priv const OP_EXECUTION: i32 = 5
+priv const OP_FFTS_PER_BLOCK: i32 = 6
+priv const OP_ELEMENTS_PER_THREAD: i32 = 7
+priv const OP_API: i32 = 10
+priv const OP_FUNCTION_ABI: i32 = 12
+priv const OP_THREAD_LAYOUT: i32 = 15
+priv const OP_DEVICE_FUNCTION: i32 = 16
+
+priv const TYPE_C2C: i64 = 0
+priv const EXECUTION_BLOCK: i64 = 1
+priv const API_LMEM: i64 = 0
+
+priv const INVALID_VALUE: i32 = 1
+
+priv fn set_operator(d: Descriptor, set: u64, key: i32, value: i64) needs { Library } fails { Error } {
+    let status = Library.set(set, d.handle, key, value)
+    if status == INVALID_VALUE {
+        match key {
+            OP_SM | OP_SIZE | OP_ELEMENTS_PER_THREAD | OP_FFTS_PER_BLOCK => fail .Unsupported,
+            _ => {}
+        }
+    }
+    if status != 0 { check(d.lib, "cufftdxSetOperatorInt64($key, $value)", status)? }
+}
+
+priv fn configure(d: Descriptor, spec: Spec) needs { Library } fails { Error } {
+    let set = resolve(d.lib, c"cufftdxSetOperatorInt64")?
+    let sm = spec.target.capability.major.to_i64() * 100 + spec.target.capability.minor.to_i64() * 10
+    let direction = if spec.direction is .Forward { 0i64 } else { 1i64 }
+    let precision = if spec.precision is .Single { 5i64 } else { 6i64 }
+    for (key, value) in [
+        (OP_SIZE, spec.size.to_i64()), (OP_DIRECTION, direction), (OP_TYPE, TYPE_C2C),
+        (OP_PRECISION, precision), (OP_SM, sm), (OP_EXECUTION, EXECUTION_BLOCK), (OP_API, API_LMEM)
+    ] {
+        set_operator(d, set, key, value)?
+    }
+    if spec.ffts_per_block is .Some(count) {
+        set_operator(d, set, OP_FFTS_PER_BLOCK, count.to_i64())?
+    }
+    if spec.elements_per_thread is .Some(count) {
+        set_operator(d, set, OP_ELEMENTS_PER_THREAD, count.to_i64())?
+    }
+    if d.version == V050 {
+        set_operator(d, set, OP_FUNCTION_ABI, 0)?
+        set_operator(d, set, OP_THREAD_LAYOUT, 0)?
+        set_operator(d, set, OP_DEVICE_FUNCTION, 1)?
+    }
+}
+
+priv fn check_support(d: Descriptor) needs { Library } fails { Error } {
+    let fp = resolve(d.lib, c"cufftdxIsSupported")?
+    let supported = -1i32
+    check(d.lib, "cufftdxIsSupported", Library.supported(fp, d.handle, mut supported))?
+    if supported < 0 { fail .InvalidTraits }
+    if supported == 0 { fail .Unsupported }
+}
+
+priv fn destroy(d: Descriptor, fp: u64) needs { Library } fails { Error } {
+    check(d.lib, "cufftdxDestroyDescriptor", Library.destroy(fp, d.handle))?
+}
+
+priv const RTLD_NOW: i32 = 2
+
+priv fn open() -> LibraryHandle needs { Library } fails { Error } {
+    let lib = Library.open(c"libmathdx.so.0", RTLD_NOW)
+    if lib == 0 { fail .Unavailable }
+    LibraryHandle { raw: lib }
+}
+
+/// Return the installed libmathdx version when its ABI is supported.
+/// # Errors
+/// The library cannot load, the version query fails, or the revision is unsupported.
+pub fn version() -> Version needs { Library } fails { Error } {
+    let lib = open()?
+    defer { let _ = Library.close(lib.raw) }
+    revision(lib)?
+}
+
+priv fn with_descriptor<T>(spec: Spec, body: Descriptor -> T fails E) -> T
+    needs { Library } fails { Error, E } {
+    validate(spec)?
+    let lib = open()?
+    defer { let _ = Library.close(lib.raw) }
+    let version = revision(lib)?
+    let release = resolve(lib, c"cufftdxDestroyDescriptor")?
+    let create = resolve(lib, c"cufftdxCreateDescriptor")?
+    let handle = 0i64
+    check(lib, "cufftdxCreateDescriptor", Library.create(create, mut handle))?
+    let d = Descriptor { lib, version, handle }
+    defer destroy(d, release)?
+    configure(d, spec)?
+    check_support(d)?
+    body(d)?
+}
+
+priv fn lto_ir(d: Descriptor) -> Vec<u8> needs { Library } fails { Error } {
+    let count = resolve(d.lib, c"cufftdxGetLTOIRSize")?
+    let read = resolve(d.lib, c"cufftdxGetLTOIR")?
+    let bytes = std.ffi.CSize.from_u64(0)
+    check(d.lib, "cufftdxGetLTOIRSize", Library.ir_size(count, d.handle, mut bytes))?
+    let size = bytes.to_u64()
+    if size == 0 || size > std.i64.MAX.to_u64() { fail .InvalidLto }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    check(d.lib, "cufftdxGetLTOIR", Library.ir(read, d.handle, bytes, mut dst))?
+    out.into_vec()
+}

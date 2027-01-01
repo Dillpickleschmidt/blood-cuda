@@ -1,0 +1,123 @@
+/// Query block complex FFTs and generate device functions for CUDA kernels.
+namespace cufftdx
+
+@derive(Copy, Eq)
+pub enum Precision { Single, Double }
+
+@derive(Copy, Eq)
+pub enum Direction { Forward, Inverse }
+
+/// Use the shared memory budget available to the FFT after other allocations in the block.
+@derive(Copy, Eq)
+pub struct Target {
+    pub capability: cuda.ComputeCapability
+    pub max_shared_bytes: u32
+}
+
+/// Use the device limit for shared memory per block after opt-in.
+pub fn Target.from_device(device: cuda.DeviceInfo) -> Target {
+    Target {
+        capability: device.compute_capability,
+        max_shared_bytes: device.limits.max_shared_memory_per_block_optin
+    }
+}
+
+/// Leave either layout option unset to use the library default.
+@derive(Copy, Eq)
+pub struct Spec {
+    pub size: u32
+    pub target: Target
+    pub direction: Direction = .Forward
+    pub precision: Precision = .Single
+    pub elements_per_thread: Option<u32> = .None
+    pub ffts_per_block: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: i32
+    pub minor: i32
+    pub patch: i32
+}
+
+@derive(Eq)
+pub enum Error {
+    Unavailable, MissingSymbol(str), IncompatibleVersion(Version),
+    InvalidSpec, Unsupported, InvalidTraits, InvalidLto, InvalidBatch, InvalidIdentifier,
+    Status { operation: str, status: i32, log: str }
+}
+
+/// Allocate storage_size complex values per thread and shared_bytes per block.
+/// Element i has index threadIdx.x + i * stride. Check this index against the transform size.
+/// The native device function has no caller workspace argument.
+@derive(Copy, Eq)
+pub struct Traits {
+    pub block: cuda.Dimensions
+    pub elements_per_thread: u32
+    pub ffts_per_block: u32
+    pub storage_size: u32
+    pub stride: u32
+    pub shared_bytes: u32
+    pub workspace_bytes: u64 = 0
+}
+
+@derive(Eq)
+pub struct Requirements {
+    priv spec: Spec
+    priv version: Version
+    priv traits: Traits
+    priv symbol: str
+}
+
+pub fn Requirements.spec(req: Requirements) -> Spec { req.spec }
+
+pub fn Requirements.version(req: Requirements) -> Version { req.version }
+
+pub fn Requirements.traits(req: Requirements) -> Traits { req.traits }
+
+pub fn Requirements.symbol(req: Requirements) -> view str { req.symbol[..] }
+
+/// Round up to full blocks. All threads must call the function.
+/// Use threadIdx.y for the transform index in the block.
+/// Skip global memory access for excess transforms in the last block.
+/// # Errors
+/// InvalidBatch indicates an empty batch or a grid that exceeds the CUDA limit.
+pub fn Requirements.launch(req: Requirements, batch: u64) -> cuda.Launch fails { Error } {
+    if batch == 0 { fail .InvalidBatch }
+    let t = req.traits
+    let blocks = (batch - 1) / t.ffts_per_block.to_u64() + 1
+    if blocks > std.i32.MAX.to_u64() { fail .InvalidBatch }
+    cuda.Launch {
+        grid_x: blocks.to_u32(), block_x: t.block.x, block_y: t.block.y,
+        block_z: t.block.z, shared_bytes: t.shared_bytes
+    }
+}
+
+pub struct Generated {
+    priv requirements: Requirements
+    priv ir: Vec<u8>
+}
+
+pub fn Generated.requirements(code: Generated) -> view Requirements { code.requirements }
+
+pub fn Generated.lto_ir(code: Generated) -> [u8] { code.ir.view_of() }
+
+pub fn Generated.into_lto_ir(move code: Generated) -> Vec<u8> { code.ir }
+
+/// Check support and get the device symbol and launch requirements without code generation.
+/// # Errors
+/// Unsupported indicates no implementation or a block that exceeds the thread or shared memory limit.
+/// Library, specification, and trait errors are separate failures.
+pub fn query(spec: Spec) -> Requirements needs { Library } fails { Error } {
+    with_descriptor(spec) { d => requirements(d, spec)? }?
+}
+
+/// Return the device function and its requirements from the same descriptor.
+/// # Errors
+/// The query can fail. A code generation error includes the available library log.
+pub fn generate(spec: Spec) -> Generated needs { Library } fails { Error } {
+    with_descriptor(spec) { d =>
+        let info = requirements(d, spec)?
+        Generated { requirements: info, ir: lto_ir(d)? }
+    }?
+}

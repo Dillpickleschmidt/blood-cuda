@@ -1,0 +1,37 @@
+/// Check optional library errors and descriptor cleanup without a CUDA device.
+namespace mathdx
+
+@derive(Copy)
+priv enum Failure { ExpectedError, WrongError }
+
+priv fn expected(stage: str, error: cufftdx.Error) -> bool {
+    match stage {
+        "unavailable" => error is .Unavailable,
+        "version" => error == .IncompatibleVersion(cufftdx.Version { major: 0, minor: 4, patch: 0 }),
+        "missing" => error == .MissingSymbol("cufftdxGetTraitStr"),
+        "stride" | "symbol" | "unterminated" => error is .InvalidTraits,
+        "empty" => error is .InvalidLto,
+        "compile" | "compile-and-destroy" => error == .Status {
+            operation: "cufftdxGetLTOIR", status: 3, log: "device compilation failed"
+        },
+        "destroy" => error == .Status {
+            operation: "cufftdxDestroyDescriptor", status: 1, log: "invalid value"
+        },
+        _ => false
+    }
+}
+
+/// # Errors
+/// The library accepted a rejected request or returned a different error.
+pub fn main() needs { std.sys.Env } fails { Failure } {
+    let stage = std.sys.Env.var("FAIL_MATHDX") ?? ""
+    let capability = cuda.ComputeCapability { major: 12, minor: 0 }
+    let target = cufftdx.Target { capability, max_shared_bytes: 8192 }
+    let spec = cufftdx.Spec { size: 1024, target }
+    // SAFETY: The test library checks the descriptor and all destination sizes.
+    provide { std.Unsafe, cufftdx.Library } {
+        let result = try cufftdx.generate(spec)
+        let .Err(error) = move result else { fail .ExpectedError }
+        if !expected(stage, error) { fail .WrongError }
+    }
+}

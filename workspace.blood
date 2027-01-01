@@ -6,6 +6,7 @@ Workspace {
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",
+        "tests/mathdx",
         "tests/pinned",
         "tests/interop",
         "tests/blas",
