@@ -1,4 +1,4 @@
-/// Compile CUDA C++ source to NUL-terminated PTX with NVRTC.
+/// Compile CUDA C++ source to PTX or LTO IR with NVRTC.
 namespace nvrtc
 
 pub extern service Library {
@@ -12,6 +12,8 @@ pub extern service Library {
         @ptr options: Option<[u64]>) -> i32 = "nvrtcCompileProgram";
     priv fn ptx_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetPTXSize";
     priv fn ptx(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetPTX";
+    priv fn lto_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetLTOIRSize";
+    priv fn lto(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetLTOIR";
     priv fn log_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetProgramLogSize";
     priv fn log(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetProgramLog";
 }
@@ -32,7 +34,14 @@ pub enum Error {
     InvalidInput,
     Status(i32),
     Compile { status: i32, log: str },
-    InvalidPtx { log: str }
+    InvalidPtx { log: str },
+    InvalidLto { log: str }
+}
+
+/// Raw LTO IR bytes for nvjitlink.link and the compiler log.
+pub struct Lto {
+    pub ir: Vec<u8>
+    pub log: str
 }
 
 /// NUL-terminated PTX for cuda.load and the compiler log.
@@ -64,17 +73,25 @@ priv fn to_cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error
     try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => fail .InvalidInput }
 }
 
-priv fn option_ptrs(options: [str]) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
-    if options.len() > std.i32.MAX.to_u64() { fail .InvalidInput }
-    let ptrs: Vec<u64> = Vec.with_capacity(options.len())
+@derive(Copy)
+priv enum Output { Ptx, Lto }
+
+priv fn option_ptrs(options: [str], output: Output) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    let count = options.len() + if output is .Lto { 1u64 } else { 0u64 }
+    if count > std.i32.MAX.to_u64() { fail .InvalidInput }
+    let ptrs: Vec<u64> = Vec.with_capacity(count)
     for opt in options {
         ptrs.push(to_cstr(opt)?.as_ptr())
     }
+    if output is .Lto { ptrs.push(c"-dlto".as_ptr()) }
     ptrs
 }
 
-priv fn create(source: str, name: str, headers: [Header]) -> u64
-    needs { std.mem.Arena, Library } fails { Error } {
+@derive(Copy)
+priv struct Source { text: view str, name: view str, headers: [Header] }
+
+priv fn create(unit: Source) -> u64 needs { std.mem.Arena, Library } fails { Error } {
+    let headers = unit.headers
     if headers.len() > std.i32.MAX.to_u64() { fail .InvalidInput }
     let sources: Vec<u64> = Vec.with_capacity(headers.len())
     let names: Vec<u64> = Vec.with_capacity(headers.len())
@@ -82,9 +99,9 @@ priv fn create(source: str, name: str, headers: [Header]) -> u64
         sources.push(to_cstr(header.source)?.as_ptr())
         names.push(to_cstr(header.name)?.as_ptr())
     }
-    let file: Option<std.ffi.CStr> = if name.is_empty() { .None } else { .Some(to_cstr(name)?) }
+    let file: Option<std.ffi.CStr> = if unit.name.is_empty() { .None } else { .Some(to_cstr(unit.name)?) }
     let program = 0u64
-    let src = to_cstr(source)?
+    let src = to_cstr(unit.text)?
     if headers.is_empty() {
         check(Library.create(mut program, src, file, 0, .None, .None))?
     } else {
@@ -107,14 +124,21 @@ priv fn read_log(program: u64) -> str needs { Library } fails { Error } {
     out.into_str_lossy()
 }
 
-priv fn read_ptx(program: u64) -> Vec<u8> needs { Library } fails { Error } {
+priv fn read_code(program: u64, output: Output) -> Vec<u8> needs { Library } fails { Error } {
     let raw_size = std.ffi.CSize.from_u64(0)
-    check(Library.ptx_size(program, mut raw_size))?
+    match output {
+        .Ptx => check(Library.ptx_size(program, mut raw_size))?,
+        .Lto => check(Library.lto_size(program, mut raw_size))?
+    }
     let len = raw_size.to_u64()
-    if len < 2 { fail .InvalidPtx { log: read_log(program) ?? "" } }
+    if output is .Ptx && len < 2 { fail .InvalidPtx { log: read_log(program) ?? "" } }
+    if len == 0 { fail .InvalidLto { log: read_log(program) ?? "" } }
     let out = std.bytes.Bytes.zeroed(len)
     let dst = out.slice_mut(0, len)
-    check(Library.ptx(program, mut dst))?
+    match output {
+        .Ptx => check(Library.ptx(program, mut dst))?,
+        .Lto => check(Library.lto(program, mut dst))?
+    }
     out.into_vec()
 }
 
@@ -134,6 +158,24 @@ pub fn error_string(status: i32) -> str needs { Library } {
     try { text.to_str()? } catch { std.Malformed { .. } => "NVRTC_ERROR unknown" }
 }
 
+priv struct Product { code: Vec<u8>, log: str }
+
+priv fn build(unit: Source, options: [str], output: Output)
+    -> Product needs { Library } fails { Error } {
+    provide { std.mem.Arena } {
+        let ptrs = option_ptrs(options, output)?
+        let program = create(unit)?
+        defer destroy(program)?
+        let status = if ptrs.is_empty() {
+            Library.compile(program, 0, .None)
+        } else {
+            Library.compile(program, ptrs.len().to_i32(), .Some(ptrs))
+        }
+        if status != 0 { fail .Compile { status, log: read_log(program) ?? "" } }
+        Product { code: read_code(program, output)?, log: read_log(program)? }
+    }
+}
+
 /// Compile CUDA C++ to PTX. An empty name selects NVRTC's default file name.
 /// Supply headers in memory and pass each compiler option as one string.
 /// # Errors
@@ -142,16 +184,15 @@ pub fn error_string(status: i32) -> str needs { Library } {
 /// Status reports other NVRTC failures.
 pub fn compile(source: str, name: str = "", options: [str] = [], headers: [Header] = [])
     -> Compiled needs { Library } fails { Error } {
-    provide { std.mem.Arena } {
-        let ptrs = option_ptrs(options)?
-        let program = create(source, name, headers)?
-        defer destroy(program)?
-        let status = if ptrs.is_empty() {
-            Library.compile(program, 0, .None)
-        } else {
-            Library.compile(program, ptrs.len().to_i32(), .Some(ptrs))
-        }
-        if status != 0 { fail .Compile { status, log: read_log(program) ?? "" } }
-        Compiled { ptx: read_ptx(program)?, log: read_log(program)? }
-    }
+    let result = build(Source { text: source, name, headers }, options, .Ptx)?
+    Compiled { ptx: result.code, log: result.log }
+}
+
+/// Compile CUDA C++ to relocatable LTO IR for nvJitLink. This call adds -dlto.
+/// # Errors
+/// Compile includes the compiler log. InvalidLto indicates that NVRTC produced no IR.
+pub fn compile_lto(source: str, name: str = "", options: [str] = [], headers: [Header] = [])
+    -> Lto needs { Library } fails { Error } {
+    let result = build(Source { text: source, name, headers }, options, .Lto)?
+    Lto { ir: result.code, log: result.log }
 }

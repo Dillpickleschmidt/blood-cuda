@@ -11,6 +11,8 @@ Package {
             "nvrtcCompileProgram",
             "nvrtcGetPTXSize",
             "nvrtcGetPTX",
+            "nvrtcGetLTOIRSize",
+            "nvrtcGetLTOIR",
             "nvrtcGetProgramLogSize",
             "nvrtcGetProgramLog"
         ]
