@@ -20,7 +20,9 @@ priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
         cufft.Callback { name: c"scale", kind: .Load, code: load.view_of(), info: .Some(factor) },
         cufft.Callback { name: c"twice", kind: .Store, code: store.view_of() }
     ]
+    let required = cufft.workspace_bytes(ctx, spec, callbacks)?
     cufft.with_plan(cuda.on(ctx, queue), spec, callbacks) { plan =>
+        expect(plan.work_bytes == required, "Callback workspace must match the query")?
         let small = cuda.slice(points, 0, 120)?
         let rejected = try {
             cufft.forward(plan, small)?
@@ -47,23 +49,36 @@ priv fn check_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
 priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
     let points = cuda.allocate(mut ctx, 240000)?
-    let small = cuda.slice(points, 0, 1)?
+    defer cuda.free(mut ctx, points)?
+    let stale = cuda.allocate(mut ctx, 1)?
+    cuda.free(mut ctx, stale)?
+    let invalid = cufft.Spec { shape: .D1(30000), workspace: .Some(stale) }
+    let rejected = try {
+        cufft.with_plan(cuda.on(ctx, queue), invalid, []) { _ => fail .Expected }?
+        false
+    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(rejected, "A freed workspace must fail before the size check")?
+    let small = cuda.slice(points, 0, 0)?
     let spec = cufft.Spec { shape: .D1(30000), workspace: .Some(small) }
     let required = try {
         cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
-            expect(plan.work_bytes == 0, "A one-byte workspace must reject a larger plan")?
+            expect(plan.work_bytes == 0, "An empty workspace must reject a larger plan")?
         }?
         0u64
     } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
+    expect(cufft.workspace_bytes(ctx, invalid)? == required, "Plan sizing must ignore supplied storage")?
     let work = cuda.allocate(mut ctx, std.num.max(required, 240000))?
+    defer cuda.free(mut ctx, work)?
     let input: Vec<f32> = Vec.filled(60000, 0.0)
     input[3] = 1.0
     cuda.upload_f32(ctx, points, 0, input)?
     cuda.sync(ctx)?
-    let manual = cufft.Spec { shape: .D1(30000), workspace: .Some(work) }
+    let manual = cufft.Spec { shape: .D1(30000), workspace: .Some(cuda.slice(work, 0, required)?) }
     cufft.with_plan(cuda.on(ctx, queue), manual, []) { plan =>
         expect(plan.work_bytes == required, "The same plan must accept the reported workspace size")?
-        expect(invalid_inverse(plan, work)?, "An inverse transform must not overwrite its workspace")?
+        if required > 0 {
+            expect(invalid_inverse(plan, work)?, "An inverse transform must not overwrite its workspace")?
+        }
         cufft.forward(plan, points)?
         cufft.inverse(plan, points)?
     }?
@@ -74,8 +89,6 @@ priv fn check_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
         let expected = if i == 3 { 30000.0f32 } else { 0.0f32 }
         expect((result[i] - expected).abs() <= 0.01, "The inverse must return the scaled impulse at component $i")?
     }
-    cuda.free(mut ctx, work)?
-    cuda.free(mut ctx, points)?
 }
 
 priv fn invalid_inverse(plan: cufft.Plan, data: cuda.Buffer) -> bool
@@ -104,7 +117,9 @@ priv fn check_double_callbacks(mut ctx: cuda.Context, queue: cuda.Stream)
         cufft.Callback { name: c"twice64", kind: .Store, code: store.view_of() }
     ]
     let spec = cufft.Spec { shape: .D1(8), batch: 2, input: .Interleaved, output: .Interleaved, precision: .Double }
+    let required = cufft.workspace_bytes(ctx, spec, callbacks)?
     cufft.with_plan(cuda.on(ctx, queue), spec, callbacks) { plan =>
+        expect(plan.work_bytes == required, "Callback workspace must match the query")?
         let small = cuda.slice(data, 0, 128)?
         let shifted = cuda.slice(data, 8, 256)?
         let short = try {

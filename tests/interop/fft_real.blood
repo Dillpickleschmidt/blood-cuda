@@ -310,7 +310,7 @@ priv fn contiguous_real_case(shape: cufft.Shape, batch: u64, label: str) -> Real
 /// # Safety
 /// Keep the CUDA context current on this thread and pass a live stream from that context.
 /// # Errors
-/// Fails if CUDA memory calls, the workspace probe, overlap rejection, R2C execution, or impulse spectrum checks fail.
+/// Fails if CUDA memory calls, the workspace query, overlap rejection, R2C execution, or impulse spectrum checks fail.
 priv fn check_r2c_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cufft.Error, Failure } {
@@ -321,18 +321,7 @@ priv fn check_r2c_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     defer cuda.free(mut ctx, dev_in)?
     let dev_out = cuda.allocate(mut ctx, ext.output_bytes)?
     defer cuda.free(mut ctx, dev_out)?
-    let tiny = cuda.slice(dev_in, 0, 1)?
-    let probe = cufft.Spec {
-        shape, transform: .RealToComplex, precision: .Single, workspace: .Some(tiny)
-    }
-    let required = try {
-        let reported = 0u64
-        cufft.with_plan(cuda.on(ctx, queue), probe, []) { plan =>
-            reported = plan.work_bytes
-        }?
-        expect(reported <= 1, "R2C plan requires more than the supplied workspace")?
-        reported
-    } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
+    let required = cufft.workspace_bytes(ctx, base)?
     let work_bytes = std.num.max(required, std.num.max(ext.input_bytes, ext.output_bytes))
     let work = cuda.allocate(mut ctx, work_bytes)?
     defer cuda.free(mut ctx, work)?

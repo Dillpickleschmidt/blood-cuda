@@ -195,10 +195,15 @@ After a forward and inverse transform, divide by the product of the logical dime
 The scope waits for the stream before it destroys the plan.
 To [reuse a plan](../tests/interop/reuse.blood), pin the host buffers before
 `with_plan` and repeat transfers and transforms inside its scope.
-cuFFT allocates workspace by default. For external workspace, set
-`workspace: .Some(work)`. A short buffer returns `cufft.Error.Workspace(bytes)`.
-A valid plan reports `plan.work_bytes`. Keep the workspace separate from
-input, output, callback data, and workspaces of concurrent plans.
+
+cuFFT allocates workspace by default. To supply your own, query the size with
+`cufft.workspace_bytes(ctx, spec, callbacks)?` and set `workspace: .Some(work)`.
+The query ignores `spec.workspace` and builds a temporary plan without allocating
+workspace. Run it once per configuration, outside loops and graph capture.
+If the result is zero, omit `workspace` or pass a live empty slice.
+A short live buffer returns `cufft.Error.Workspace(bytes)`. A valid plan reports
+`plan.work_bytes`. Keep the workspace separate from input, output, callback
+data, and workspaces of concurrent plans.
 
 For [JIT callbacks](../tests/interop/transforms.blood), compile with
 `nvcc --fatbin -dc -dlto -arch=native`. Pass at most one `.Load` and one

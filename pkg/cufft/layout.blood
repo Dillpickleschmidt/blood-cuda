@@ -88,7 +88,6 @@ priv struct Resolved {
     input: Side
     output: Side
     in_place_safe: bool
-    workspace: Option<cuda.Buffer>
 }
 
 priv const MAX_ELEMENTS: u64 = 2147483647
@@ -254,7 +253,7 @@ priv fn resolve(spec: Spec) -> Resolved fails { Error } {
     let in_place_safe = (spec.transform is .Complex) && input == output
     Resolved {
         dims, batch: spec.batch, transform: spec.transform, precision: spec.precision,
-        input, output, in_place_safe, workspace: spec.workspace
+        input, output, in_place_safe
     }
 }
 

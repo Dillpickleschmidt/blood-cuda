@@ -171,7 +171,7 @@ priv fn check_strided_padded_z2z(mut ctx: cuda.Context, queue: cuda.Stream)
 /// # Safety
 /// Keep the CUDA context current on this thread and pass a live stream from that context.
 /// # Errors
-/// Fails if CUDA memory calls, the workspace probe, overlap rejection, in-place Z2Z execution, or DFT checks fail.
+/// Fails if CUDA memory calls, the workspace query, overlap rejection, in-place Z2Z execution, or DFT checks fail.
 priv fn check_multid_inplace_and_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cufft.Error, Failure } {
@@ -180,26 +180,21 @@ priv fn check_multid_inplace_and_workspace(mut ctx: cuda.Context, queue: cuda.St
     let ext = cufft.extents(base_spec)?
     let dev = cuda.allocate(mut ctx, ext.input_bytes)?
     defer cuda.free(mut ctx, dev)?
-    let tiny = cuda.slice(dev, 0, 1)?
-    let probe = cufft.Spec {
-        shape: cfg.shape, precision: .Double, batch: 2, workspace: .Some(tiny)
-    }
-    let required = try {
-        cufft.with_plan(cuda.on(ctx, queue), probe, []) { plan =>
-            expect(plan.work_bytes <= 1, "Tiny workspace accepted only when plan needs <= 1 byte")?
-        }?
-        0u64
-    } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
+    let required = cufft.workspace_bytes(ctx, base_spec)?
     let work = cuda.allocate(mut ctx, std.num.max(required, ext.input_bytes))?
     defer cuda.free(mut ctx, work)?
+    let exact = cuda.slice(work, 0, required)?
     let host = fill_complex(cfg, ext.input_elements)
     cuda.upload_f64(ctx, dev, 0, host.view_of())?
     cuda.sync(ctx)?
     let run_spec = cufft.Spec {
-        shape: cfg.shape, precision: .Double, batch: 2, workspace: .Some(work)
+        shape: cfg.shape, precision: .Double, batch: 2, workspace: .Some(exact)
     }
     cufft.with_plan(cuda.on(ctx, queue), run_spec, []) { plan =>
-        expect_invalid_op(plan, .Forward, Pair { a: work, b: work }, "Data must not overlap workspace")?
+        expect(plan.work_bytes == required, "Z2Z workspace must match the query")?
+        if required > 0 {
+            expect_invalid_op(plan, .Forward, Pair { a: work, b: work }, "Data must not overlap workspace")?
+        }
         cufft.forward(plan, dev)?
     }?
     let got: Vec<f64> = Vec.filled(ext.output_elements * 2, 0.0)
