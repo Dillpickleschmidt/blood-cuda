@@ -139,27 +139,33 @@ priv fn write_args(ctx: Context, args: [Arg], mut dst: [u8]) fails { Error } {
     }
 }
 
-priv fn pack_sized(ctx: Context, args: [Arg], bytes: u64) -> std.bytes.Bytes fails { Error } {
-    let data = std.bytes.Bytes.zeroed(bytes)
-    let dst = data.slice_mut(0, bytes)
-    write_args(ctx, args, mut dst)?
+@derive(Copy)
+priv struct SizedArgs { values: [Arg], bytes: u64 }
+
+priv fn pack_sized(ctx: Context, args: SizedArgs) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.zeroed(args.bytes)
+    let dst = data.slice_mut(0, args.bytes)
+    write_args(ctx, args.values, mut dst)?
     data
 }
 
-/// Pack scalar PTX parameters with natural alignment, checking device handles.
-pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
+priv fn measure_args(values: [Arg]) -> SizedArgs fails { Error } {
     let bytes = 0u64
-    for arg in args {
+    for arg in values {
         let param = kind(arg)
         bytes = param_offset(bytes, param) + width(param)
         if bytes > MAX_ARG_BYTES { fail .BadLaunch }
     }
-    pack_sized(ctx, args, bytes)?
+    SizedArgs { values, bytes }
+}
+
+/// Pack scalar PTX parameters with natural alignment, checking device handles.
+pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
+    pack_sized(ctx, measure_args(args)?)?
 }
 
 pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    let data = pack(ctx, args)?
-    launch(ctx, entry, shape, data.view_of())?
+    submit_args(on(ctx, default_stream(ctx)), entry, shape, measure_args(args)?)?
 }
 
 pub struct BoundKernel {
@@ -190,9 +196,9 @@ pub fn bind(ctx: Context, entry: Kernel, params: [Param]) -> BoundKernel needs {
     BoundKernel { entry, params: params.to_vec(), bytes }
 }
 
-@derive(Copy)
+@derive(Default)
 @align(8)
-priv struct LaunchArgs { data: [u8; 64] }
+priv struct LaunchArgs { data: [u8; 256] }
 
 priv fn dispatch_bound(bound: BoundKernel, target: Execution, shape: Launch, args: [Arg])
     needs { Driver } fails { Error } {
@@ -200,13 +206,18 @@ priv fn dispatch_bound(bound: BoundKernel, target: Execution, shape: Launch, arg
     for i in 0..args.len() {
         if kind(args[i]) != bound.params[i] { fail .BadLaunch }
     }
-    let local = LaunchArgs { data: [0; 64] }
-    if bound.bytes <= local.data.len() {
-        write_args(target.ctx, args, mut local.data)?
-        submit(target, bound.entry, shape, local.data[..bound.bytes])?
+    submit_args(target, bound.entry, shape, SizedArgs { values: args, bytes: bound.bytes })?
+}
+
+priv fn submit_args(target: Execution, entry: Kernel, shape: Launch, args: SizedArgs)
+    needs { Driver } fails { Error } {
+    let local = LaunchArgs.default()
+    if args.bytes <= local.data.len() {
+        write_args(target.ctx, args.values, mut local.data)?
+        submit(target, entry, shape, local.data[..args.bytes])?
     } else {
-        let data = pack_sized(target.ctx, args, bound.bytes)?
-        submit(target, bound.entry, shape, data.view_of())?
+        let data = pack_sized(target.ctx, args)?
+        submit(target, entry, shape, data.view_of())?
     }
 }
 

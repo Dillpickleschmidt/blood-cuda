@@ -118,6 +118,9 @@ cuda.dispatch(ctx, twice, shape, [.Device(buffer)])?
 Keep `ptr` for the second kernel's `cuda.write_global` call and synchronize
 before reading the result.
 
+Bound and unbound dispatch use the stack for up to 256 bytes of arguments,
+including padding. Larger argument blocks use the Blood heap.
+
 Use `cuda.max_active_blocks_per_multiprocessor(ctx, entry, block_size, dynamic_shared_bytes)`
 to check how many blocks can run together on one multiprocessor.
 
