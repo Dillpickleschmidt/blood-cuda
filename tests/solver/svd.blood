@@ -104,13 +104,11 @@ priv fn run_svd_case<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, job: SvdJo
     let u = unpad_cols(download_as<R>(ctx, job.out.u.raw(), job.out.u.scalars().len())?, lay_u)?
     let vt = unpad_cols(download_as<R>(ctx, job.out.vt.raw(), job.out.vt.scalars().len())?, lay_vt)?
     check_singular_order(s)?
+    check_orthonormal(u, lay_u, tol)?
+    check_orthonormal(vt, lay_vt, tol)?
     if stride == 1 {
-        check_orthonormal_real(u, lay_u, tol)?
-        check_orthonormal_real(vt, lay_vt, tol)?
         check_svd_recon_real(SvdHost { m, n, s, u, vt, orig: job.orig.clone(), tol })?
     } else {
-        check_orthonormal_complex(u, lay_u, tol)?
-        check_orthonormal_complex(vt, lay_vt, tol)?
         check_svd_recon_complex(SvdHost { m, n, s, u, vt, orig: job.orig.clone(), tol })?
     }
     cuda.free(mut ctx, work)?

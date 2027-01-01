@@ -116,11 +116,10 @@ priv fn run_qr_tall<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, job: QrTarg
         cusolver.form_q(solver, job.mat, job.tau, cuda.slice(work, 0, q_need)?)?
     }?
     let q_mat = unpad_cols(download_as<R>(ctx, job.mat.raw(), job.mat.scalars().len())?, lay)?
+    check_orthonormal(q_mat, lay, tol)?
     if stride == 1 {
-        check_orthonormal_real(q_mat, lay, tol)?
         check_qr_recon_real(QrHost { m, n, q: q_mat, r: r_mat, orig: job.orig.clone(), tol })?
     } else {
-        check_orthonormal_complex(q_mat, lay, tol)?
         check_qr_recon_complex(QrHost { m, n, q: q_mat, r: r_mat, orig: job.orig.clone(), tol })?
     }
     cuda.free(mut ctx, work)?
@@ -159,7 +158,7 @@ priv fn check_qr_wide_and_full_q(mut ctx: cuda.Context, queue: cuda.Stream)
         cusolver.form_q(solver, q2, tau2, work)?
     }?
     let q_mat = download_as<f64>(ctx, q2.raw(), 4)?
-    check_orthonormal_real(q_mat, Layout { rows: 2, cols: 2, ld: 2, stride: 1 }, 1e-12)?
+    check_orthonormal(q_mat, Layout { rows: 2, cols: 2, ld: 2, stride: 1 }, 1e-12)?
     check_qr_recon_real(QrHost { m: 2, n: 4, q: q_mat, r: r_mat, orig, tol: 1e-12 })?
     a_v.upload_f64(ctx, qr_real_4x3())?
     cuda.sync(ctx)?
@@ -168,7 +167,7 @@ priv fn check_qr_wide_and_full_q(mut ctx: cuda.Context, queue: cuda.Stream)
         cusolver.form_q(solver, full, tau3, work)?
     }?
     let q4 = download_as<f64>(ctx, full.raw(), 16)?
-    check_orthonormal_real(q4, Layout { rows: 4, cols: 4, ld: 4, stride: 1 }, 1e-12)?
+    check_orthonormal(q4, Layout { rows: 4, cols: 4, ld: 4, stride: 1 }, 1e-12)?
     cuda.free(mut ctx, work)?
     cuda.free(mut ctx, t_v.raw())?
     cuda.free(mut ctx, a_v.raw())?

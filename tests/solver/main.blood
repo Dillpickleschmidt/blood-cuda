@@ -78,79 +78,55 @@ priv fn download_i32(ctx: cuda.Context, src: cuda.DeviceView<i32>) -> Vec<i32>
     move out
 }
 
+priv const PADDING: f64 = 777.0
+
 priv fn pad_cols(src: [f64], lay: Layout) -> Vec<f64> {
-    let span = lay.ld * (lay.cols - 1) + lay.rows
-    let out: Vec<f64> = Vec.filled(span * lay.stride, 777.0)
+    let width = lay.rows * lay.stride
+    let pitch = lay.ld * lay.stride
+    let out: Vec<f64> = Vec.filled(pitch * (lay.cols - 1) + width, PADDING)
     for c in 0u64..lay.cols {
-        for r in 0u64..lay.rows {
-            for p in 0u64..lay.stride {
-                out[(c * lay.ld + r) * lay.stride + p] = src[(c * lay.rows + r) * lay.stride + p]
-            }
-        }
+        for i in 0u64..width { out[c * pitch + i] = src[c * width + i] }
     }
     move out
-}
-
-priv fn check_padding(src: [f64], lay: Layout) needs { std.sys.Stdio } fails { Failure } {
-    if lay.ld <= lay.rows || lay.cols <= 1 { return }
-    for c in 0u64..(lay.cols - 1) {
-        for r in lay.rows..lay.ld {
-            let at = (c * lay.ld + r) * lay.stride
-            expect(near(src[at], 777.0, 1e-6), "Leading-dimension padding corrupted at ($r, $c)")?
-        }
-    }
 }
 
 priv fn unpad_cols(src: [f64], lay: Layout) -> Vec<f64> needs { std.sys.Stdio } fails { Failure } {
-    check_padding(src, lay)?
-    let out: Vec<f64> = Vec.with_capacity(lay.rows * lay.cols * lay.stride)
+    let width = lay.rows * lay.stride
+    let pitch = lay.ld * lay.stride
+    let out: Vec<f64> = Vec.with_capacity(width * lay.cols)
+    let end = 0u64
     for c in 0u64..lay.cols {
-        for r in 0u64..lay.rows {
-            for p in 0u64..lay.stride {
-                out.push(src[(c * lay.ld + r) * lay.stride + p])
-            }
-        }
+        let start = c * pitch
+        for i in end..start { expect(src[i] == PADDING, "Column padding changed at scalar $i")? }
+        end = start + width
+        for value in src[start..end] { out.push(value) }
     }
     move out
 }
 
-priv fn real_col_dot(q: [f64], lay: Layout, i: u64, j: u64) -> f64 {
-    let dot = 0.0
-    for r in 0u64..lay.rows { dot += q[i * lay.rows + r] * q[j * lay.rows + r] }
-    dot
-}
-
-priv fn check_orthonormal_real(q: [f64], lay: Layout, tol: f64)
-    needs { std.sys.Stdio } fails { Failure } {
-    for i in 0u64..lay.cols {
-        for j in 0u64..lay.cols {
-            let want = if i == j { 1.0 } else { 0.0 }
-            expect(near(real_col_dot(q, lay, i, j), want, tol),
-                "Real orthonormality failed at ($i, $j)")?
-        }
-    }
-}
-
-priv fn complex_col_dot(q: [f64], lay: Layout, i: u64, j: u64) -> cuda.Complex<f64> {
+priv fn column_dot(q: [f64], lay: Layout, i: u64, j: u64) -> cuda.Complex<f64> {
     let re = 0.0
     let im = 0.0
     for r in 0u64..lay.rows {
-        let a = 2 * (i * lay.rows + r)
-        let b = 2 * (j * lay.rows + r)
-        re += q[a] * q[b] + q[a + 1] * q[b + 1]
-        im += q[a] * q[b + 1] - q[a + 1] * q[b]
+        let a = lay.stride * (i * lay.rows + r)
+        let b = lay.stride * (j * lay.rows + r)
+        re += q[a] * q[b]
+        if lay.stride == 2 {
+            re += q[a + 1] * q[b + 1]
+            im += q[a] * q[b + 1] - q[a + 1] * q[b]
+        }
     }
     cuda.Complex<f64> { re, im }
 }
 
-priv fn check_orthonormal_complex(q: [f64], lay: Layout, tol: f64)
+priv fn check_orthonormal(q: [f64], lay: Layout, tol: f64)
     needs { std.sys.Stdio } fails { Failure } {
     for i in 0u64..lay.cols {
         for j in 0u64..lay.cols {
-            let cuda.Complex { re, im } = complex_col_dot(q, lay, i, j)
+            let cuda.Complex { re, im } = column_dot(q, lay, i, j)
             let want = if i == j { 1.0 } else { 0.0 }
             expect(near(re, want, tol) && near(im, 0.0, tol),
-                "Complex orthonormality failed at ($i, $j)")?
+                "Orthonormality failed at ($i, $j)")?
         }
     }
 }
@@ -254,7 +230,7 @@ priv fn check_shared_solver(mut ctx: cuda.Context, queue: cuda.Stream)
     check_close(download_as<f64>(ctx, s.w.raw(), 2)?, [1.0, 3.0], 1e-12, "shared eigh")?
     check_close(download_as<f64>(ctx, s.rhs.raw(), 2)?, [1.0, 2.0], 1e-12, "shared lu")?
     let lay2 = Layout { rows: 2, cols: 2, ld: 2, stride: 1 }
-    check_orthonormal_real(download_as<f64>(ctx, s.q.raw(), 4)?, lay2, 1e-12)?
+    check_orthonormal(download_as<f64>(ctx, s.q.raw(), 4)?, lay2, 1e-12)?
     check_close(download_as<f64>(ctx, s.svd.values.raw(), 2)?, [3.0, 2.0], 1e-12, "shared svd")?
     cuda.free(mut ctx, work)?
     cuda.free(mut ctx, pool.raw())?

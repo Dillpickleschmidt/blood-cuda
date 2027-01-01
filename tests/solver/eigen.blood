@@ -146,12 +146,11 @@ priv fn run_eigh_case<R, S>(mut ctx: cuda.Context, queue: cuda.Stream,
     let vals = download_as<R>(ctx, pair.values.raw(), spec.n)?
     let vecs = unpad_cols(download_as<R>(ctx, pair.mat.raw(), pair.mat.scalars().len())?, lay)?
     check_close(vals, spec.expected, tol, "eigh Vectors eigenvalues")?
+    check_orthonormal(vecs, lay, tol)?
     if stride == 1 {
         check_eig_res_real(spec, vals, vecs, tol)?
-        check_orthonormal_real(vecs, lay, tol)?
     } else {
         check_eig_res_complex(spec, vals, vecs, tol)?
-        check_orthonormal_complex(vecs, lay, tol)?
     }
     upload_as<R>(ctx, pair.mat.raw(), pad_cols(spec.lower, lay))?
     cuda.zero(ctx, pair.values.raw())?
