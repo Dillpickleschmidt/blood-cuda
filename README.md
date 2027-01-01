@@ -28,7 +28,7 @@ Exit code `77` means the process cannot load `libcuda.so.1`. For exit code `1`, 
 ## Use CUDA in your project
 
 - [Add the package, allocate buffers, and launch a kernel](docs/usage.md).
-- [Coordinate streams and release memory safely](docs/streams.md).
+- [Coordinate streams, replay CUDA graphs, and release memory safely](docs/streams.md).
 - [Use pinned memory, native code, cuFFT, cuBLAS, and cuSOLVER](docs/interop.md).
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.
 

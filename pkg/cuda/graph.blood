@@ -1,0 +1,90 @@
+/// Capture and replay CUDA operations on one stream.
+namespace cuda
+
+priv const CAPTURE_THREAD_LOCAL: i32 = 1
+
+pub linear struct Graph {
+    priv target: Execution
+    priv handle: u64
+}
+
+@inline
+priv fn enqueue(graph: Graph, operation: u64) needs { Driver } fails { Error } {
+    let Execution { ctx, queue } = graph.target
+    check(Driver.submit_graph(resolve(ctx, operation)?, graph.handle, queue.handle))?
+}
+
+/// Upload the graph to the device without running it. The first launch can do this automatically.
+/// # Errors
+/// The context is not current, the driver lacks cuGraphUpload, or the upload fails.
+pub fn Graph.upload(graph: Graph) needs { Driver } fails { Error } {
+    enqueue(graph, graph.target.ctx.api.graph_upload)?
+}
+
+/// Queue one replay on the capture stream without a host wait.
+/// # Safety
+/// Give CUDA exclusive access to the captured host memory until the stream finishes.
+/// Do not launch from a callback that holds this memory.
+/// # Errors
+/// The context is not current or the launch fails.
+@inline
+pub fn Graph.launch(graph: Graph) needs { Driver, std.Unsafe } fails { Error } {
+    enqueue(graph, graph.target.ctx.api.graph_launch)?
+}
+
+priv fn destroy_executable(move graph: Graph) needs { Driver } fails { Error } {
+    let Graph { target, handle } = move graph
+    check(Driver.graph_exec_destroy(target.ctx.api.graph_exec_destroy, handle))?
+}
+
+priv fn capture(target: Execution, record: Execution -> () fails E) -> u64
+    needs { Driver } fails { Error, E } {
+    let api: view Functions = target.ctx.api
+    let stream = target.queue.handle
+    let source = 0u64
+    let end_status = 0i32
+    check(Driver.begin_capture(api.begin_capture, stream, CAPTURE_THREAD_LOCAL))?
+    {
+        errdefer {
+            if end_status == 0 { let _ = Driver.graph_destroy(api.graph_destroy, source) }
+        }
+        defer { end_status = Driver.end_capture(api.end_capture, stream, mut source) }
+        record(target)?
+    }
+    check(end_status)?
+    source
+}
+
+/// Record once on one nonblocking stream. Wait for the stream when replay returns or fails.
+/// # Safety
+/// Keep the context current on the calling thread. Record only operations that support
+/// capture on this stream. Do not end capture or wait for the stream in the record callback.
+/// Keep all buffers, plans, and external addresses valid until the stream finishes.
+/// After an error, confirm completion before you reuse or release these resources.
+/// # Errors
+/// An invalid stream, a different context, or a missing driver function prevents capture.
+/// Driver and callback errors propagate. A callback error can hide a failed wait or cleanup.
+pub fn with_graph(target: Execution, record: Execution -> () fails E, replay: Graph -> () fails E)
+    needs { Driver, std.Unsafe } fails { Error, E } {
+    let Execution { ctx, queue } = target
+    check_stream(ctx, queue)?
+    if queue.handle == 0 { fail .InvalidStream }
+    let api: view Functions = ctx.api
+    let sync_stream = resolve(ctx, api.stream_sync)?
+    for fp in [api.begin_capture, api.end_capture, api.graph_instantiate, api.graph_destroy,
+        api.graph_launch, api.graph_exec_destroy] {
+        if fp == 0 { fail .MissingSymbol }
+    }
+
+    let source = capture(target, record)?
+    let handle = 0u64
+    let created = Driver.graph_instantiate(api.graph_instantiate, mut handle, source, 0)
+    let released = Driver.graph_destroy(api.graph_destroy, source)
+    check(created)?
+
+    let graph = Graph { target, handle }
+    defer destroy_executable(move graph)?
+    check(released)?
+    defer check(Driver.stream_sync(sync_stream, queue.handle))?
+    replay(graph)?
+}

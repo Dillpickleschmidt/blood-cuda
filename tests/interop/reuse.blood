@@ -1,4 +1,4 @@
-/// Check changing inputs on one cuFFT plan and exclusive access to pinned memory.
+/// Check exclusive access to pinned memory and replay with new inputs on one cuFFT plan.
 namespace interop
 
 @export("interop_impulse")
@@ -30,7 +30,8 @@ priv fn check_reuse(mut ctx: cuda.Context, queue: cuda.Stream)
     let write = Native.impulse()
     let read = Native.spectrum()
     let completed = 0u64
-    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length }, []) { plan =>
+    let target = cuda.on(ctx, queue)
+    cufft.with_plan(target, cufft.Spec { length }, []) { plan =>
         for iteration in 0u64..65u64 {
             let amplitude = 64 - iteration
             if amplitude == 0 {
@@ -52,6 +53,18 @@ priv fn check_reuse(mut ctx: cuda.Context, queue: cuda.Stream)
             expect(bin == length.to_u64(), "Bin $bin must match the current impulse of amplitude $amplitude")?
             completed += 1
         }
+        cuda.with_graph(target, { _ =>
+            cuda.upload_async(ctx, gpu, input)?
+            cufft.forward(plan, gpu)?
+            cuda.download_async(ctx, output, gpu)?
+        }) { graph =>
+            for amplitude in [7u64, 13u64] {
+                cuda.write_pinned(ctx, input, write, amplitude)?
+                graph.launch()?
+                let bin = cuda.read_pinned(ctx, output, read, amplitude)?
+                expect(bin == length.to_u64(), "Replay must read the new input of amplitude $amplitude")?
+            }
+        }?
     }?
     expect(completed == 65, "One plan must process all 65 inputs before its scope ends")?
     cuda.unpin(mut ctx, input)?

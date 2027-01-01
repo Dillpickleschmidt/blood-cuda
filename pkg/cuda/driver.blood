@@ -17,6 +17,12 @@ pub extern service Driver {
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
     @indirect priv fn stream_destroy(fp: u64, stream: u64) -> i32;
     @indirect priv fn stream_sync(fp: u64, stream: u64) -> i32;
+    @indirect priv fn begin_capture(fp: u64, stream: u64, mode: i32) -> i32;
+    @indirect priv fn end_capture(fp: u64, stream: u64, mut graph: u64) -> i32;
+    @indirect priv fn graph_instantiate(fp: u64, mut exec: u64, graph: u64, flags: u64) -> i32;
+    @indirect priv fn graph_destroy(fp: u64, graph: u64) -> i32;
+    @indirect priv fn submit_graph(fp: u64, exec: u64, stream: u64) -> i32;
+    @indirect priv fn graph_exec_destroy(fp: u64, exec: u64) -> i32;
     @indirect priv fn wait(fp: u64, stream: u64, event: u64, flags: u32) -> i32;
     @indirect priv fn transfer_async(fp: u64, dst: u64, src: u64, bytes: u64, stream: u64) -> i32;
     @indirect priv fn init(fp: u64, flags: u32) -> i32;
@@ -72,6 +78,13 @@ priv struct Functions {
     priv stream_create: u64
     priv stream_destroy: u64
     priv stream_sync: u64
+    priv begin_capture: u64
+    priv end_capture: u64
+    priv graph_instantiate: u64
+    priv graph_destroy: u64
+    priv graph_launch: u64
+    priv graph_upload: u64
+    priv graph_exec_destroy: u64
     priv wait: u64
     priv upload_async: u64
     priv download_async: u64
@@ -105,6 +118,13 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         stream_create: Driver.symbol(lib, c"cuStreamCreate"),
         stream_destroy: Driver.symbol(lib, c"cuStreamDestroy_v2"),
         stream_sync: Driver.symbol(lib, c"cuStreamSynchronize"),
+        begin_capture: Driver.symbol(lib, c"cuStreamBeginCapture_v2"),
+        end_capture: Driver.symbol(lib, c"cuStreamEndCapture"),
+        graph_instantiate: Driver.symbol(lib, c"cuGraphInstantiateWithFlags"),
+        graph_destroy: Driver.symbol(lib, c"cuGraphDestroy"),
+        graph_launch: Driver.symbol(lib, c"cuGraphLaunch"),
+        graph_upload: Driver.symbol(lib, c"cuGraphUpload"),
+        graph_exec_destroy: Driver.symbol(lib, c"cuGraphExecDestroy"),
         wait: Driver.symbol(lib, c"cuStreamWaitEvent"),
         upload_async: Driver.symbol(lib, c"cuMemcpyHtoDAsync_v2"),
         download_async: Driver.symbol(lib, c"cuMemcpyDtoHAsync_v2"),
