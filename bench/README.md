@@ -1,4 +1,4 @@
-# CUDA Graph benchmarks
+# CUDA benchmarks
 
 Compare direct calls and graph replay in Blood ([matrix steps](compute.blood) and [FFT groups](fft_groups.blood)),
 [Rust with cudarc 0.19.10](cudarc.rs), and [CUDA C++](cuda.cpp). All three use cuBLAS and cuFFT.
@@ -6,6 +6,20 @@ Compare direct calls and graph replay in Blood ([matrix steps](compute.blood) an
 - [Dependent steps](#dependent-steps) measure the effect of more work per replay.
 - [Independent FFTs](#independent-ffts) compare batching and one or two streams.
 - [One request with transfers](#one-request-with-transfers) measures the time until the host has the result.
+
+## Blood, Rust, and CUDA C++
+
+Each mark compares Blood with Rust or CUDA C++ for the same workload, GPU, and mode.
+The percentage is `100 × (Blood median / other client median − 1)`.
+
+![Blood compared with Rust and CUDA C++ on two GPUs. Median times were closest for the matrix product and 2D FFT. Requests with transfers varied the most.](client-comparison.png)
+
+## CUDA graph replay
+
+Each cell compares graph replay with direct calls in Blood. Negative values mean replay took less time.
+An asterisk marks overlapping time ranges.
+
+![Blood CUDA graph replay compared with direct calls. Replays with 8 or 32 steps and FFTs on two streams took less time on both GPUs. A single step and batched FFTs on one stream took more time on the RTX 5070 Ti.](graph-replay.png)
 
 ## Run the comparison
 
@@ -20,8 +34,7 @@ python3 bench/run.py
 
 The [runner](run.py) builds optimized clients and runs all six client orders twice.
 The tables show the median and range of 12 process medians. Lower is faster.
-The [heatmap](graph-replay.png) compares graph replay with direct calls in Blood.
-An asterisk marks overlapping ranges. Small differences can come from variation between runs.
+Small differences can come from variation between runs.
 
 Each client alternates direct calls and graph replay. It enables [cuFFT patient JIT](https://docs.nvidia.com/cuda/cufft/index.html).
 The reported times exclude allocation, plan setup, capture, the first launch, and result checks.
@@ -136,7 +149,8 @@ spectrum that varies by frame and trial.
 
 On the RTX 3080 Laptop, run `python3 bench/run.py --save bench/results/rtx-3080-laptop.csv`.
 On the RTX 5070 Ti, use `bench/results/rtx-5070-ti.csv` instead.
-With both CSV files in [results](results), run `python3 bench/report.py` to update the tables and heatmap.
+With both CSV files in [results](results), run `python3 bench/report.py` to update both charts and the tables.
+Check the [README comparison](../README.md) against the new results.
 Only [report.py](report.py) requires Pillow and the DejaVu Sans fonts.
 
 ## Test systems
