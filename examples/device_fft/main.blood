@@ -6,33 +6,60 @@ priv const SIZE: u32 = 1024
 @derive(Copy)
 priv enum Failure { Mismatch }
 
-/// # Errors
-/// The program fails if cuFFTDx, NVRTC, nvJitLink, or CUDA reports an error.
-/// Failure.Mismatch means an output bin differs from the expected impulse spectrum.
-pub fn main() needs { std.sys.Stdio }
+priv fn fft_error(error: cufftdx.Error) -> str {
+    match error {
+        .Unavailable => "Cannot load libmathdx.so.0. Check LD_LIBRARY_PATH.",
+        .MissingSymbol(symbol) => "libmathdx does not export $symbol.",
+        .IncompatibleVersion(v) => "Unsupported libmathdx ${v.major}.${v.minor}.${v.patch}.",
+        .Unsupported => "The target does not support this FFT layout.",
+        .Status { operation, status, log } => "$operation failed with status $status. $log",
+        _ => "Invalid cuFFTDx specification or device function."
+    }
+}
+
+priv fn verify() -> u8 needs { std.sys.Stdio, std.Unsafe, cuda.Driver, cufftdx.Library, nvrtc.Library, nvjitlink.Library }
     fails { cuda.Error, cufftdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    let target = cufftdx.Target.from_device(cuda.device_info(0)?)
+    let code = cufftdx.generate(cufftdx.Spec { size: SIZE, target }) catch {
+        error => return report(fft_error(error))
+    }
+    let shape = code.requirements().launch(1)?
+    cuda.with_context(0) { mut ctx =>
+        let kernel = fft_kernel.prepare(ctx, code)?
+        let values = Vec.filled(2 * SIZE.to_u64(), 0.0f32)
+        values[0] = 1.0
+        let input = cuda.allocate_typed<f32>(mut ctx, values.len())?
+        defer cuda.free(mut ctx, input.raw())?
+        let output = cuda.allocate_typed<f32>(mut ctx, values.len())?
+        defer cuda.free(mut ctx, output.raw())?
+        let scale = 1.0f32 / SIZE.to_f32()
+        input.upload_f32(ctx, values)?
+        let args: [cuda.Arg; 4] = [.Device(input.raw()), .Device(output.raw()), .U32(1), .F32(scale)]
+        kernel.dispatch(ctx, shape, args)?
+        output.download_f32(ctx, mut values)?
+        for k in 0u64..SIZE.to_u64() {
+            if values[2 * k] != scale || values[2 * k + 1] != 0.0 { fail .Mismatch }
+        }
+        std.sys.Stdio.eprintln("Verified $SIZE bins with ${shape.block_x} threads per FFT")
+    }?
+    0
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
     // SAFETY: The kernel reads and writes one complex row. The context owns both buffers.
     provide { std.Unsafe, cuda.Driver, cufftdx.Library, nvrtc.Library, nvjitlink.Library } {
-        let target = cufftdx.Target.from_device(cuda.device_info(0)?)
-        let code = cufftdx.generate(cufftdx.Spec { size: SIZE, target })?
-        let shape = code.requirements().launch(1)?
-        cuda.with_context(0) { mut ctx =>
-            let kernel = fft_kernel.prepare(ctx, code)?
-            let values = Vec.filled(2 * SIZE.to_u64(), 0.0f32)
-            values[0] = 1.0
-            let input = cuda.allocate_typed<f32>(mut ctx, values.len())?
-            defer cuda.free(mut ctx, input.raw())?
-            let output = cuda.allocate_typed<f32>(mut ctx, values.len())?
-            defer cuda.free(mut ctx, output.raw())?
-            let scale = 1.0f32 / SIZE.to_f32()
-            input.upload_f32(ctx, values)?
-            let args: [cuda.Arg; 4] = [.Device(input.raw()), .Device(output.raw()), .U32(1), .F32(scale)]
-            kernel.dispatch(ctx, shape, args)?
-            output.download_f32(ctx, mut values)?
-            for k in 0u64..SIZE.to_u64() {
-                if values[2 * k] != scale || values[2 * k + 1] != 0.0 { fail .Mismatch }
-            }
-            std.sys.Stdio.eprintln("Verified $SIZE bins with ${shape.block_x} threads per FFT")
-        }?
+        verify() catch {
+            nvrtc.Error.Compile { status, log } => report("NVRTC failed with status $status. $log"),
+            nvjitlink.Error.Link { status, log } => report("nvJitLink failed with status $status. $log"),
+            cuda.Error.Cuda(status) => report(cuda.describe_status(status)),
+            cuda.Error.NoDriver => report("Cannot load libcuda.so.1."),
+            Failure.Mismatch => report("The GPU result differs from the expected impulse spectrum."),
+            _ => report("Failed to prepare or run the device FFT.")
+        }
     }
 }
