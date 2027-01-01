@@ -16,9 +16,12 @@ FAIL_SYNC=1 "$parity" 2>"$dir/error" || status=$?
 test "$status" = 1
 grep -Fxq 'CUDA driver status 700' "$dir/error"
 
-for stage in end instantiate release launch sync replay; do
+for stage in begin record record-end end instantiate release launch sync destroy replay replay-sync; do
     FAIL_GRAPH=$stage "$dir/graphs" || { echo "Graph failure check failed at $stage" >&2; exit 1; }
 done
-build_driver -DcuGraphLaunch=unavailable
-FAIL_GRAPH=missing "$dir/graphs"
+for symbol in cuStreamBeginCapture_v2 cuStreamEndCapture cuGraphInstantiateWithFlags \
+              cuGraphDestroy cuGraphLaunch cuGraphExecDestroy; do
+    build_driver "-D$symbol=unavailable"
+    FAIL_GRAPH=missing "$dir/graphs" || { echo "Graph check failed without $symbol" >&2; exit 1; }
+done
 echo "Driver ABI and error checks passed"

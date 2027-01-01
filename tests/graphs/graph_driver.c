@@ -24,6 +24,9 @@ int cuStreamDestroy_v2(void *stream) {
 
 int cuStreamBeginCapture_v2(void *stream, int mode) {
   assert(stream == &capturing && mode == 1 && !capturing && !graph_live);
+  assert(!fails("missing"));
+  if (fails("begin"))
+    return 900;
   capturing = 1;
   return 0;
 }
@@ -33,7 +36,7 @@ int cuStreamEndCapture(void *stream, void **graph) {
   capturing = 0;
   // An error can leave a non-null value in a driver output.
   *graph = &graph_live;
-  graph_live = !fails("end");
+  graph_live = !fails("end") && !fails("record-end");
   return graph_live ? 0 : 901;
 }
 
@@ -60,7 +63,7 @@ int cuGraphLaunch(void *exec, void *stream) {
 
 int cuStreamSynchronize(void *stream) {
   assert(stream == &capturing && !capturing);
-  int status = pending && fails("sync") ? 700 : 0;
+  int status = pending && (fails("sync") || fails("replay-sync")) ? 700 : 0;
   pending = 0;
   return status;
 }
@@ -68,5 +71,5 @@ int cuStreamSynchronize(void *stream) {
 int cuGraphExecDestroy(void *exec) {
   assert(exec == &exec_live && exec_live && !pending);
   exec_live = 0;
-  return 0;
+  return fails("destroy") ? 400 : 0;
 }
