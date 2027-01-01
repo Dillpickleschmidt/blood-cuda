@@ -1,8 +1,8 @@
 # FFT and normalized bin power
 
 On an RTX 5070 Ti, the tuned [device FFT](../../docs/cufftdx.md) and the CUDA C++ template
-had similar graph replay times for 256 transforms. The ranges were 4.586 to 4.594 µs and
-4.591 to 4.598 µs per batch. The cuFFT callback took 4.869 to 4.872 µs.
+had similar graph replay times for 256 transforms. The ranges were 4.586 to 4.593 µs and
+4.592 to 4.601 µs per batch. The cuFFT callback took 4.869 to 4.873 µs.
 With host transfers, the request times for all five methods overlapped.
 
 ## Reproduce the test
@@ -34,14 +34,14 @@ include all process medians in nanoseconds. Lower is faster.
 
 | Method               | 16 direct | 16 graph | 16 request | 256 direct | 256 graph | 256 request |
 | -------------------- | --------: | -------: | ---------: | ---------: | --------: | ----------: |
-| Generated, default   |     1.688 |    1.600 |     23.267 |      4.801 |     4.810 |     131.424 |
-| Generated, tuned     |     1.475 |    1.408 |     23.407 |      4.725 |     4.590 |     132.496 |
-| C++ template, tuned  |     1.649 |    1.416 |     23.454 |      4.866 |     4.596 |     130.808 |
-| cuFFT + power kernel |     2.616 |    2.255 |     23.552 |      6.660 |     6.469 |     132.647 |
-| cuFFT store callback |     1.707 |    1.536 |     23.361 |      4.978 |     4.870 |     130.981 |
+| Generated, default   |     1.687 |    1.600 |     23.352 |      4.803 |     4.812 |     131.690 |
+| Generated, tuned     |     1.476 |    1.408 |     23.422 |      4.725 |     4.590 |     132.491 |
+| C++ template, tuned  |     1.648 |    1.416 |     23.447 |      4.867 |     4.596 |     131.026 |
+| cuFFT + power kernel |     2.614 |    2.255 |     23.570 |      6.661 |     6.471 |     132.684 |
+| cuFFT store callback |     1.706 |    1.537 |     23.392 |      4.979 |     4.871 |     131.777 |
 
 The [second run](../results/cufftdx-0.3.2-rtx-5070-ti.csv) used libmathdx 0.3.2 and cuFFTDx 1.7.0
-from MathDx 26.03. For 256 transforms, graph replay took 4.477 µs with the tuned device function
+from MathDx 26.03. For 256 transforms, graph replay took 4.478 µs with the tuned device function
 and 4.481 µs with the matching template. The default layout required 8,192 bytes of shared memory on this version.
 
 The [runner](run.py) rotates the order of the methods and starts a new process with a fresh CUDA cache for each.
@@ -57,17 +57,17 @@ and 73.72 and 36.58 µs for 256. The tuned direct GPU time was about 4% of the 2
 
 ## Setup and memory
 
-For 256 transforms, the tuned kernel took 2,212 ms to generate the FFT, 12.3 ms to compile the
+For 256 transforms, the tuned kernel took 2,220 ms to generate the FFT, 12.3 ms to compile the
 caller with NVRTC, 405 ms to link with the nvJitLink cache disabled, and 0.25 ms to load the CUBIN.
 The cuFFT plan took 100 ms to create, or 111 ms with the callback. These are medians after context creation.
-The separate `nvcc` builds took 4.29 s for the template, 187 ms for the power kernel, and 176 ms for the callback.
+The separate `nvcc` builds took 4.24 s for the template, 188 ms for the power kernel, and 181 ms for the callback.
 Graph capture and instantiation took 0.25 to 0.34 ms across the five medians. The warm timings exclude setup.
 
 For 16 and 256 transforms, the 32 batches use 6 and 96 MiB of device I/O buffers.
 The callback uses 8 and 128 MiB because the Blood plan requires the full complex output extent.
 The separate power kernel also needs a 128 KiB or 2 MiB intermediate buffer.
 Both cuFFT plans reported zero workspace bytes. Each method uses 192 KiB or 3 MiB of pinned memory.
-The tuned link read 2,559,652 bytes of LTO IR and produced a 17,822-byte CUBIN.
+The tuned link read 2,559,844 bytes of LTO IR and produced a 17,822-byte CUBIN.
 These counts exclude driver, compiler, and graph allocations.
 
 A separate Nsight Systems trace showed one transform kernel for each generated method,
