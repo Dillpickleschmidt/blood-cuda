@@ -71,6 +71,23 @@ pub extern service Library {
         u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnCgesvd";
     priv fn zgesvd(h: u64, jobu: i8, jobvt: i8, m: i32, n: i32, a: u64, lda: i32, s: u64,
         u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnZgesvd";
+
+    priv fn ssgels_size(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, mut bytes: u64) -> i32 = "cusolverDnSSgels_bufferSize";
+    priv fn ddgels_size(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, mut bytes: u64) -> i32 = "cusolverDnDDgels_bufferSize";
+    priv fn ccgels_size(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, mut bytes: u64) -> i32 = "cusolverDnCCgels_bufferSize";
+    priv fn zzgels_size(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, mut bytes: u64) -> i32 = "cusolverDnZZgels_bufferSize";
+    priv fn ssgels(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, bytes: u64, mut iter: i32, info: u64) -> i32 = "cusolverDnSSgels";
+    priv fn ddgels(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, bytes: u64, mut iter: i32, info: u64) -> i32 = "cusolverDnDDgels";
+    priv fn ccgels(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, bytes: u64, mut iter: i32, info: u64) -> i32 = "cusolverDnCCgels";
+    priv fn zzgels(h: u64, m: i32, n: i32, nrhs: i32, a: u64, lda: i32,
+        b: u64, ldb: i32, x: u64, ldx: i32, work: u64, bytes: u64, mut iter: i32, info: u64) -> i32 = "cusolverDnZZgels";
 }
 
 @derive(Copy, Eq)
@@ -145,6 +162,12 @@ priv fn destroy(handle: u64) needs { Library } fails { Error } {
 priv fn single_shape<R, S>(matrix: cuda.Matrix<R, S>) -> cuda.Shape fails { Error } {
     let shape = matrix.shape()
     if shape.count != 1 { fail .InvalidLayout }
+    shape
+}
+
+priv fn tall_shape<R, S>(matrix: cuda.Matrix<R, S>) -> cuda.Shape fails { Error } {
+    let shape = single_shape(matrix)?
+    if shape.rows < shape.columns { fail .InvalidLayout }
     shape
 }
 

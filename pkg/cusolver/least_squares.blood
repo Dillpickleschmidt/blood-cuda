@@ -1,0 +1,135 @@
+/// Solve real and complex least-squares problems with full column rank.
+namespace cusolver
+
+/// For a matrix with m rows and n columns, use m rows in rhs and n in solution.
+/// Each column in rhs has one matching column in solution.
+@derive(Copy)
+pub struct LeastSquares<R, S> {
+    pub matrix: cuda.Matrix<R, S>
+    pub rhs: cuda.Matrix<R, S>
+    pub solution: cuda.Matrix<R, S>
+}
+
+@derive(Copy)
+priv struct GelsCall {
+    kind: cuda.Number
+    m: i32
+    n: i32
+    nrhs: i32
+    lda: i32
+    ldb: i32
+    ldx: i32
+    a: u64
+    b: u64
+    x: u64
+}
+
+@derive(Copy)
+priv struct GelsWork {
+    ptr: u64
+    bytes: u64
+    info: cuda.Buffer
+    info_ptr: u64
+}
+
+/// # Safety
+/// Use the returned device addresses only on the solver stream while all three matrices remain live.
+/// # Errors
+/// Returns InvalidLayout for batched, wide, mismatched, or overlapping matrices, and returns a CUDA error for an invalid buffer.
+priv fn gels_spec<R, S>(solver: Solver, problem: LeastSquares<R, S>) -> GelsCall
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let matrix = problem.matrix
+    let rhs = problem.rhs
+    let solution = problem.solution
+    let a_shape = tall_shape(matrix)?
+    let b_shape = single_shape(rhs)?
+    let x_shape = single_shape(solution)?
+    if b_shape.rows != a_shape.rows { fail .InvalidLayout }
+    if x_shape.rows != a_shape.columns || x_shape.columns != b_shape.columns { fail .InvalidLayout }
+    check_disjoint([matrix.raw(), rhs.raw(), solution.raw()])?
+    let a = matrix.device(solver.stream)?
+    let b = rhs.device(solver.stream)?
+    let x = solution.device(solver.stream)?
+    GelsCall {
+        kind: matrix.kind(),
+        m: a_shape.rows, n: a_shape.columns, nrhs: b_shape.columns,
+        lda: a_shape.leading, ldb: b_shape.leading, ldx: x_shape.leading,
+        a, b, x
+    }
+}
+
+priv fn gels_size(handle: u64, call: GelsCall) -> u64 needs { Library } fails { Error } {
+    let bytes = 0u64
+    let status = match call.kind {
+        .Real32 => Library.ssgels_size(handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, 0, mut bytes),
+        .Real64 => Library.ddgels_size(handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, 0, mut bytes),
+        .Complex32 => Library.ccgels_size(handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, 0, mut bytes),
+        .Complex64 => Library.zzgels_size(handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, 0, mut bytes),
+    }
+    check(status)?
+    bytes
+}
+
+priv fn gels_bytes(bytes: u64) -> u64 fails { Error } {
+    let rem = bytes % INFO_BYTES
+    let pad = if rem == 0 { 0u64 } else { INFO_BYTES - rem }
+    if bytes > std.u64.MAX - INFO_BYTES - pad { fail .InvalidLayout }
+    bytes + pad + INFO_BYTES
+}
+
+/// # Safety
+/// Use the returned work and status addresses only on the solver stream while the workspace remains live.
+/// # Errors
+/// Returns InvalidLayout on byte overflow or misaligned storage, Workspace on a short buffer, and a CUDA error on an invalid buffer.
+priv fn prepare_gels_work(solver: Solver, workspace: cuda.Buffer, kind: cuda.Number, bytes: u64) -> GelsWork
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let total = gels_bytes(bytes)?
+    let ptr = workspace_base(solver.stream, workspace, total)?
+    if ptr % elem_bytes(kind) != 0 { fail .InvalidLayout }
+    let offset = total - INFO_BYTES
+    let info = cuda.slice(workspace, offset, INFO_BYTES)?
+    GelsWork { ptr, bytes, info, info_ptr: ptr + offset }
+}
+
+/// Return the required workspace size in bytes, including device status.
+/// # Safety
+/// Keep all three matrices live in the solver context during the query.
+/// # Errors
+/// Returns InvalidLayout for batched, wide, mismatched, or overlapping matrices. Propagates CUDA and cuSOLVER errors.
+pub fn least_squares_workspace<R, S>(solver: Solver, problem: LeastSquares<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let call = gels_spec(solver, problem)?
+    gels_bytes(gels_size(solver.handle, call)?)?
+}
+
+/// Minimize the residual for each column of rhs. Supply a tall or square matrix with full column rank.
+/// The solver can overwrite the matrix. It preserves rhs and writes the result to solution.
+/// # Safety
+/// Keep the three matrices and workspace exclusive to the solver stream until completion.
+/// # Errors
+/// Invalid layouts, overlapping or released buffers, short workspace, and solver errors stop the solve.
+pub fn least_squares<R, S>(solver: Solver, problem: LeastSquares<R, S>, workspace: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let call = gels_spec(solver, problem)?
+    check_disjoint([problem.matrix.raw(), problem.rhs.raw(), problem.solution.raw(), workspace])?
+    let bytes = gels_size(solver.handle, call)?
+    let work = prepare_gels_work(solver, workspace, call.kind, bytes)?
+    let iter = 0i32
+    let status = match call.kind {
+        .Real32 => Library.ssgels(solver.handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, work.ptr, work.bytes, mut iter, work.info_ptr),
+        .Real64 => Library.ddgels(solver.handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, work.ptr, work.bytes, mut iter, work.info_ptr),
+        .Complex32 => Library.ccgels(solver.handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, work.ptr, work.bytes, mut iter, work.info_ptr),
+        .Complex64 => Library.zzgels(solver.handle, call.m, call.n, call.nrhs,
+            call.a, call.lda, call.b, call.ldb, call.x, call.ldx, work.ptr, work.bytes, mut iter, work.info_ptr),
+    }
+    check(status)?
+    let result = read_info(solver.stream, work.info)?
+    if result != 0 { fail .Info(result) }
+}

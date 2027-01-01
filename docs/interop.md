@@ -282,13 +282,14 @@ cuda.with_scratch<u8>(mut ctx, queue, bytes) { target, work =>
 To [reuse a handle](../tests/solver/main.blood), put several operations in
 one `with_solver` scope. Keep the factors and workspace intact across solves.
 
-| Operation                         | Storage and results                                                                                                                                                       |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `with_cholesky`, `cholesky_solve` | Supply the lower triangle of a symmetric or Hermitian positive-definite matrix. The factor replaces that triangle. `NotPositiveDefinite(k)` identifies the failing minor. |
-| `with_lu`, `lu_solve`             | LU replaces the input. Use a square matrix for solves. Read `factor.pivots()` as one-based `i32` indices before workspace reuse. `Singular(k)` identifies a zero pivot.   |
-| `eigh`                            | Supply the lower triangle. Eigenvalues are real and ascending. `.Vectors` puts eigenvectors in the input. `.Values` can discard the input.                                |
-| `qr`, `form_q`                    | QR stores R and the reflectors in the matrix. Reserve `min(rows, columns)` values for `tau`. Form Q in place when `rows >= columns >= tau.len()`.                         |
-| `svd`                             | Thin SVD overwrites an m-by-n input with m ≥ n. It returns n descending singular values, m-by-n U, and n-by-n V transpose (adjoint for complex input).                    |
+| Operation                                              | Storage and results                                                                                                                                                                      |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `with_cholesky`, `cholesky_solve`                      | Supply the lower triangle of a symmetric or Hermitian positive-definite matrix. The factor replaces that triangle. `NotPositiveDefinite(k)` identifies the failing minor.                |
+| `with_lu`, `lu_solve`                                  | LU replaces the input. Use a square matrix for solves. Read `factor.pivots()` as one-based `i32` indices before workspace reuse. `Singular(k)` identifies a zero pivot.                  |
+| `eigh`                                                 | Supply the lower triangle. Eigenvalues are real and ascending. `.Vectors` puts eigenvectors in the input. `.Values` can discard the input.                                               |
+| `qr`, `form_q`                                         | QR stores R and the reflectors in the matrix. Reserve `min(rows, columns)` values for `tau`. Form Q in place when `rows >= columns >= tau.len()`.                                        |
+| `svd`                                                  | Thin SVD overwrites an m-by-n input with m ≥ n. It returns n descending singular values, m-by-n U, and n-by-n V transpose (adjoint for complex input).                                   |
+| [`least_squares`](../tests/solver/least_squares.blood) | Pass `LeastSquares { matrix, rhs, solution }` for a full-rank m-by-n matrix with m ≥ n. The solver can overwrite `matrix`. It preserves `rhs` and writes the n-row result to `solution`. |
 
 ## Run the GPU tests
 

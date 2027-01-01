@@ -1,0 +1,416 @@
+/// Check least-squares solutions, residuals, padding, and errors for real and complex f32 and f64 data.
+namespace solver
+
+priv struct LsCase<R, S> {
+    a: cuda.Matrix<R, S>
+    b: cuda.Matrix<R, S>
+    x: cuda.Matrix<R, S>
+    orig_a: Vec<f64>
+    orig_b: Vec<f64>
+    want_x: Vec<f64>
+}
+
+priv struct LsHost {
+    m: u64
+    n: u64
+    nrhs: u64
+    a: Vec<f64>
+    b: Vec<f64>
+    x: Vec<f64>
+    tol: f64
+}
+
+priv fn ls_real_a() -> Vec<f64> {
+    [
+        2.0, 1.0, 1.0, 3.0,
+        1.0, 3.0, 2.0, 2.0,
+        -2.0, 1.0, 3.0, 3.0
+    ]
+}
+
+priv fn ls_real_b() -> Vec<f64> { [1.0, -5.0, 1.0, 1.0, 3.0, 9.0, -3.0, 2.0] }
+priv fn ls_real_x() -> Vec<f64> { [1.5, -2.0, 0.5, -0.5, 3.0, -1.5] }
+
+priv fn ls_complex_a() -> Vec<f64> {
+    [
+        1.0, 1.0, 2.0, -1.0, -1.0, 2.0, -1.0, 3.0,
+        2.0, -1.0, -1.0, 2.0, 3.0, 1.0, -1.0, 1.0,
+        -1.0, 2.0, 1.0, 1.0, 2.0, -1.0, 2.0, -2.0
+    ]
+}
+
+priv fn ls_complex_b() -> Vec<f64> {
+    [
+        -4.0, 4.0, 0.5, -4.0, -5.5, 6.0, 6.5, 2.5,
+        -5.5, -0.5, 4.0, 11.0, 3.5, -6.5, 2.0, -10.0
+    ]
+}
+
+priv fn ls_complex_x() -> Vec<f64> {
+    [
+        1.0, -0.5, -2.0, 1.0, 0.5, 1.5,
+        -1.5, 2.0, 0.5, -1.0, 2.0, 0.5
+    ]
+}
+
+priv fn ls_real_residual(h: LsHost, c: u64) -> Vec<f64> {
+    let res: Vec<f64> = Vec.filled(h.m, 0.0)
+    for r in 0u64..h.m {
+        let sum = 0.0
+        for k in 0u64..h.n { sum += h.a[k * h.m + r] * h.x[c * h.n + k] }
+        res[r] = sum - h.b[c * h.m + r]
+    }
+    res
+}
+
+priv fn check_ls_normal_real(h: LsHost) needs { std.sys.Stdio } fails { Failure } {
+    for c in 0u64..h.nrhs {
+        let res = ls_real_residual(h, c)
+        for k in 0u64..h.n {
+            let grad = 0.0
+            for r in 0u64..h.m { grad += h.a[k * h.m + r] * res[r] }
+            expect(near(grad, 0.0, h.tol), "Real normal equation A^T(AX-B) failed at ($k, $c)")?
+        }
+    }
+}
+
+priv fn ls_complex_residual(h: LsHost, c: u64) -> Vec<f64> {
+    let res: Vec<f64> = Vec.filled(2 * h.m, 0.0)
+    for r in 0u64..h.m {
+        let re = 0.0
+        let im = 0.0
+        for k in 0u64..h.n {
+            let ai = 2 * (k * h.m + r)
+            let xi = 2 * (c * h.n + k)
+            re += h.a[ai] * h.x[xi] - h.a[ai + 1] * h.x[xi + 1]
+            im += h.a[ai] * h.x[xi + 1] + h.a[ai + 1] * h.x[xi]
+        }
+        let bi = 2 * (c * h.m + r)
+        res[2 * r] = re - h.b[bi]
+        res[2 * r + 1] = im - h.b[bi + 1]
+    }
+    res
+}
+
+priv fn check_ls_normal_complex(h: LsHost) needs { std.sys.Stdio } fails { Failure } {
+    for c in 0u64..h.nrhs {
+        let res = ls_complex_residual(h, c)
+        for k in 0u64..h.n {
+            let gre = 0.0
+            let gim = 0.0
+            for r in 0u64..h.m {
+                let ai = 2 * (k * h.m + r)
+                let rr = res[2 * r]
+                let ri = res[2 * r + 1]
+                gre += h.a[ai] * rr + h.a[ai + 1] * ri
+                gim += h.a[ai] * ri - h.a[ai + 1] * rr
+            }
+            expect(near(gre, 0.0, h.tol) && near(gim, 0.0, h.tol),
+                "Complex normal equation A^H(AX-B) failed at ($k, $c)")?
+        }
+    }
+}
+
+/// # Safety
+/// Keep the target context current and all three problem matrices live on the stream during the query.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if least_squares_workspace disagrees with the Workspace error byte count.
+priv fn query_ls<R, S>(target: cuda.Execution, problem: cusolver.LeastSquares<R, S>) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let need = 0u64
+    let probed = 0u64
+    let empty = cuda.slice(problem.matrix.raw(), 0, 0)?
+    cusolver.with_solver(target) { solver =>
+        need = cusolver.least_squares_workspace(solver, problem)?
+        probed = try {
+            cusolver.least_squares(solver, problem, empty)?
+            0u64
+        } catch { cusolver.Error.Workspace(req) => req, _ => ? }
+    }?
+    expect(need >= 4 && need == probed, "least_squares_workspace must match Workspace error")?
+    need
+}
+
+/// # Safety
+/// Keep the context current and the three case matrices exclusive to the stream until the check finishes.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if rhs, padding, the solution, or the normal equations do not match.
+priv fn run_ls_case<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, cs: LsCase<R, S>)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let tol = if std.mem.size_of<R>() == 4 { 1e-4 } else { 1e-11 }
+    let stride = std.mem.size_of<S>() / std.mem.size_of<R>()
+    let m = cs.a.shape().rows.to_u64()
+    let n = cs.a.shape().columns.to_u64()
+    let nrhs = cs.b.shape().columns.to_u64()
+    let lay_a = Layout { rows: m, cols: n, ld: cs.a.shape().leading.to_u64(), stride }
+    let lay_b = Layout { rows: m, cols: nrhs, ld: cs.b.shape().leading.to_u64(), stride }
+    let lay_x = Layout { rows: n, cols: nrhs, ld: cs.x.shape().leading.to_u64(), stride }
+    let init_x: Vec<f64> = Vec.filled(n * nrhs * stride, -123.0)
+    upload_as<R>(ctx, cs.a.raw(), pad_cols(cs.orig_a, lay_a))?
+    upload_as<R>(ctx, cs.b.raw(), pad_cols(cs.orig_b, lay_b))?
+    upload_as<R>(ctx, cs.x.raw(), pad_cols(init_x, lay_x))?
+    cuda.sync(ctx)?
+    let problem = cusolver.LeastSquares { matrix: cs.a, rhs: cs.b, solution: cs.x }
+    let need = query_ls(cuda.on(ctx, queue), problem)?
+    let align = std.mem.size_of<S>()
+    let backing = cuda.allocate(mut ctx, need + align)?
+    let work = cuda.slice(backing, align, need)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.least_squares(solver, problem, work)?
+    }?
+    let b_after = unpad_cols(download_as<R>(ctx, cs.b.raw(), cs.b.scalars().len())?, lay_b)?
+    let x_got = unpad_cols(download_as<R>(ctx, cs.x.raw(), cs.x.scalars().len())?, lay_x)?
+    check_close(b_after, cs.orig_b, 1e-12, "least_squares must preserve rhs")?
+    check_close(x_got, cs.want_x, tol, "least_squares solution")?
+    let host = LsHost { m, n, nrhs, a: cs.orig_a.clone(), b: cs.orig_b.clone(), x: move x_got, tol: tol * 10.0 }
+    if stride == 1 {
+        check_ls_normal_real(host)?
+    } else {
+        check_ls_normal_complex(host)?
+    }
+    cuda.free(mut ctx, backing)?
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the square and tight-output checks.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error or an incorrect result for a square matrix or unpadded output.
+priv fn check_ls_square_and_tight_x(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 18)?
+    let b_v = cuda.allocate_typed<f64>(mut ctx, 12)?
+    let x_v = cuda.allocate_typed<f64>(mut ctx, 6)?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 2, leading: 6 })?,
+        b: cuda.real_matrix(ctx, b_v, cuda.Shape { rows: 4, columns: 2, leading: 5 })?,
+        x: cuda.real_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 2, leading: 2 })?,
+        orig_a: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        orig_b: [2.0, 5.0, 100.0, -200.0, -3.0, 7.0, -50.0, 80.0],
+        want_x: [2.0, 5.0, -3.0, 7.0]
+    })?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 3 })?,
+        b: cuda.real_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 1 })?,
+        x: cuda.real_matrix(ctx, x_v, cuda.Shape { rows: 3, columns: 1 })?,
+        orig_a: [2.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0],
+        orig_b: [4.0, 10.0, 8.0],
+        want_x: [1.0, 2.0, 3.0]
+    })?
+    for buf in [x_v.raw(), b_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the rank-deficient matrix check.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if the zero-column matrix does not return Status(30).
+priv fn check_ls_singular(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 12)?
+    let b_v = cuda.allocate_typed<f64>(mut ctx, 4)?
+    let x_v = cuda.allocate_typed<f64>(mut ctx, 3)?
+    a_v.upload_f64(ctx, [1.0, 2.0, -1.0, 3.0, 2.0, -1.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0])?
+    b_v.upload_f64(ctx, [1.0, 2.0, 3.0, 4.0])?
+    cuda.sync(ctx)?
+    let a = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 3 })?
+    let b = cuda.real_matrix(ctx, b_v, cuda.Shape { rows: 4, columns: 1 })?
+    let x = cuda.real_matrix(ctx, x_v, cuda.Shape { rows: 3, columns: 1 })?
+    let problem = cusolver.LeastSquares { matrix: a, rhs: b, solution: x }
+    let need = query_ls(cuda.on(ctx, queue), problem)?
+    let work = cuda.allocate(mut ctx, need)?
+    let sing = false
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        sing = try { cusolver.least_squares(solver, problem, work)?; false }
+            catch { cusolver.Error.Status(code) => code == 30, _ => ? }
+    }?
+    expect(sing, "Zero-column matrix must fail least_squares with Status(30)")?
+    for buf in [work, x_v.raw(), b_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+}
+
+/// # Safety
+/// Keep the solver stream open and all three problem matrices live during the query.
+/// # Errors
+/// Propagates any CUDA error or any cuSOLVER error other than InvalidLayout.
+priv fn ls_ws_invalid<R, S>(solver: cusolver.Solver, problem: cusolver.LeastSquares<R, S>) -> bool
+    needs { cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { let _ = cusolver.least_squares_workspace(solver, problem)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the solver stream open and the problem matrices and workspace live during the call.
+/// # Errors
+/// Propagates any CUDA error or any cuSOLVER error other than InvalidLayout.
+priv fn ls_invalid<R, S>(solver: cusolver.Solver, problem: cusolver.LeastSquares<R, S>, work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.least_squares(solver, problem, work)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the solver stream open and the workspace live while the stale operand check runs.
+/// # Errors
+/// Fails unless both calls return InvalidBuffer.
+priv fn check_stale_operand<R, S>(solver: cusolver.Solver, stale_problem: cusolver.LeastSquares<R, S>,
+    work: cuda.Buffer) needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let ws_stale = try { let _ = cusolver.least_squares_workspace(solver, stale_problem)?; false }
+        catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(ws_stale, "Freed operand must fail least_squares_workspace with InvalidBuffer")?
+    let run_stale = try { cusolver.least_squares(solver, stale_problem, work)?; false }
+        catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(run_stale, "Freed operand must fail least_squares with InvalidBuffer")?
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the stale-buffer and alignment checks.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if a misaligned or freed buffer check does not return the expected error.
+priv fn check_ls_stale_buffers(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f32>(mut ctx, 6)?
+    let b_v = cuda.allocate_typed<f32>(mut ctx, 6)?
+    let x_v = cuda.allocate_typed<f32>(mut ctx, 4)?
+    let a = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
+    let b = cuda.real_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 2 })?
+    let x = cuda.real_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 2 })?
+    let problem = cusolver.LeastSquares { matrix: a, rhs: b, solution: x }
+    let need = query_ls(cuda.on(ctx, queue), problem)?
+    let scratch = cuda.allocate(mut ctx, need + 4)?
+    let work = cuda.slice(scratch, 0, need)?
+    let tmp_a = cuda.allocate_typed<f32>(mut ctx, 6)?
+    let tmp_b = cuda.allocate_typed<f32>(mut ctx, 6)?
+    let tmp_x = cuda.allocate_typed<f32>(mut ctx, 4)?
+    let dead_a = cuda.real_matrix(ctx, tmp_a, cuda.Shape { rows: 3, columns: 2 })?
+    let dead_b = cuda.real_matrix(ctx, tmp_b, cuda.Shape { rows: 3, columns: 2 })?
+    let dead_x = cuda.real_matrix(ctx, tmp_x, cuda.Shape { rows: 2, columns: 2 })?
+    let tmp_w = cuda.allocate(mut ctx, need)?
+    let dead_w1 = cuda.slice(tmp_w, 0, 1)?
+    let dead_w0 = cuda.slice(tmp_w, 0, 0)?
+    for buf in [tmp_a.raw(), tmp_b.raw(), tmp_x.raw(), tmp_w] { cuda.free(mut ctx, buf)? }
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        expect(ls_invalid(solver, problem, cuda.slice(scratch, 2, need)?)?,
+            "Misaligned Real32 work must fail least_squares")?
+        for bad in [(dead_a, b, x), (a, dead_b, x), (a, b, dead_x)] {
+            let (ba, bb, bx) = bad
+            let stale_problem = cusolver.LeastSquares { matrix: ba, rhs: bb, solution: bx }
+            check_stale_operand(solver, stale_problem, work)?
+        }
+        for freed in [tmp_w, dead_w1, dead_w0] {
+            let stale = try { cusolver.least_squares(solver, problem, freed)?; false }
+                catch { cuda.Error.InvalidBuffer => true, _ => ? }
+            expect(stale, "Freed workspace must fail least_squares with InvalidBuffer")?
+        }
+    }?
+    for buf in [scratch, x_v.raw(), b_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the invalid-layout and workspace error checks.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if any invalid layout, overlap, alignment, short workspace, or stale buffer check passes.
+priv fn check_ls_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 24)?
+    let b_v = cuda.allocate_typed<f64>(mut ctx, 24)?
+    let x_v = cuda.allocate_typed<f64>(mut ctx, 24)?
+    let a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
+    let wide = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 3 })?
+    let b = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 2 })?
+    let x = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 2 })?
+    let batch_a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
+    let batch_b = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
+    let batch_x = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    let bad_b_rows = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 2, columns: 2 })?
+    let bad_x_rows = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 3, columns: 2 })?
+    let bad_x_cols = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 1 })?
+    let alias_b = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
+    let alias_x_a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2 })?
+    let alias_x_b = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 2, columns: 2 })?
+    let problem = cusolver.LeastSquares { matrix: a, rhs: b, solution: x }
+    let need = query_ls(cuda.on(ctx, queue), problem)?
+    let scratch = cuda.allocate(mut ctx, need + 16)?
+    let work = cuda.slice(scratch, 0, need)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        for invalid in [
+            (wide, b, x), (batch_a, b, x), (a, batch_b, x), (a, b, batch_x),
+            (a, bad_b_rows, x), (a, b, bad_x_rows), (a, b, bad_x_cols),
+            (a, alias_b, x), (a, b, alias_x_a), (a, b, alias_x_b)
+        ] {
+            let (bad_a, bad_b, bad_x) = invalid
+            let bad = cusolver.LeastSquares { matrix: bad_a, rhs: bad_b, solution: bad_x }
+            expect(ls_ws_invalid(solver, bad)?, "Invalid problem passed the workspace query")?
+            expect(ls_invalid(solver, bad, work)?, "Invalid problem passed the solve")?
+        }
+        expect(ls_invalid(solver, problem, a.raw())?, "A/work overlap must fail least_squares")?
+        expect(ls_invalid(solver, problem, b.raw())?, "B/work overlap must fail least_squares")?
+        expect(ls_invalid(solver, problem, x.raw())?, "X/work overlap must fail least_squares")?
+        expect(ls_invalid(solver, problem, cuda.slice(scratch, 8, need)?)?,
+            "Misaligned Complex64 work must fail least_squares")?
+        let short = try { cusolver.least_squares(solver, problem, cuda.slice(scratch, 0, need - 1)?)?; false }
+            catch { cusolver.Error.Workspace(req) => req == need, _ => ? }
+        expect(short, "Short workspace must report exact byte count")?
+    }?
+    for buf in [scratch, x_v.raw(), b_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+    check_ls_stale_buffers(mut ctx, queue)?
+}
+
+/// # Safety
+/// Keep the context current and the stream open until the least-squares test suite finishes.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if any least-squares case or error check fails.
+priv fn check_least_squares_suite(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let sh_a = cuda.Shape { rows: 4, columns: 3, leading: 6 }
+    let sh_b = cuda.Shape { rows: 4, columns: 2, leading: 5 }
+    let sh_x = cuda.Shape { rows: 3, columns: 2, leading: 4 }
+    let r32a = cuda.allocate_typed<f32>(mut ctx, 18)?
+    let r32b = cuda.allocate_typed<f32>(mut ctx, 10)?
+    let r32x = cuda.allocate_typed<f32>(mut ctx, 8)?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.real_matrix(ctx, r32a, sh_a)?,
+        b: cuda.real_matrix(ctx, r32b, sh_b)?,
+        x: cuda.real_matrix(ctx, r32x, sh_x)?,
+        orig_a: ls_real_a(), orig_b: ls_real_b(), want_x: ls_real_x()
+    })?
+    for buf in [r32x.raw(), r32b.raw(), r32a.raw()] { cuda.free(mut ctx, buf)? }
+    let r64a = cuda.allocate_typed<f64>(mut ctx, 18)?
+    let r64b = cuda.allocate_typed<f64>(mut ctx, 10)?
+    let r64x = cuda.allocate_typed<f64>(mut ctx, 8)?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.real_matrix(ctx, r64a, sh_a)?,
+        b: cuda.real_matrix(ctx, r64b, sh_b)?,
+        x: cuda.real_matrix(ctx, r64x, sh_x)?,
+        orig_a: ls_real_a(), orig_b: ls_real_b(), want_x: ls_real_x()
+    })?
+    for buf in [r64x.raw(), r64b.raw(), r64a.raw()] { cuda.free(mut ctx, buf)? }
+    let c32a = cuda.allocate_typed<f32>(mut ctx, 36)?
+    let c32b = cuda.allocate_typed<f32>(mut ctx, 20)?
+    let c32x = cuda.allocate_typed<f32>(mut ctx, 16)?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.complex_matrix(ctx, c32a, sh_a)?,
+        b: cuda.complex_matrix(ctx, c32b, sh_b)?,
+        x: cuda.complex_matrix(ctx, c32x, sh_x)?,
+        orig_a: ls_complex_a(), orig_b: ls_complex_b(), want_x: ls_complex_x()
+    })?
+    for buf in [c32x.raw(), c32b.raw(), c32a.raw()] { cuda.free(mut ctx, buf)? }
+    let c64a = cuda.allocate_typed<f64>(mut ctx, 36)?
+    let c64b = cuda.allocate_typed<f64>(mut ctx, 20)?
+    let c64x = cuda.allocate_typed<f64>(mut ctx, 16)?
+    run_ls_case(mut ctx, queue, LsCase {
+        a: cuda.complex_matrix(ctx, c64a, sh_a)?,
+        b: cuda.complex_matrix(ctx, c64b, sh_b)?,
+        x: cuda.complex_matrix(ctx, c64x, sh_x)?,
+        orig_a: ls_complex_a(), orig_b: ls_complex_b(), want_x: ls_complex_x()
+    })?
+    for buf in [c64x.raw(), c64b.raw(), c64a.raw()] { cuda.free(mut ctx, buf)? }
+    check_ls_square_and_tight_x(mut ctx, queue)?
+    check_ls_singular(mut ctx, queue)?
+    check_ls_errors(mut ctx, queue)?
+}

@@ -275,6 +275,7 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cusolver.Error, Failur
                 check_lu_suite(mut inner, queue)?
                 check_qr_suite(mut inner, queue)?
                 check_svd_suite(mut inner, queue)?
+                check_least_squares_suite(mut inner, queue)?
             }?
             std.sys.Stdio.eprintln("GPU cuSOLVER checks passed")
         }

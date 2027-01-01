@@ -33,7 +33,11 @@ Package {
             "cusolverDnSgesvd_bufferSize", "cusolverDnDgesvd_bufferSize",
             "cusolverDnCgesvd_bufferSize", "cusolverDnZgesvd_bufferSize",
             "cusolverDnSgesvd", "cusolverDnDgesvd",
-            "cusolverDnCgesvd", "cusolverDnZgesvd"
+            "cusolverDnCgesvd", "cusolverDnZgesvd",
+            "cusolverDnSSgels_bufferSize", "cusolverDnDDgels_bufferSize",
+            "cusolverDnCCgels_bufferSize", "cusolverDnZZgels_bufferSize",
+            "cusolverDnSSgels", "cusolverDnDDgels",
+            "cusolverDnCCgels", "cusolverDnZZgels"
         ]
         linux: Link { libs: ["cusolver"] }
     }

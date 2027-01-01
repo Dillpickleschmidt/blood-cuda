@@ -26,12 +26,6 @@ priv struct SvdCall {
     vt: u64
 }
 
-priv fn tall_shape<R, S>(matrix: cuda.Matrix<R, S>) -> cuda.Shape fails { Error } {
-    let shape = single_shape(matrix)?
-    if shape.rows < shape.columns { fail .InvalidLayout }
-    shape
-}
-
 priv fn gesvd_size(handle: u64, kind: cuda.Number, shape: cuda.Shape) -> i32
     needs { Library } fails { Error } {
     let count = 0i32
