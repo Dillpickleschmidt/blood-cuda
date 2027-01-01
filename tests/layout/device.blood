@@ -17,7 +17,9 @@ priv fn check_device_limits(limits: cuda.DeviceLimits) fails { Failure } {
     require(limits.max_grid_dim.y > 0, .Device)?
     require(limits.max_grid_dim.z > 0, .Device)?
     require(limits.max_shared_memory_per_block > 0, .Device)?
-    require(limits.max_shared_memory_per_multiprocessor >= limits.max_shared_memory_per_block, .Device)?
+    let optin = limits.max_shared_memory_per_block_optin.to_u64()
+    require(optin >= limits.max_shared_memory_per_block, .Device)?
+    require(limits.max_shared_memory_per_multiprocessor >= optin, .Device)?
     require(limits.max_registers_per_block > 0, .Device)?
 }
 

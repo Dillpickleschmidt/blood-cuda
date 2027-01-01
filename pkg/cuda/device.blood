@@ -17,6 +17,7 @@ priv const ATTR_MAX_THREADS_PER_MULTIPROCESSOR: i32 = 39
 priv const ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75
 priv const ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76
 priv const ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 81
+priv const ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97
 priv const ATTR_MEMORY_POOLS_SUPPORTED: i32 = 115
 
 @derive(Copy, Eq)
@@ -43,6 +44,7 @@ pub struct DeviceLimits {
     pub max_shared_memory_per_block: u64
     pub max_shared_memory_per_multiprocessor: u64
     pub max_registers_per_block: u32
+    pub max_shared_memory_per_block_optin: u32
 }
 
 pub struct DeviceInfo {
@@ -101,6 +103,7 @@ priv fn read_device_limits(reader: DeviceReader) -> DeviceLimits needs { Driver 
         max_shared_memory_per_multiprocessor: read_attr(reader,
             ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?.to_u64(),
         max_registers_per_block: read_attr(reader, ATTR_MAX_REGISTERS_PER_BLOCK)?,
+        max_shared_memory_per_block_optin: read_attr(reader, ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?,
     }
 }
 
