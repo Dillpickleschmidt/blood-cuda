@@ -1,0 +1,165 @@
+/// Verify real and complex GEMV, AXPY, SCAL, DOT, and NRM2 with non-unit increments.
+namespace blas
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if real GEMV results, scaling, or strided sentinels diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_real_gemv<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a = upload_real<T>(mut ctx, [1.0, 3.0, -1.0, 91.0, -2.0, 4.0, 2.0, 92.0],
+        cuda.Shape { rows: 3, columns: 2, leading: 4 })?
+    let x2 = upload_rvec<T>(mut ctx, [2.0, 81.0, -3.0], 2, 2)?
+    let y3 = upload_rvec<T>(mut ctx, [0.0, 71.0, 0.0, 72.0, 0.0], 3, 2)?
+    let y3s = upload_rvec<T>(mut ctx, [1.0, 73.0, -1.0, 74.0, 2.0], 3, 2)?
+    let x3 = upload_rvec<T>(mut ctx, [1.0, -2.0, 3.0], 3, 1)?
+    let y2 = upload_rvec<T>(mut ctx, [4.0, 75.0, -2.0], 2, 2)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.gemv(blas, cublas.Operand { matrix: a.matrix }, x2.vector, y3.vector)?
+        blas.with_scale(r<T>(2.0), r<T>(-0.5)).gemv(
+            cublas.Operand { matrix: a.matrix }, x2.vector, y3s.vector)?
+        blas.with_scale(r<T>(1.5), r<T>(0.5)).gemv(
+            cublas.Operand { matrix: a.matrix, op: .Transpose }, x3.vector, y2.vector)?
+    }?
+    check_raw<T>(ctx, y3.root, [8.0, 71.0, -6.0, 72.0, -8.0], "real gemv $tag N")?
+    check_raw<T>(ctx, y3s.root, [15.5, 73.0, -11.5, 74.0, -17.0], "real gemv $tag N scaled")?
+    check_raw<T>(ctx, y2.root, [-10.0, 75.0, -7.0], "real gemv $tag T scaled")?
+    free_all(mut ctx, [a.root, x2.root, y3.root, y3s.root, x3.root, y2.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if complex GEMV results across normal, transpose, and adjoint ops diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_complex_gemv<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a = upload_complex<T>(mut ctx,
+        [1.0, 1.0, -1.0, 2.0, 0.0, -2.0, 91.0, 92.0,
+            2.0, -1.0, 3.0, 0.0, 1.0, 3.0, 93.0, 94.0],
+        cuda.Shape { rows: 3, columns: 2, leading: 4 })?
+    let x2 = upload_cvec<T>(mut ctx, [1.0, -1.0, 81.0, 82.0, 2.0, 1.0], 2, 2)?
+    let y3 = upload_cvec<T>(mut ctx, [0.0, 0.0, 71.0, 72.0, 0.0, 0.0, 73.0, 74.0, 0.0, 0.0], 3, 2)?
+    let y3s = upload_cvec<T>(mut ctx, [1.0, 0.0, -1.0, 2.0, 2.0, -1.0], 3, 1)?
+    let x3 = upload_cvec<T>(mut ctx, [2.0, 1.0, -1.0, 1.0, 1.0, -2.0], 3, 1)?
+    let y2t = upload_cvec<T>(mut ctx, [3.0, -1.0, -2.0, 2.0], 2, 1)?
+    let y2h = upload_cvec<T>(mut ctx, [3.0, -1.0, -2.0, 2.0], 2, 1)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        let scaled = blas.with_scale(z<T>(1.0, -2.0), z<T>(0.5, 1.0))
+        cublas.gemv(blas, cublas.Operand { matrix: a.matrix }, x2.vector, y3.vector)?
+        scaled.gemv(cublas.Operand { matrix: a.matrix }, x2.vector, y3s.vector)?
+        scaled.gemv(cublas.Operand { matrix: a.matrix, op: .Transpose }, x3.vector, y2t.vector)?
+        scaled.gemv(cublas.Operand { matrix: a.matrix, op: .Adjoint }, x3.vector, y2h.vector)?
+    }?
+    check_raw<T>(ctx, y3.root, [7.0, 0.0, 71.0, 72.0, 7.0, 6.0, 73.0, 74.0, -3.0, 5.0],
+        "complex gemv $tag N inc")?
+    check_raw<T>(ctx, y3s.root, [7.5, -13.0, 16.5, -8.0, 9.0, 12.5], "complex gemv $tag N scaled")?
+    check_raw<T>(ctx, y2t.root, [-5.5, 8.5, 14.0, -15.0], "complex gemv $tag T scaled")?
+    check_raw<T>(ctx, y2h.root, [16.5, -15.5, -4.0, 11.0], "complex gemv $tag H scaled")?
+    free_all(mut ctx, [a.root, x2.root, y3.root, y3s.root, x3.root, y2t.root, y2h.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if strided real DOT, NRM2, AXPY, or SCAL results diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_real_level1<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let x = upload_rvec<T>(mut ctx, [3.0, 91.0, -4.0, 92.0, 12.0], 3, 2)?
+    let y = upload_rvec<T>(mut ctx, [1.0, 81.0, 2.0, 82.0, -5.0], 3, 2)?
+    let s = upload_rvec<T>(mut ctx, [3.0, 71.0, -4.0, 72.0, 12.0], 3, 2)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        check_scalar<T>(cublas.dot(blas, x.vector, y.vector)?, -65.0, "real dot $tag default")?
+        check_scalar<T>(cublas.dot(blas, x.vector, y.vector, .Unconjugated)?, -65.0,
+            "real dot $tag unconjugated")?
+        check_scalar<T>(cublas.dot(blas, x.vector, x.vector)?, 169.0, "real dot $tag self")?
+        check_scalar<T>(cublas.nrm2(blas, x.vector)?, 13.0, "real nrm2 $tag")?
+        cublas.axpy(blas, r<T>(2.5), x.vector, y.vector)?
+        cublas.scal(blas, r<T>(-1.5), s.vector)?
+    }?
+    check_raw<T>(ctx, y.root, [8.5, 81.0, -8.0, 82.0, 25.0], "real axpy $tag")?
+    check_raw<T>(ctx, s.root, [-4.5, 71.0, 6.0, 72.0, -18.0], "real scal $tag")?
+    free_all(mut ctx, [x.root, y.root, s.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if strided complex DOT, NRM2, AXPY, SCAL, or SCAL_REAL results diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_complex_level1<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let x = upload_cvec<T>(mut ctx,
+        [1.0, 2.0, 91.0, 92.0, -2.0, 1.0, 93.0, 94.0, 2.0, -2.0], 3, 2)?
+    let y = upload_cvec<T>(mut ctx,
+        [3.0, -1.0, 81.0, 82.0, 1.0, 4.0, 83.0, 84.0, -1.0, 2.0], 3, 2)?
+    let sc = upload_cvec<T>(mut ctx,
+        [1.0, 2.0, 71.0, 72.0, -2.0, 1.0, 73.0, 74.0, 2.0, -2.0], 3, 2)?
+    let sr = upload_cvec<T>(mut ctx,
+        [1.0, 2.0, 61.0, 62.0, -2.0, 1.0, 63.0, 64.0, 2.0, -2.0], 3, 2)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        check_pair<T>(cublas.dot(blas, x.vector, y.vector)?,
+            cuda.Complex<f64> { re: -3.0, im: -14.0 }, "complex dotc $tag")?
+        check_pair<T>(cublas.dot(blas, x.vector, y.vector, .Unconjugated)?,
+            cuda.Complex<f64> { re: 1.0, im: 4.0 }, "complex dotu $tag")?
+        check_pair<T>(cublas.dot(blas, x.vector, x.vector, .ConjugateLeft)?,
+            cuda.Complex<f64> { re: 18.0, im: 0.0 }, "complex self dotc $tag")?
+        check_scalar<T>(cublas.nrm2(blas, x.vector)?, 4.242640687119285, "complex nrm2 $tag")?
+        cublas.axpy(blas, z<T>(2.0, -1.0), x.vector, y.vector)?
+        cublas.scal(blas, z<T>(1.0, 2.0), sc.vector)?
+        cublas.scal_real(blas, r<T>(-2.5), sr.vector)?
+    }?
+    check_raw<T>(ctx, y.root, [7.0, 2.0, 81.0, 82.0, -2.0, 8.0, 83.0, 84.0, 1.0, -4.0],
+        "complex axpy $tag")?
+    check_raw<T>(ctx, sc.root, [-3.0, 4.0, 71.0, 72.0, -4.0, -3.0, 73.0, 74.0, 6.0, 2.0],
+        "complex scal $tag")?
+    check_raw<T>(ctx, sr.root, [-2.5, -5.0, 61.0, 62.0, 5.0, -2.5, 63.0, 64.0, -5.0, 5.0],
+        "complex scal_real $tag")?
+    free_all(mut ctx, [x.root, y.root, sc.root, sr.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if any real or complex Level-1 or Level-2 vector check diverges, or propagates CUDA and cuBLAS errors.
+priv fn check_level12<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    check_real_gemv<T>(mut ctx, queue, tag)?
+    check_complex_gemv<T>(mut ctx, queue, tag)?
+    check_real_level1<T>(mut ctx, queue, tag)?
+    check_complex_level1<T>(mut ctx, queue, tag)?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if host scalars returned from complex DOT or NRM2 diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_concrete_results(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let x = upload_cvec<f64>(mut ctx, [1.0, 2.0, -2.0, 1.0, 2.0, -2.0], 3)?
+    let y = upload_cvec<f64>(mut ctx, [3.0, -1.0, 1.0, 4.0, -1.0, 2.0], 3)?
+    cuda.sync(ctx)?
+    let dot_val = cuda.Complex<f64> { re: 0.0, im: 0.0 }
+    let norm_val = 0.0f64
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        dot_val = cublas.dot(blas, x.vector, y.vector)?
+        norm_val = cublas.nrm2(blas, x.vector)?
+    }?
+    check_pair<f64>(dot_val, cuda.Complex<f64> { re: -3.0, im: -14.0 },
+        "concrete escaped complex dot")?
+    check_scalar<f64>(norm_val, 4.242640687119285, "concrete escaped complex nrm2")?
+    free_all(mut ctx, [x.root, y.root])?
+}

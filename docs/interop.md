@@ -149,11 +149,11 @@ A Blood trap skips deferred cleanup.
 Add `pkg/cuda` and the package you need to your workspace. Grant both dependencies FFI access.
 Inside `provide { std.Unsafe }`, provide `cuda.Driver` and the service in the table.
 
-| Operation                                                                                                | Package                         | Service            | Example manifest                          |
-| -------------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------ | ----------------------------------------- |
-| [Fourier transforms](#run-cufft)                                                                         | [pkg/cufft](../pkg/cufft)       | `cufft.Library`    | [cuFFT](../tests/interop/package.blood)   |
-| [Matrix products and triangular solves](#queue-complex-products-and-triangular-solves)                   | [pkg/cublas](../pkg/cublas)     | `cublas.Library`   | [cuBLAS](../tests/blas/package.blood)     |
-| [Cholesky solves](#solve-a-complex-hermitian-system) and [eigenvalues](#compute-a-hermitian-eigensystem) | [pkg/cusolver](../pkg/cusolver) | `cusolver.Library` | [cuSOLVER](../tests/solver/package.blood) |
+| Operation                                                                         | Package                         | Service            | Example manifest                          |
+| --------------------------------------------------------------------------------- | ------------------------------- | ------------------ | ----------------------------------------- |
+| [Fourier transforms](#run-cufft)                                                  | [pkg/cufft](../pkg/cufft)       | `cufft.Library`    | [cuFFT](../tests/interop/package.blood)   |
+| [Matrix and vector operations](#run-cublas-operations)                            | [pkg/cublas](../pkg/cublas)     | `cublas.Library`   | [cuBLAS](../tests/blas/package.blood)     |
+| [Dense factorizations and solves](#factor-and-solve-dense-matrices-with-cusolver) | [pkg/cusolver](../pkg/cusolver) | `cusolver.Library` | [cuSOLVER](../tests/solver/package.blood) |
 
 Each package links its own NVIDIA library. See [library paths and tests](#run-the-gpu-tests).
 
@@ -208,114 +208,87 @@ Keep callback data valid through the scope. The plan cannot check its type or al
 Plans without callbacks request patient JIT. Allow extra time for the first plan.
 `cufft.Error.Status` carries the native error code.
 
-## View complex matrices
+## View matrices and vectors
 
-Store columns contiguously. Each complex element has two scalars, real part first.
-Use `cuda.complex_matrix_f32` for 8-byte aligned pairs or
-`cuda.complex_matrix_f64` for 16-byte aligned pairs.
+Use `cuda.real_matrix` or `cuda.complex_matrix` with a `DeviceView<f32>` or
+`DeviceView<f64>`. Store columns in order. For complex elements, store the
+real component first. Align the first address to the width of one element.
 
 ```blood
-let data = cuda.allocate_typed<f32>(mut ctx, 24)?
-let first = cuda.complex_matrix_f32(ctx, data, 2, 3)?
-let second = cuda.complex_matrix_f32(ctx, data.slice(12, 12)?, 2, 3)?
+let shape = cuda.Shape { rows: 2, columns: 2, leading: 3 }
+let a = cuda.real_matrix(ctx, data, shape)?
+let first_row = cuda.real_vector(ctx, data, 2, 3)?
 ```
 
-Each view covers six complex elements in the same allocation.
-Use `first.scalars()` for typed transfers or a cuFFT transform on those 12 scalars.
-Keep it live until all streams that use it finish. Release the allocation with
-`cuda.free(mut ctx, data.raw())?`. For a linear allocation, use the owner's
-`get_view()` and `cuda.release_owned` instead. A copied matrix view does
-not extend the allocation's lifetime. After release, operations that resolve
-its device address return `cuda.Error.InvalidBuffer`.
+Both views borrow the same allocation. Keep it live until the last stream
+finishes. Use `a.scalars()` for typed transfers or cuFFT.
 
-## Queue complex products and triangular solves
+- `leading` is the distance between columns. It defaults to `rows` and must be at least that large.
+- `count` is the batch size. `stride` is the distance between matrices. Zero selects `leading * columns`. The matrices must occupy disjoint ranges.
+- `real_vector` and `complex_vector` take an element count and a positive increment. The default increment is one.
 
-Wrap each input in `cublas.Operand`. The default operation is `.Normal`.
-Use `.Adjoint` for a conjugate transpose. For two column vectors with the same
-length, this product writes their conjugate dot product to a 1 × 1 matrix.
+All distances count elements, including complex pairs as one element.
+
+## Run cuBLAS operations
+
+Reuse one handle inside `with_blas`. The scope waits for the stream before
+it destroys the handle. Order uploads before the first operation. Keep
+outputs separate from inputs. Initialize the output when `beta` is nonzero.
 
 ```blood
 cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-    cublas.gemm(blas, cublas.Operand { matrix: x, op: .Adjoint },
-        cublas.Operand { matrix: y }, result)?
+    blas.with_scale(2.5f32, -0.5f32).gemm(
+        cublas.Operand { matrix: a }, cublas.Operand { matrix: b }, c)?
 }?
 ```
 
-Reuse the handle for several operations on the same stream.
-Use one scalar type throughout each operation. Keep the output separate
-from the inputs. Order uploads before the first operation. The scope waits
-for queued work on exit. After an error, confirm completion before reuse.
+`cublas.gemm` and `cublas.gemv` use `alpha = 1` and `beta = 0` by default.
+For complex scaling, use `cuda.Complex` values with the same precision as
+the elements. Only `gemm` accepts strided batches. All three counts must match.
 
-- `gemm` overwrites the output with the matrix product. Use a one-column
-  right operand for a matrix-vector product.
-- `herk` updates only the lower triangle of `C`. For the selected operand
-  `X`, it computes `alpha * X * Xᴴ + beta * C`. The default `cublas.Scale {}`
-  uses 1 and 0. For single precision, cuBLAS receives both factors rounded to
-  `f32`. Initialize the lower triangle before using a nonzero `beta`.
-- `trsm` solves `L X = B` or `Lᴴ X = B` in place in `B`. Supply the lower
-  triangle of a nonsingular matrix `L`, including its diagonal. cuBLAS does
-  not test for singularity.
+- Use `.Transpose` or `.Adjoint` on an operand. The default is `.Normal`.
+- `herk` updates one Hermitian triangle with real coefficients and rejects `.Transpose`. Complex `syrk` rejects `.Adjoint`.
+- `trsm` solves a triangular system in place on the right-hand side. Supply a nonsingular factor.
+- For [vectors](../tests/blas/vector.blood), use `axpy`, `scal`, or `scal_real`. The last accepts a real coefficient for a complex vector.
+- `dot` and `nrm2` wait for host results. Keep them outside graph capture. Complex `dot` conjugates the first vector unless you pass `.Unconjugated`.
 
-## Solve a complex Hermitian system
+## Factor and solve dense matrices with cuSOLVER
 
-For the raw buffer API, use a positive-definite Hermitian matrix with `n` rows and `n` columns.
-Store each column contiguously. Use pairs of `f64` values (real first)
-and align each buffer to 16 bytes. Initialize the lower triangle.
-The factorization replaces it with the lower Cholesky factor. Treat
-the whole matrix as modified, even on a numerical failure.
+Use one matrix per view and unit increments for vectors. Order uploads
+before the first operation. Inputs, outputs, and workspace need separate
+ranges on the same stream. Each operation waits for its device status.
+Keep solver calls outside graph capture.
+
+Query the workspace size in bytes. Reuse the largest size for sequential
+operations. Align the workspace to the matrix element width. A short buffer
+returns `cusolver.Error.Workspace(bytes)`. The size includes device status,
+LU pivots, and any auxiliary storage. For a temporary workspace, use
+`cuda.with_scratch` on devices with memory pools.
 
 ```blood
-let system = cusolver.Matrix { order: n, data: matrix }
-cusolver.with_cholesky(cuda.on(ctx, queue), system, work) { factor =>
-    cusolver.solve(factor, rhs, 2)?
-    cusolver.solve(factor, more, 1)?
+let bytes = 0u64
+cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+    bytes = cusolver.lu_workspace(solver, a)?
+}?
+cuda.with_scratch<u8>(mut ctx, queue, bytes) { target, work =>
+    cusolver.with_solver(target) { solver =>
+        cusolver.with_lu(solver, a, work.raw()) { factor =>
+            cusolver.lu_solve(factor, rhs)?
+        }?
+    }?
 }?
 ```
 
-Each solve replaces the right-hand sides with their solutions. Each
-column has `n` complex values. Keep the matrix, workspace and right-hand
-sides in separate ranges. Do not change the matrix or workspace during
-the scope. Order all input transfers before the first use on the stream.
+To [reuse a handle](../tests/solver/main.blood), put several operations in
+one `with_solver` scope. Keep the factors and workspace intact across solves.
 
-If a live workspace is too small, `cusolver.Error.Workspace(bytes)` gives the
-required size before the matrix changes. This includes the device status
-word. To get the size, pass a zero-length slice as in the
-[GPU test](../tests/solver/main.blood). Allocate that many bytes and reuse
-the buffer across sequential calls.
-
-The factorization and each solve wait for the stream to read solver status.
-Group columns in one solve to reduce waits. If the leading minor of order
-`k` fails, the call returns `NotPositiveDefinite(k)` and skips the callback.
-`Info(code)` gives other nonzero
-device results. `Status(code)` gives a cuSOLVER API error.
-
-For typed single or double precision, pass a square `cuda.ComplexMatrix`
-to `with_factor`. Use the same scalar type for the right-hand sides.
-The factor and solver handle are valid only in the callback.
-
-```blood
-cusolver.with_factor(cuda.on(ctx, queue), a, work) { factor =>
-    cusolver.solve_typed(factor, b)?
-}?
-```
-
-## Compute a Hermitian eigensystem
-
-Use the same cuSOLVER setup and workspace rules as for Cholesky.
-Supply the lower triangle of a square complex matrix `a`. The matrix
-need not be positive definite. Reserve a separate real `cuda.DeviceView`
-named `values` with at least one scalar per row and the same precision as `a`.
-
-```blood
-let output = cusolver.Eigen { values, mode: .Vectors }
-cusolver.eigh(cuda.on(ctx, queue), a, output, work)?
-```
-
-The eigenvalues are in ascending order. Column `j` of `a` contains the
-normalized eigenvector for eigenvalue `j`. Use `.Values` to omit eigenvectors.
-Both modes overwrite the input. Query the workspace for the selected mode.
-The call waits for the device status. A positive `Info` indicates that
-the solver did not converge.
+| Operation                         | Storage and results                                                                                                                                                       |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `with_cholesky`, `cholesky_solve` | Supply the lower triangle of a symmetric or Hermitian positive-definite matrix. The factor replaces that triangle. `NotPositiveDefinite(k)` identifies the failing minor. |
+| `with_lu`, `lu_solve`             | LU replaces the input. Use a square matrix for solves. Read `factor.pivots()` as one-based `i32` indices before workspace reuse. `Singular(k)` identifies a zero pivot.   |
+| `eigh`                            | Supply the lower triangle. Eigenvalues are real and ascending. `.Vectors` puts eigenvectors in the input. `.Values` can discard the input.                                |
+| `qr`, `form_q`                    | QR stores R and the reflectors in the matrix. Reserve `min(rows, columns)` values for `tau`. Form Q in place when `rows >= columns >= tau.len()`.                         |
+| `svd`                             | Thin SVD overwrites an m-by-n input with m ≥ n. It returns n descending singular values, m-by-n U, and n-by-n V transpose (adjoint for complex input).                    |
 
 ## Run the GPU tests
 

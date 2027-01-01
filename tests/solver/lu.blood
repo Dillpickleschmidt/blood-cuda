@@ -1,0 +1,329 @@
+/// Verify real and complex f32/f64 LU factorization, pivoting, solves, and errors.
+namespace solver
+
+@derive(Copy)
+priv struct LuOp {
+    n: u64
+    nrhs: u64
+    op: cusolver.Op
+}
+
+priv struct LuCase<R, S> {
+    a: cuda.Matrix<R, S>
+    b: cuda.Matrix<R, S>
+    orig: Vec<f64>
+    want: Vec<f64>
+}
+
+priv fn lu_real_a() -> Vec<f64> {
+    [0.0, 2.0, 1.0, 1.0, 3.0, -1.0, 2.0, -1.0, 4.0]
+}
+
+priv fn lu_complex_a() -> Vec<f64> {
+    [
+        0.0, 0.0, 1.0, 1.0, 2.0, -1.0,
+        2.0, 1.0, 3.0, 0.0, 0.0, 2.0,
+        1.0, -2.0, 0.0, 1.0, 4.0, 1.0
+    ]
+}
+
+@derive(Copy)
+priv struct Coordinate { r: u64, c: u64 }
+
+priv fn mul_entry_real(a: [f64], x: [f64], spec: LuOp, rc: Coordinate) -> f64 {
+    let Coordinate { r, c } = rc
+    let trans = !(spec.op is .Normal)
+    let sum = 0.0
+    for k in 0u64..spec.n {
+        let idx = if trans { r * spec.n + k } else { k * spec.n + r }
+        sum += a[idx] * x[c * spec.n + k]
+    }
+    sum
+}
+
+priv fn mul_op_real(a: [f64], x: [f64], spec: LuOp) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(spec.n * spec.nrhs, 0.0)
+    for c in 0u64..spec.nrhs {
+        for r in 0u64..spec.n {
+            out[c * spec.n + r] = mul_entry_real(a, x, spec, Coordinate { r, c })
+        }
+    }
+    move out
+}
+
+priv fn mul_entry_complex(a: [f64], x: [f64], spec: LuOp, rc: Coordinate) -> cuda.Complex<f64> {
+    let Coordinate { r, c } = rc
+    let trans = !(spec.op is .Normal)
+    let conj = spec.op is .Adjoint
+    let re = 0.0
+    let im = 0.0
+    for k in 0u64..spec.n {
+        let idx = 2 * (if trans { r * spec.n + k } else { k * spec.n + r })
+        let ar = a[idx]
+        let ai = if conj { -a[idx + 1] } else { a[idx + 1] }
+        let xi = 2 * (c * spec.n + k)
+        re += ar * x[xi] - ai * x[xi + 1]
+        im += ar * x[xi + 1] + ai * x[xi]
+    }
+    cuda.Complex<f64> { re, im }
+}
+
+priv fn mul_op_complex(a: [f64], x: [f64], spec: LuOp) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(2 * spec.n * spec.nrhs, 0.0)
+    for c in 0u64..spec.nrhs {
+        for r in 0u64..spec.n {
+            let cuda.Complex { re, im } = mul_entry_complex(a, x, spec, Coordinate { r, c })
+            let at = 2 * (c * spec.n + r)
+            out[at] = re
+            out[at + 1] = im
+        }
+    }
+    move out
+}
+
+/// # Safety
+/// Keep the target context current and the matrix live on the stream.
+/// # Errors
+/// Fails on a driver or solver error, or if lu_workspace does not match the Workspace error size.
+priv fn query_lu<R, S>(target: cuda.Execution, a: cuda.Matrix<R, S>) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let need = 0u64
+    let probed = 0u64
+    let empty = cuda.slice(a.raw(), 0, 0)?
+    cusolver.with_solver(target) { solver =>
+        need = cusolver.lu_workspace(solver, a)?
+        probed = try {
+            cusolver.with_lu(solver, a, empty) { _ => () }?
+            0u64
+        } catch { cusolver.Error.Workspace(req) => req, _ => ? }
+    }?
+    expect(need >= 4 && need == probed, "lu_workspace must match Workspace error")?
+    need
+}
+
+/// # Safety
+/// Keep the context current and the matrices exclusive to the stream during factorization and solves.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if the first pivot, column padding, or any solved system mismatches.
+priv fn check_lu_solves<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, cs: LuCase<R, S>)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let tol = if std.mem.size_of<R>() == 4 { 1e-4 } else { 1e-11 }
+    let stride = std.mem.size_of<S>() / std.mem.size_of<R>()
+    let n = cs.a.shape().rows.to_u64()
+    let nrhs = cs.b.shape().columns.to_u64()
+    let lay_a = Layout { rows: n, cols: n, ld: cs.a.shape().leading.to_u64(), stride }
+    let lay_b = Layout { rows: n, cols: nrhs, ld: cs.b.shape().leading.to_u64(), stride }
+    upload_as<R>(ctx, cs.a.raw(), pad_cols(cs.orig, lay_a))?
+    cuda.sync(ctx)?
+    let work = cuda.allocate(mut ctx, query_lu(cuda.on(ctx, queue), cs.a)?)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.with_lu(solver, cs.a, work) { factor =>
+            let pivots = download_i32(ctx, cuda.device_view<i32>(ctx, factor.pivots())?)?
+            expect(pivots[0] > 1 && pivots[0] <= n.to_i32(), "Zero leading entry must pivot row 1")?
+            for op in [cusolver.Op.Normal, cusolver.Op.Transpose, cusolver.Op.Adjoint] {
+                let spec = LuOp { n, nrhs, op }
+                let rhs = if stride == 1 { mul_op_real(cs.orig, cs.want, spec) } else { mul_op_complex(cs.orig, cs.want, spec) }
+                upload_as<R>(ctx, cs.b.raw(), pad_cols(rhs, lay_b))?
+                cuda.sync(ctx)?
+                cusolver.lu_solve(factor, cs.b, op)?
+                let got = unpad_cols(download_as<R>(ctx, cs.b.raw(), cs.b.scalars().len())?, lay_b)?
+                check_close(got, cs.want, tol, "LU solve")?
+            }
+        }?
+    }?
+    cuda.free(mut ctx, work)?
+}
+
+priv fn apply_pivots_4x2(orig: [f64], ipiv: [i32]) -> Vec<f64> {
+    let pa: Vec<f64> = Vec.with_capacity(8)
+    for i in 0u64..8u64 { pa.push(orig[i]) }
+    for k in 0u64..2u64 {
+        let p = (ipiv[k] - 1).to_u64()
+        for c in 0u64..2u64 {
+            let tmp = pa[c * 4 + k]
+            pa[c * 4 + k] = pa[c * 4 + p]
+            pa[c * 4 + p] = tmp
+        }
+    }
+    move pa
+}
+
+priv fn lu_product_4x2(lu: [f64], r: u64, c: u64) -> f64 {
+    let sum = 0.0
+    let limit = std.num.min(r + 1, c + 1)
+    for k in 0u64..limit {
+        let l_rk = if r == k { 1.0 } else { lu[k * 4 + r] }
+        sum += l_rk * lu[c * 4 + k]
+    }
+    sum
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the rectangular LU factorization.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, if lu_solve accepts a rectangular factor, or if the PA = LU residual mismatches.
+priv fn check_lu_rect_real(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let orig: Vec<f64> = [0.0, 2.0, 4.0, 1.0, 1.0, 3.0, 5.0, -2.0]
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 8)?
+    a_v.upload_f64(ctx, orig)?
+    cuda.sync(ctx)?
+    let mat = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 2 })?
+    let work = cuda.allocate(mut ctx, query_lu(cuda.on(ctx, queue), mat)?)?
+    let pivots: Vec<i32> = []
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.with_lu(solver, mat, work) { factor =>
+            pivots = download_i32(ctx, cuda.device_view<i32>(ctx, factor.pivots())?)?
+            expect(lu_solve_invalid(factor, mat)?, "A rectangular factor cannot solve a system")?
+        }?
+    }?
+    let lu = download_as<f64>(ctx, a_v.raw(), 8)?
+    let pa = apply_pivots_4x2(orig, pivots)
+    for c in 0u64..2u64 {
+        for r in 0u64..4u64 {
+            expect(near(lu_product_4x2(lu, r, c), pa[c * 4 + r], 1e-12),
+                "Rectangular LU residual failed at ($r, $c)")?
+        }
+    }
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, a_v.raw())?
+}
+
+/// # Safety
+/// Keep the matrix and workspace exclusive to the solver stream during the call.
+/// # Errors
+/// Fails if with_lu returns a driver or solver error other than InvalidLayout.
+priv fn lu_invalid<R, S>(solver: cusolver.Solver, mat: cuda.Matrix<R, S>,
+    work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.with_lu(solver, mat, work) { _ => () }?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Preserve the factor and pivots and keep rhs exclusive to the solver stream.
+/// # Errors
+/// Fails if lu_solve returns a driver or solver error other than InvalidLayout.
+priv fn lu_solve_invalid<R, S>(fac: cusolver.Lu<R, S>, rhs: cuda.Matrix<R, S>) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.lu_solve(fac, rhs)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the singular complex LU check.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if the singular complex matrix does not fail with Singular(2).
+priv fn check_lu_singular_complex(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f32>(mut ctx, 8)?
+    a_v.upload_f32(ctx, [1.0, 1.0, 2.0, -1.0, 2.0, 2.0, 4.0, -2.0])?
+    cuda.sync(ctx)?
+    let a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2 })?
+    let work = cuda.allocate(mut ctx, query_lu(cuda.on(ctx, queue), a)?)?
+    let sing = false
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        sing = try { cusolver.with_lu(solver, a, work) { _ => () }?; false }
+            catch { cusolver.Error.Singular(k) => k == 2, _ => ? }
+    }?
+    expect(sing, "Singular complex matrix must fail LU with Singular(2)")?
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, a_v.raw())?
+}
+
+/// # Safety
+/// Keep the context current and the stream open during all negative LU allocations and calls.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if any negative LU or lu_solve case returns the wrong result.
+priv fn check_lu_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 16)?
+    let b_v = cuda.allocate_typed<f64>(mut ctx, 12)?
+    let a = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2 })?
+    let batch = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    let b_bad = cuda.real_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 1 })?
+    let need = query_lu(cuda.on(ctx, queue), a)?
+    let scratch = cuda.allocate(mut ctx, std.num.max(need + 8, 32))?
+    let work = cuda.slice(scratch, 0, need)?
+    a_v.upload_f64(ctx, [1.0, 2.0, 2.0, 4.0])?
+    cuda.sync(ctx)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        let sing = try { cusolver.with_lu(solver, a, work) { _ => () }?; false }
+            catch { cusolver.Error.Singular(k) => k == 2, _ => ? }
+        expect(sing, "Singular 2x2 real matrix must fail LU with Singular(2)")?
+        expect(lu_invalid(solver, batch, work)?, "Batched must fail LU")?
+        expect(lu_invalid(solver, a, a.raw())?, "Overlapping work must fail LU")?
+        expect(lu_invalid(solver, a, cuda.slice(scratch, 4, need)?)?, "Misaligned must fail LU")?
+        a_v.upload_f64(ctx, [2.0, 0.0, 0.0, 3.0])?
+        cuda.sync(ctx)?
+        cusolver.with_lu(solver, a, work) { factor =>
+            expect(lu_solve_invalid(factor, b_bad)?, "Row mismatch must fail lu_solve")?
+            expect(lu_solve_invalid(factor, a)?, "Overlap must fail lu_solve")?
+        }?
+    }?
+    let temp = cuda.allocate(mut ctx, need)?
+    cuda.free(mut ctx, temp)?
+    let stale = try {
+        cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+            cusolver.with_lu(solver, a, temp) { _ => () }?
+        }?
+        false
+    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+    expect(stale, "Freed LU workspace must fail with InvalidBuffer")?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, b_v.raw())?
+    cuda.free(mut ctx, a_v.raw())?
+}
+
+/// # Safety
+/// Keep the context current and the stream open for the full LU test suite.
+/// # Errors
+/// Fails if any LU solve, rectangular factorization, singular matrix, or negative check returns an error.
+priv fn check_lu_suite(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let sh_a = cuda.Shape { rows: 3, columns: 3, leading: 5 }
+    let sh_b = cuda.Shape { rows: 3, columns: 2, leading: 4 }
+    let x_real: Vec<f64> = [1.0, -2.0, 3.0, 0.5, 4.0, -1.5]
+    let x_cplx: Vec<f64> = [1.0, -1.0, 2.0, 0.5, -1.0, 3.0, 0.5, 2.0, -1.5, 1.0, 2.5, -0.5]
+    let ra32 = cuda.allocate_typed<f32>(mut ctx, 15)?
+    let rb32 = cuda.allocate_typed<f32>(mut ctx, 8)?
+    check_lu_solves(mut ctx, queue, LuCase {
+        a: cuda.real_matrix(ctx, ra32, sh_a)?, b: cuda.real_matrix(ctx, rb32, sh_b)?,
+        orig: lu_real_a(), want: x_real.clone()
+    })?
+    cuda.free(mut ctx, rb32.raw())?
+    cuda.free(mut ctx, ra32.raw())?
+    let ra64 = cuda.allocate_typed<f64>(mut ctx, 15)?
+    let rb64 = cuda.allocate_typed<f64>(mut ctx, 8)?
+    check_lu_solves(mut ctx, queue, LuCase {
+        a: cuda.real_matrix(ctx, ra64, sh_a)?, b: cuda.real_matrix(ctx, rb64, sh_b)?,
+        orig: lu_real_a(), want: x_real
+    })?
+    cuda.free(mut ctx, rb64.raw())?
+    cuda.free(mut ctx, ra64.raw())?
+    let ca32 = cuda.allocate_typed<f32>(mut ctx, 30)?
+    let cb32 = cuda.allocate_typed<f32>(mut ctx, 16)?
+    check_lu_solves(mut ctx, queue, LuCase {
+        a: cuda.complex_matrix(ctx, ca32, sh_a)?, b: cuda.complex_matrix(ctx, cb32, sh_b)?,
+        orig: lu_complex_a(), want: x_cplx.clone()
+    })?
+    cuda.free(mut ctx, cb32.raw())?
+    cuda.free(mut ctx, ca32.raw())?
+    let ca64 = cuda.allocate_typed<f64>(mut ctx, 30)?
+    let cb64 = cuda.allocate_typed<f64>(mut ctx, 16)?
+    check_lu_solves(mut ctx, queue, LuCase {
+        a: cuda.complex_matrix(ctx, ca64, sh_a)?, b: cuda.complex_matrix(ctx, cb64, sh_b)?,
+        orig: lu_complex_a(), want: x_cplx
+    })?
+    cuda.free(mut ctx, cb64.raw())?
+    cuda.free(mut ctx, ca64.raw())?
+    check_lu_rect_real(mut ctx, queue)?
+    check_lu_singular_complex(mut ctx, queue)?
+    check_lu_errors(mut ctx, queue)?
+}

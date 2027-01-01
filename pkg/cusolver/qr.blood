@@ -1,0 +1,150 @@
+/// Compute QR factorizations and generate explicit orthonormal Q factors.
+namespace cusolver
+
+@derive(Copy)
+priv struct GeqrfCall {
+    kind: cuda.Number
+    shape: cuda.Shape
+    a: u64
+    tau: u64
+}
+
+@derive(Copy)
+priv struct QSpec {
+    kind: cuda.Number
+    shape: cuda.Shape
+    k: i32
+    a: u64
+    tau: u64
+}
+
+priv fn geqrf_size(handle: u64, kind: cuda.Number, shape: cuda.Shape, a: u64) -> i32
+    needs { Library } fails { Error } {
+    let count = 0i32
+    let status = match kind {
+        .Real32 => Library.sgeqrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Real64 => Library.dgeqrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Complex32 => Library.cgeqrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Complex64 => Library.zgeqrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+    }
+    check(status)?
+    count
+}
+
+priv fn geqrf_run(handle: u64, call: GeqrfCall, work: WorkArea) needs { Library } fails { Error } {
+    let GeqrfCall { kind, shape, a, tau } = call
+    let status = match kind {
+        .Real32 => Library.sgeqrf(handle, shape.rows, shape.columns, a, shape.leading, tau, work.ptr, work.count, work.info_ptr),
+        .Real64 => Library.dgeqrf(handle, shape.rows, shape.columns, a, shape.leading, tau, work.ptr, work.count, work.info_ptr),
+        .Complex32 => Library.cgeqrf(handle, shape.rows, shape.columns, a, shape.leading, tau, work.ptr, work.count, work.info_ptr),
+        .Complex64 => Library.zgeqrf(handle, shape.rows, shape.columns, a, shape.leading, tau, work.ptr, work.count, work.info_ptr),
+    }
+    check(status)?
+}
+
+priv fn orgqr_size(handle: u64, spec: QSpec) -> i32 needs { Library } fails { Error } {
+    let count = 0i32
+    let status = match spec.kind {
+        .Real32 => Library.sorgqr_size(handle, spec.shape.rows, spec.shape.columns, spec.k, spec.a, spec.shape.leading, spec.tau, mut count),
+        .Real64 => Library.dorgqr_size(handle, spec.shape.rows, spec.shape.columns, spec.k, spec.a, spec.shape.leading, spec.tau, mut count),
+        .Complex32 => Library.cungqr_size(handle, spec.shape.rows, spec.shape.columns, spec.k, spec.a, spec.shape.leading, spec.tau, mut count),
+        .Complex64 => Library.zungqr_size(handle, spec.shape.rows, spec.shape.columns, spec.k, spec.a, spec.shape.leading, spec.tau, mut count),
+    }
+    check(status)?
+    count
+}
+
+priv fn orgqr_run(handle: u64, spec: QSpec, work: WorkArea) needs { Library } fails { Error } {
+    let QSpec { kind, shape, k, a, tau } = spec
+    let WorkArea { ptr, count, aux_ptr: _, info: _, info_ptr } = work
+    let status = match kind {
+        .Real32 => Library.sorgqr(handle, shape.rows, shape.columns, k, a, shape.leading, tau, ptr, count, info_ptr),
+        .Real64 => Library.dorgqr(handle, shape.rows, shape.columns, k, a, shape.leading, tau, ptr, count, info_ptr),
+        .Complex32 => Library.cungqr(handle, shape.rows, shape.columns, k, a, shape.leading, tau, ptr, count, info_ptr),
+        .Complex64 => Library.zungqr(handle, shape.rows, shape.columns, k, a, shape.leading, tau, ptr, count, info_ptr),
+    }
+    check(status)?
+}
+
+/// # Safety
+/// Use the returned device addresses only on the solver stream and do not store them.
+/// # Errors
+/// Fails if the matrix is batched or wide, tau has non-unit increment or exceeds column count, buffers overlap, or a buffer is invalid.
+priv fn form_q_spec<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>, tau: cuda.Vector<R, S>) -> QSpec
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let shape = single_shape(matrix)?
+    if shape.rows < shape.columns { fail .InvalidLayout }
+    if tau.increment() != 1 || tau.len() > shape.columns { fail .InvalidLayout }
+    check_disjoint([matrix.raw(), tau.raw()])?
+    let a = matrix.device(solver.stream)?
+    let t = tau.device(solver.stream)?
+    QSpec { kind: matrix.kind(), shape, k: tau.len(), a, tau: t }
+}
+
+/// Return the required device workspace size in bytes, including devInfo, for QR factorization.
+/// # Safety
+/// Use only a live matrix from the solver context and do not release it during the query.
+/// # Errors
+/// A batched matrix, invalid buffer, or solver failure stops the query.
+pub fn qr_workspace<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let shape = single_shape(matrix)?
+    let a = matrix.device(solver.stream)?
+    let kind = matrix.kind()
+    let count = geqrf_size(solver.handle, kind, shape, a)?
+    work_bytes(WorkNeed { count, kind })?
+}
+
+/// Overwrite matrix in place with upper triangular R and Householder reflectors, writing tau.
+/// # Safety
+/// Keep matrix, tau, and workspace exclusive to the solver stream until completion.
+/// # Errors
+/// Batched layout, wrong tau length or increment, overlap, bad alignment, short workspace,
+/// or a native error stops factorization.
+pub fn qr<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>,
+    tau: cuda.Vector<R, S>, workspace: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let shape = single_shape(matrix)?
+    let k = std.num.min(shape.rows, shape.columns)
+    unit_vector(tau, k)?
+    check_disjoint([matrix.raw(), tau.raw(), workspace])?
+    let a = matrix.device(solver.stream)?
+    let t = tau.device(solver.stream)?
+    let kind = matrix.kind()
+    let count = geqrf_size(solver.handle, kind, shape, a)?
+    let work = prepare_work(solver, workspace, WorkNeed { count, kind })?
+    geqrf_run(solver.handle, GeqrfCall { kind, shape, a, tau: t }, work)?
+    let result = read_info(solver.stream, work.info)?
+    if result != 0 { fail .Info(result) }
+}
+
+/// Return the required device workspace size in bytes, including devInfo, for forming Q.
+/// Requires rows >= columns >= tau.len().
+/// # Safety
+/// Use only live buffers from the solver context and do not release them during the query.
+/// # Errors
+/// Invalid layout, overlap, invalid buffers, or solver failure stops the query.
+pub fn form_q_workspace<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>, tau: cuda.Vector<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let spec = form_q_spec(solver, matrix, tau)?
+    let count = orgqr_size(solver.handle, spec)?
+    work_bytes(WorkNeed { count, kind: spec.kind })?
+}
+
+/// Overwrite Householder reflectors in matrix with the explicit orthonormal factor Q.
+/// Requires rows >= columns >= tau.len().
+/// # Safety
+/// Supply reflectors and tau from qr. Reserve all buffers for the solver stream until completion.
+/// # Errors
+/// Invalid dimensions, overlap, bad alignment, short workspace, or a native error stops the call.
+pub fn form_q<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>,
+    tau: cuda.Vector<R, S>, workspace: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let spec = form_q_spec(solver, matrix, tau)?
+    check_disjoint([matrix.raw(), tau.raw(), workspace])?
+    let count = orgqr_size(solver.handle, spec)?
+    let work = prepare_work(solver, workspace, WorkNeed { count, kind: spec.kind })?
+    orgqr_run(solver.handle, spec, work)?
+    let result = read_info(solver.stream, work.info)?
+    if result != 0 { fail .Info(result) }
+}

@@ -1,0 +1,146 @@
+/// Factor general dense matrices with partial pivoting and solve linear systems.
+namespace cusolver
+
+/// The factors and row pivots belong to one successful LU factorization.
+pub struct Lu<R, S> {
+    priv scope: view FactorScope
+    priv solver: Solver
+    priv matrix: cuda.Matrix<R, S>
+    priv pivots: cuda.Buffer
+    priv workspace: cuda.Buffer
+    priv info: cuda.Buffer
+}
+
+@derive(Copy)
+priv struct GetrfCall {
+    kind: cuda.Number
+    shape: cuda.Shape
+    a: u64
+    ipiv: u64
+}
+
+@derive(Copy)
+priv struct GetrsCall {
+    kind: cuda.Number
+    op: i32
+    n: i32
+    nrhs: i32
+    lda: i32
+    ldb: i32
+    a: u64
+    ipiv: u64
+    b: u64
+    info: u64
+}
+
+priv fn getrf_size(handle: u64, kind: cuda.Number, shape: cuda.Shape, a: u64) -> i32
+    needs { Library } fails { Error } {
+    let count = 0i32
+    let status = match kind {
+        .Real32 => Library.sgetrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Real64 => Library.dgetrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Complex32 => Library.cgetrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+        .Complex64 => Library.zgetrf_size(handle, shape.rows, shape.columns, a, shape.leading, mut count),
+    }
+    check(status)?
+    count
+}
+
+priv fn getrf_run(handle: u64, call: GetrfCall, work: WorkArea) needs { Library } fails { Error } {
+    let GetrfCall { kind, shape, a, ipiv } = call
+    let status = match kind {
+        .Real32 => Library.sgetrf(handle, shape.rows, shape.columns, a, shape.leading, work.ptr, ipiv, work.info_ptr),
+        .Real64 => Library.dgetrf(handle, shape.rows, shape.columns, a, shape.leading, work.ptr, ipiv, work.info_ptr),
+        .Complex32 => Library.cgetrf(handle, shape.rows, shape.columns, a, shape.leading, work.ptr, ipiv, work.info_ptr),
+        .Complex64 => Library.zgetrf(handle, shape.rows, shape.columns, a, shape.leading, work.ptr, ipiv, work.info_ptr),
+    }
+    check(status)?
+}
+
+priv fn getrs_run(handle: u64, call: GetrsCall) needs { Library } fails { Error } {
+    let GetrsCall { kind, op, n, nrhs, lda, ldb, a, ipiv, b, info } = call
+    let status = match kind {
+        .Real32 => Library.sgetrs(handle, op, n, nrhs, a, lda, ipiv, b, ldb, info),
+        .Real64 => Library.dgetrs(handle, op, n, nrhs, a, lda, ipiv, b, ldb, info),
+        .Complex32 => Library.cgetrs(handle, op, n, nrhs, a, lda, ipiv, b, ldb, info),
+        .Complex64 => Library.zgetrs(handle, op, n, nrhs, a, lda, ipiv, b, ldb, info),
+    }
+    check(status)?
+}
+
+priv fn lu_work(kind: cuda.Number, count: i32, shape: cuda.Shape) -> WorkNeed {
+    let pivots = std.num.min(shape.rows, shape.columns)
+    WorkNeed { count, kind, aux_bytes: pivots.to_u64() * std.mem.size_of<i32>() }
+}
+
+/// Read the one-based row indices as i32 values before the workspace is reused.
+pub fn Lu.pivots<R, S>(factor: Lu<R, S>) -> cuda.Buffer { factor.pivots }
+
+priv fn check_lu_info(result: i32) fails { Error } {
+    if result > 0 { fail .Singular(result) }
+    if result < 0 { fail .Info(result) }
+}
+
+/// Return the required device workspace size in bytes, including pivots and devInfo, for LU factorization.
+/// # Safety
+/// Use only a live matrix from the solver context and do not release it during the query.
+/// # Errors
+/// A batched matrix, invalid buffer, or solver failure stops the query.
+pub fn lu_workspace<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let shape = single_shape(matrix)?
+    let a = matrix.device(solver.stream)?
+    let kind = matrix.kind()
+    let count = getrf_size(solver.handle, kind, shape, a)?
+    work_bytes(lu_work(kind, count, shape))?
+}
+
+/// Overwrite matrix in place with its LU factors and write 1-based row pivots.
+/// # Safety
+/// Keep the matrix and workspace exclusive to the solver stream through the scope.
+/// # Errors
+/// Batched layout, overlap, bad alignment, short workspace, singular U(k,k),
+/// callback failure, or a native error stops the scope.
+pub fn with_lu<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>,
+    workspace: cuda.Buffer, body: Lu<R, S> -> () fails E)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let shape = single_shape(matrix)?
+    check_disjoint([matrix.raw(), workspace])?
+    let a = matrix.device(solver.stream)?
+    let kind = matrix.kind()
+    let count = getrf_size(solver.handle, kind, shape, a)?
+    let need = lu_work(kind, count, shape)
+    let work = prepare_work(solver, workspace, need)?
+    let piv_buf = cuda.slice(workspace, count.to_u64() * elem_bytes(kind), need.aux_bytes)?
+    let ipiv = work.aux_ptr
+    getrf_run(solver.handle, GetrfCall { kind, shape, a, ipiv }, work)?
+    check_lu_info(read_info(solver.stream, work.info)?)?
+    let scope = FactorScope {}
+    body(Lu<R, S> { scope, solver, matrix, pivots: piv_buf, workspace, info: work.info })?
+}
+
+/// Replace each column of rhs with the solution of op(A) * X = B.
+/// # Safety
+/// Preserve the factors and pivots. Reserve rhs for the solver stream until completion.
+/// # Errors
+/// A nonsquare factor, incompatible rhs, overlap, or a native error prevents the solve.
+pub fn lu_solve<R, S>(factor: Lu<R, S>, rhs: cuda.Matrix<R, S>, op: Op = .Normal)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let a_shape = square_shape(factor.matrix)?
+    let b_shape = single_shape(rhs)?
+    if b_shape.rows != a_shape.rows { fail .InvalidLayout }
+    check_disjoint([factor.matrix.raw(), rhs.raw(), factor.workspace])?
+    let solver = factor.solver
+    let a = factor.matrix.device(solver.stream)?
+    let ipiv = solver.stream.device(factor.pivots, cuda.size(factor.pivots))?
+    let b = rhs.device(solver.stream)?
+    let call = GetrsCall {
+        kind: factor.matrix.kind(), op: op_code(op),
+        n: a_shape.rows, nrhs: b_shape.columns,
+        lda: a_shape.leading, ldb: b_shape.leading,
+        a, ipiv, b, info: solver.stream.device(factor.info, INFO_BYTES)?
+    }
+    getrs_run(solver.handle, call)?
+    let result = read_info(solver.stream, factor.info)?
+    if result != 0 { fail .Info(result) }
+}

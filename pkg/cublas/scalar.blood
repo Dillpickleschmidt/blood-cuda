@@ -1,0 +1,166 @@
+/// Define typed cuBLAS scalars, matrix options, and layout helpers.
+namespace cublas
+
+/// Convert typed host scalars for real and complex cuBLAS calls.
+pub trait Scalar {
+    fn to_complex(value: Self) -> cuda.Complex<f64>;
+    fn from_complex(value: cuda.Complex<f64>) -> Self;
+    fn unit() -> Self;
+}
+
+impl Scalar for f32 {
+    fn to_complex(value: f32) -> cuda.Complex<f64> {
+        cuda.Complex<f64> { re: value.to_f64(), im: 0.0 }
+    }
+    fn from_complex(value: cuda.Complex<f64>) -> f32 { value.re.to_f32() }
+    fn unit() -> f32 { 1.0f32 }
+}
+
+impl Scalar for f64 {
+    fn to_complex(value: f64) -> cuda.Complex<f64> { cuda.Complex<f64> { re: value, im: 0.0 } }
+    fn from_complex(value: cuda.Complex<f64>) -> f64 { value.re }
+    fn unit() -> f64 { 1.0f64 }
+}
+
+impl<R: Scalar> Scalar for cuda.Complex<R> {
+    fn to_complex(value: cuda.Complex<R>) -> cuda.Complex<f64> {
+        cuda.Complex<f64> {
+            re: R.to_complex(value.re).re,
+            im: R.to_complex(value.im).re
+        }
+    }
+    fn from_complex(value: cuda.Complex<f64>) -> cuda.Complex<R> {
+        cuda.Complex<R> {
+            re: R.from_complex(cuda.Complex<f64> { re: value.re, im: 0.0 }),
+            im: R.from_complex(cuda.Complex<f64> { re: value.im, im: 0.0 })
+        }
+    }
+    fn unit() -> cuda.Complex<R> {
+        cuda.Complex<R> {
+            re: R.unit(),
+            im: R.from_complex(cuda.Complex<f64> { re: 0.0, im: 0.0 })
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Op { Normal, Transpose, Adjoint }
+
+@derive(Copy, Eq)
+pub enum Fill { Lower, Upper }
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right }
+
+@derive(Copy, Eq)
+pub enum Diag { NonUnit, Unit }
+
+/// Choose whether complex dot products conjugate the first vector.
+@derive(Copy, Eq)
+pub enum DotMode { Unconjugated, ConjugateLeft }
+
+/// Pair a typed matrix view with an optional transpose or adjoint operation.
+@derive(Copy)
+pub struct Operand<R, S> {
+    pub matrix: cuda.Matrix<R, S>
+    pub op: Op = .Normal
+}
+
+/// Bind typed alpha and beta scaling factors to a scoped cuBLAS handle.
+@derive(Copy)
+pub struct Scaled<S> {
+    priv blas: Blas
+    pub alpha: S
+    pub beta: S
+}
+
+/// Configure scaling and target triangle for HERK and SYRK updates.
+@derive(Copy)
+pub struct Rank<S> {
+    pub alpha: S
+    pub beta: S
+    pub fill: Fill = .Lower
+}
+
+/// Configure scaling, side, triangle, and diagonal assumption for TRSM.
+@derive(Copy)
+pub struct Trsm<S> {
+    pub alpha: S
+    pub side: Side = .Left
+    pub fill: Fill = .Lower
+    pub diag: Diag = .NonUnit
+}
+
+/// Bind typed scaling factors to a scoped cuBLAS handle for scaled GEMM and GEMV calls.
+pub fn Blas.with_scale<S: Scalar + std.Copy>(blas: Blas, alpha: S, beta: S) -> Scaled<S> {
+    Scaled<S> { blas, alpha, beta }
+}
+
+/// Return default rank-k options with alpha equal to one, beta equal to zero, and lower fill.
+pub fn unit_rank<S: Scalar>() -> Rank<S> {
+    let zero = S.from_complex(cuda.Complex<f64> { re: 0.0, im: 0.0 })
+    Rank<S> { alpha: S.unit(), beta: zero, fill: .Lower }
+}
+
+/// Return default TRSM options with alpha equal to one, left side, lower fill, and non-unit diagonal.
+pub fn unit_trsm<S: Scalar>() -> Trsm<S> {
+    Trsm<S> { alpha: S.unit(), side: .Left, fill: .Lower, diag: .NonUnit }
+}
+
+@derive(Copy)
+priv struct PairScale {
+    alpha: DoublePair
+    beta: DoublePair
+}
+
+@derive(Copy)
+priv struct ScaledBlas {
+    blas: Blas
+    scale: PairScale
+}
+
+priv fn pack_double<S: Scalar>(value: S) -> DoublePair {
+    let c = S.to_complex(value)
+    DoublePair { re: c.re, im: c.im }
+}
+
+priv fn to_single(value: DoublePair) -> SinglePair {
+    SinglePair { re: value.re.to_f32(), im: value.im.to_f32() }
+}
+
+priv fn unit_pair_scale() -> PairScale {
+    PairScale {
+        alpha: DoublePair { re: 1.0, im: 0.0 },
+        beta: DoublePair { re: 0.0, im: 0.0 }
+    }
+}
+
+priv fn is_complex(kind: cuda.Number) -> bool {
+    kind is .Complex32 || kind is .Complex64
+}
+
+priv fn op_code(op: Op, kind: cuda.Number) -> i32 {
+    match op {
+        .Normal => OP_NORMAL
+        .Transpose => OP_TRANSPOSE
+        .Adjoint => if is_complex(kind) { OP_ADJOINT } else { OP_TRANSPOSE }
+    }
+}
+
+priv fn fill_code(fill: Fill) -> i32 {
+    if fill is .Upper { FILL_UPPER } else { FILL_LOWER }
+}
+
+priv fn effective_rows<R, S>(operand: Operand<R, S>) -> i32 {
+    let shape = operand.matrix.shape()
+    if operand.op is .Normal { shape.rows } else { shape.columns }
+}
+
+priv fn effective_columns<R, S>(operand: Operand<R, S>) -> i32 {
+    let shape = operand.matrix.shape()
+    if operand.op is .Normal { shape.columns } else { shape.rows }
+}
+
+priv fn require_single(shape: cuda.Shape) fails { Error } {
+    if shape.count != 1 { fail .InvalidLayout }
+}

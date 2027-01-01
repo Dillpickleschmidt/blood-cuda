@@ -123,15 +123,19 @@ priv fn closed() needs { cuda.Driver } fails { cuda.Error } {
 }'
 reject interop type_mismatch '
 priv fn matrix(ctx: cuda.Context, data: cuda.DeviceView<f64>) fails { cuda.Error } {
-    let _ = cuda.complex_matrix_f32(ctx, data, 2, 3)?
+    let _: cuda.Matrix<f32, cuda.Complex<f32>> = cuda.complex_matrix(ctx, data, cuda.Shape { rows: 2, columns: 3 })?
+}'
+reject interop trait_impl '
+priv fn integer(ctx: cuda.Context, data: cuda.DeviceView<u32>) fails { cuda.Error } {
+    let _ = cuda.real_vector(ctx, data, 2)?
 }'
 reject interop privacy_violation '
-priv fn unchecked(data: cuda.DeviceView<u8>) -> cuda.ComplexMatrix<u8> {
-    cuda.ComplexMatrix<u8> { data, rows: 2, columns: 3 }
+priv fn unchecked(data: cuda.DeviceView<u8>) -> cuda.Matrix<u8, cuda.Complex<u8>> {
+    cuda.Matrix<u8, cuda.Complex<u8>> { data, shape: cuda.Shape { rows: 2, columns: 3 } }
 }'
 
 reject blas type_mismatch '
-priv fn mixed(blas: cublas.Blas, a: cublas.Operand<f32>, b: cublas.Operand<f64>, c: cuda.ComplexMatrix<f32>)
+priv fn mixed(blas: cublas.Blas, a: cublas.Operand<f32, f32>, b: cublas.Operand<f64, f64>, c: cuda.Matrix<f32, f32>)
     needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
     cublas.gemm(blas, a, b, c)?
 }'
@@ -146,22 +150,22 @@ priv fn escape(target: cuda.Execution) -> Option<cublas.Blas>
 }'
 
 reject solver type_mismatch '
-priv fn mixed(factor: cusolver.TypedFactor<f32>, rhs: cuda.ComplexMatrix<f64>)
+priv fn mixed(factor: cusolver.Cholesky<f32, f32>, rhs: cuda.Matrix<f64, f64>)
     needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
-    cusolver.solve_typed(factor, rhs)?
+    cusolver.cholesky_solve(factor, rhs)?
 }'
 reject solver type_mismatch '
-priv fn mixed_eigen(target: cuda.Execution, a: cuda.ComplexMatrix<f64>,
-    values: cuda.DeviceView<f32>, work: cuda.Buffer)
+priv fn mixed_eigen(solver: cusolver.Solver, a: cuda.Matrix<f64, f64>,
+    values: cuda.Vector<f32, f32>, work: cuda.Buffer)
     needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
-    cusolver.eigh(target, a, cusolver.Eigen { values, mode: .Values }, work)?
+    cusolver.eigh(solver, a, cusolver.Eigen { values, mode: .Values }, work)?
 }'
 reject solver view_escapes '
-priv fn escape(target: cuda.Execution, a: cuda.ComplexMatrix<f32>, work: cuda.Buffer)
-    -> Option<cusolver.TypedFactor<f32>>
+priv fn escape(solver: cusolver.Solver, a: cuda.Matrix<f32, f32>, work: cuda.Buffer)
+    -> Option<cusolver.Cholesky<f32, f32>>
     needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
-    let saved: Option<cusolver.TypedFactor<f32>> = .None
-    cusolver.with_factor(target, a, work) { factor =>
+    let saved: Option<cusolver.Cholesky<f32, f32>> = .None
+    cusolver.with_cholesky(solver, a, work) { factor =>
         saved = .Some(factor)
     }?
     saved
@@ -170,4 +174,38 @@ priv fn escape(target: cuda.Execution, a: cuda.ComplexMatrix<f32>, work: cuda.Bu
 reject interop service_wiring '
 priv fn unguarded(mut ctx: cuda.Context, queue: cuda.Stream) needs { cuda.Driver } fails { cuda.Error } {
     cuda.with_scratch<u32>(mut ctx, queue, 1) { _, _ => }?
+}'
+reject blas type_mismatch '
+priv fn real_herk(blas: cublas.Blas, a: cublas.Operand<f32, f32>, c: cuda.Matrix<f32, f32>)
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    cublas.herk(blas, a, c, cublas.unit_rank<f32>())?
+}'
+reject blas type_mismatch '
+priv fn scaled(blas: cublas.Blas, a: cublas.Operand<f64, f64>, c: cuda.Matrix<f64, f64>)
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    blas.with_scale(1.0f32, 0.0f32).gemm(a, a, c)?
+}'
+reject blas type_mismatch '
+priv fn vectors(blas: cublas.Blas, x: cuda.Vector<f64, f64>, y: cuda.Vector<f64, cuda.Complex<f64>>)
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    cublas.axpy(blas, 1.0f64, x, y)?
+}'
+reject solver view_escapes '
+priv fn escape(solver: cusolver.Solver, a: cuda.Matrix<f32, f32>, work: cuda.Buffer)
+    -> Option<cusolver.Lu<f32, f32>>
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    let saved: Option<cusolver.Lu<f32, f32>> = .None
+    cusolver.with_lu(solver, a, work) { factor =>
+        saved = .Some(factor)
+    }?
+    saved
+}'
+reject solver view_escapes '
+priv fn escape(target: cuda.Execution) -> Option<cusolver.Solver>
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    let saved: Option<cusolver.Solver> = .None
+    cusolver.with_solver(target) { solver =>
+        saved = .Some(solver)
+    }?
+    saved
 }'

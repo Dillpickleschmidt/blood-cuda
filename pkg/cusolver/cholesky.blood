@@ -1,158 +1,127 @@
-/// Factor complex Hermitian positive-definite matrices and solve with the lower factor.
+/// Factor symmetric or Hermitian positive-definite matrices and solve with the lower factor.
 namespace cusolver
 
-/// A square column-major complex f64 matrix. Align the buffer to 16 bytes.
-@derive(Copy)
-pub struct Matrix {
-    pub order: i32
-    pub data: cuda.Buffer
-}
-
-pub struct Factor {
-    priv stream: view cuda.NativeStream
-    priv handle: Handle
-    priv n: i32
-    priv matrix: cuda.Buffer
+/// A typed Cholesky lower factor bound to its scope, matrix, and workspace.
+pub struct Cholesky<R, S> {
+    priv scope: view FactorScope
+    priv solver: Solver
+    priv matrix: cuda.Matrix<R, S>
     priv workspace: cuda.Buffer
     priv info: cuda.Buffer
-    priv single: bool
 }
 
-/// A typed Cholesky lower factor bound to its stream scope and precision.
-pub struct TypedFactor<T> {
-    priv factor: Factor
+@derive(Copy)
+priv struct PotrfCall {
+    kind: cuda.Number
+    shape: cuda.Shape
+    a: u64
 }
 
-priv struct CholeskySpec {
+@derive(Copy)
+priv struct PotrsCall {
+    kind: cuda.Number
     n: i32
-    matrix: cuda.Buffer
-    workspace: cuda.Buffer
-    single: bool
+    nrhs: i32
+    lda: i32
+    ldb: i32
+    a: u64
+    b: u64
+    info: u64
 }
 
-priv fn matrix_range(data: cuda.Buffer, rows: i32, columns: i32) -> cuda.Buffer fails { cuda.Error, Error } {
-    if rows <= 0 || columns <= 0 { fail .InvalidLayout }
-    let count = rows.to_u64() * columns.to_u64()
-    if count > std.u64.MAX / DOUBLE_COMPLEX { fail .InvalidLayout }
-    cuda.slice(data, 0, count * DOUBLE_COMPLEX)?
-}
-
-priv fn potrf_size(handle: Handle, spec: CholeskySpec, a: u64) -> i32
-    needs { Library } fails { Error } {
+priv fn potrf_size(handle: u64, call: PotrfCall) -> i32 needs { Library } fails { Error } {
     let count = 0i32
-    if spec.single {
-        check(Library.cpotrf_size(handle.raw, LOWER, spec.n, a, spec.n, mut count))?
-    } else {
-        check(Library.zpotrf_size(handle.raw, LOWER, spec.n, a, spec.n, mut count))?
+    let status = match call.kind {
+        .Real32 => Library.spotrf_size(handle, LOWER, call.shape.rows, call.a, call.shape.leading, mut count),
+        .Real64 => Library.dpotrf_size(handle, LOWER, call.shape.rows, call.a, call.shape.leading, mut count),
+        .Complex32 => Library.cpotrf_size(handle, LOWER, call.shape.rows, call.a, call.shape.leading, mut count),
+        .Complex64 => Library.zpotrf_size(handle, LOWER, call.shape.rows, call.a, call.shape.leading, mut count),
     }
+    check(status)?
     count
 }
 
-priv fn potrf(handle: Handle, spec: CholeskySpec, a: u64, work: WorkArea)
-    needs { Library } fails { Error } {
-    if spec.single {
-        check(Library.cpotrf(handle.raw, LOWER, spec.n, a, spec.n, work.ptr, work.count, work.info_ptr))?
-    } else {
-        check(Library.zpotrf(handle.raw, LOWER, spec.n, a, spec.n, work.ptr, work.count, work.info_ptr))?
+priv fn potrf_run(handle: u64, call: PotrfCall, work: WorkArea) needs { Library } fails { Error } {
+    let PotrfCall { kind, shape, a } = call
+    let WorkArea { ptr, count, aux_ptr: _, info: _, info_ptr } = work
+    let status = match kind {
+        .Real32 => Library.spotrf(handle, LOWER, shape.rows, a, shape.leading, ptr, count, info_ptr),
+        .Real64 => Library.dpotrf(handle, LOWER, shape.rows, a, shape.leading, ptr, count, info_ptr),
+        .Complex32 => Library.cpotrf(handle, LOWER, shape.rows, a, shape.leading, ptr, count, info_ptr),
+        .Complex64 => Library.zpotrf(handle, LOWER, shape.rows, a, shape.leading, ptr, count, info_ptr),
     }
+    check(status)?
 }
 
+priv fn potrs_run(handle: u64, call: PotrsCall) needs { Library } fails { Error } {
+    let PotrsCall { kind, n, nrhs, lda, ldb, a, b, info } = call
+    let status = match kind {
+        .Real32 => Library.spotrs(handle, LOWER, n, nrhs, a, lda, b, ldb, info),
+        .Real64 => Library.dpotrs(handle, LOWER, n, nrhs, a, lda, b, ldb, info),
+        .Complex32 => Library.cpotrs(handle, LOWER, n, nrhs, a, lda, b, ldb, info),
+        .Complex64 => Library.zpotrs(handle, LOWER, n, nrhs, a, lda, b, ldb, info),
+    }
+    check(status)?
+}
+
+priv fn check_cholesky_info(result: i32) fails { Error } {
+    if result > 0 { fail .NotPositiveDefinite(result) }
+    if result < 0 { fail .Info(result) }
+}
+
+/// Return the required device workspace size in bytes, including devInfo, for Cholesky.
 /// # Safety
-/// Initialize the lower triangle and keep matrix and workspace exclusive until the scope drains.
+/// Use only a live matrix from the solver context and do not release it during the query.
 /// # Errors
-/// Overlap, alignment, workspace shortage, nonpositive pivot, or driver/solver errors stop setup.
-priv fn run_cholesky(target: cuda.Execution, spec: CholeskySpec, body: Factor -> () fails E)
+/// A batched or non-square matrix, invalid buffer, or solver failure stops the query.
+pub fn cholesky_workspace<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let shape = square_shape(matrix)?
+    let call = PotrfCall { kind: matrix.kind(), shape, a: matrix.device(solver.stream)? }
+    let count = potrf_size(solver.handle, call)?
+    work_bytes(WorkNeed { count, kind: call.kind })?
+}
+
+/// Overwrite the lower triangle of a square matrix with its Cholesky factor L.
+/// # Safety
+/// Initialize the lower triangle. Keep matrix and workspace exclusive until the scope finishes.
+/// # Errors
+/// Non-square or batched layout, overlap, bad alignment, short workspace, nonpositive minor,
+/// a callback failure, or a native error stops the scope.
+pub fn with_cholesky<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>,
+    workspace: cuda.Buffer, body: Cholesky<R, S> -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    if cuda.overlaps(spec.matrix, spec.workspace) { fail .InvalidLayout }
-    let align = complex_bytes(spec.single)
-    with_handle(target) { stream, handle =>
-        let a = pointer(stream, spec.matrix, align)?
-        let count = potrf_size(handle, spec, a)?
-        let work = prepare_work(target.ctx, spec.workspace, count, align)?
-        potrf(handle, spec, a, work)?
-        let result = read_info(stream, work.info)?
-        if result > 0 { fail .NotPositiveDefinite(result) }
-        if result < 0 { fail .Info(result) }
-        let factor = Factor {
-            stream, handle, n: spec.n, matrix: spec.matrix,
-            workspace: spec.workspace, info: work.info, single: spec.single
-        }
-        body(factor)?
-    }?
+    let shape = square_shape(matrix)?
+    check_disjoint([matrix.raw(), workspace])?
+    let call = PotrfCall { kind: matrix.kind(), shape, a: matrix.device(solver.stream)? }
+    let count = potrf_size(solver.handle, call)?
+    let work = prepare_work(solver, workspace, WorkNeed { count, kind: call.kind })?
+    potrf_run(solver.handle, call, work)?
+    check_cholesky_info(read_info(solver.stream, work.info)?)?
+    let scope = FactorScope {}
+    let factor = Cholesky<R, S> { scope, solver, matrix, workspace, info: work.info }
+    body(factor)?
 }
 
+/// Replace each column of rhs with its Cholesky solution using the scoped factor.
 /// # Safety
-/// Supply column-major complex values matching the factor precision and keep rhs exclusive.
+/// Preserve the factor and workspace. Reserve rhs for the solver stream until completion.
 /// # Errors
-/// Buffer overlap, invalid pointers, or solver/status errors stop the solve.
-priv fn run_solve(factor: Factor, rhs: cuda.Buffer, columns: i32)
+/// Batched layout, row mismatch, overlap, an invalid buffer, or a native error stops the solve.
+pub fn cholesky_solve<R, S>(factor: Cholesky<R, S>, rhs: cuda.Matrix<R, S>)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
-    if cuda.overlaps(rhs, factor.matrix) || cuda.overlaps(rhs, factor.workspace) { fail .InvalidLayout }
-    let n = factor.n
-    let align = complex_bytes(factor.single)
-    let a = pointer(factor.stream, factor.matrix, align)?
-    let b = pointer(factor.stream, rhs, align)?
-    let info = factor.stream.device(factor.info, 4)?
-    if factor.single {
-        check(Library.cpotrs(factor.handle.raw, LOWER, n, columns, a, n, b, n, info))?
-    } else {
-        check(Library.zpotrs(factor.handle.raw, LOWER, n, columns, a, n, b, n, info))?
+    let a_shape = factor.matrix.shape()
+    let b_shape = single_shape(rhs)?
+    if b_shape.rows != a_shape.rows { fail .InvalidLayout }
+    check_disjoint([rhs.raw(), factor.matrix.raw(), factor.workspace])?
+    let call = PotrsCall {
+        kind: factor.matrix.kind(), n: a_shape.rows, nrhs: b_shape.columns,
+        lda: a_shape.leading, ldb: b_shape.leading,
+        a: factor.matrix.device(factor.solver.stream)?,
+        b: rhs.device(factor.solver.stream)?,
+        info: factor.solver.stream.device(factor.info, INFO_BYTES)?
     }
-    let result = read_info(factor.stream, factor.info)?
+    potrs_run(factor.solver.handle, call)?
+    let result = read_info(factor.solver.stream, factor.info)?
     if result != 0 { fail .Info(result) }
-}
-
-/// Overwrite the lower triangle of a column-major complex f64 matrix with L.
-/// # Safety
-/// Initialize the lower triangle. Keep the matrix and workspace exclusive to the factor
-/// until the callback returns and all its GPU work finishes. Confirm completion after an error.
-/// # Errors
-/// An invalid layout, insufficient workspace, or a nonpositive leading minor stops factorization.
-/// The driver, solver, callback, or cleanup can also fail.
-pub fn with_cholesky(target: cuda.Execution, input: Matrix,
-    workspace: cuda.Buffer, body: Factor -> () fails E)
-    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let matrix = matrix_range(input.data, input.order, input.order)?
-    let spec = CholeskySpec { n: input.order, matrix, workspace, single: false }
-    run_cholesky(target, spec) { factor => body(factor)? }?
-}
-
-/// Replace each column of the right-hand side with its solution.
-/// # Safety
-/// Supply column-major complex f64 values. Reserve the buffer for the factor stream until completion.
-/// # Errors
-/// The layout is invalid, the buffers overlap, or the solver or status transfer fails.
-pub fn solve(factor: Factor, data: cuda.Buffer, columns: i32)
-    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
-    let rhs = matrix_range(data, factor.n, columns)?
-    run_solve(factor, rhs, columns)?
-}
-
-/// Overwrite the lower triangle of a square complex matrix with its Cholesky factor L.
-/// # Safety
-/// Initialize the lower triangle. Keep the matrix and workspace exclusive to the factor
-/// until the callback returns and all its GPU work finishes. Confirm completion after an error.
-/// # Errors
-/// A non-square matrix, overlap, insufficient workspace, or nonpositive minor stops factorization.
-/// The driver, solver, callback, or cleanup can also fail.
-pub fn with_factor<T>(target: cuda.Execution, matrix: cuda.ComplexMatrix<T>,
-    workspace: cuda.Buffer, body: TypedFactor<T> -> () fails E)
-    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let n = matrix.rows()
-    if n != matrix.columns() { fail .InvalidLayout }
-    let spec = CholeskySpec { n, matrix: matrix.raw(), workspace, single: is_single<T>() }
-    run_cholesky(target, spec) { factor =>
-        body(TypedFactor<T> { factor })?
-    }?
-}
-
-/// Replace each column of a typed complex right-hand side with its solution.
-/// # Safety
-/// Reserve the right-hand side buffer for the factor stream until completion.
-/// # Errors
-/// A row mismatch, buffer overlap, invalid buffer, or solver/status failure stops the solve.
-pub fn solve_typed<T>(factor: TypedFactor<T>, rhs: cuda.ComplexMatrix<T>)
-    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
-    if rhs.rows() != factor.factor.n { fail .InvalidLayout }
-    run_solve(factor.factor, rhs.raw(), rhs.columns())?
 }

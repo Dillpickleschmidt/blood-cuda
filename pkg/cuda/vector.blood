@@ -1,0 +1,48 @@
+/// Check dense vector views and increments in logical elements.
+namespace cuda
+
+@derive(Copy)
+pub struct Vector<R, S> {
+    priv data: DeviceView<R>
+    priv count: i32
+    priv increment: i32
+}
+
+priv fn vector<R, S>(ctx: Context, data: DeviceView<R>, count: i32, increment: i32)
+    -> Vector<R, S> fails { Error } {
+    if count <= 0 || increment <= 0 { fail .Bounds }
+    let span = 1 + (count - 1).to_u64() * increment.to_u64()
+    let range = elements<R, S>(ctx, data, span)?
+    Vector<R, S> { data: range, count, increment }
+}
+
+/// # Errors
+/// Invalid dimensions, alignment, or storage prevent the view.
+pub fn real_vector<R: Real + std.Copy + std.Storable>(ctx: Context, data: DeviceView<R>, count: i32, increment: i32 = 1)
+    -> Vector<R, R> fails { Error } {
+    vector<R, R>(ctx, data, count, increment)?
+}
+
+/// # Errors
+/// Invalid dimensions, alignment, or storage prevent the view.
+pub fn complex_vector<R: Real + std.Copy + std.Storable>(ctx: Context, data: DeviceView<R>, count: i32, increment: i32 = 1)
+    -> Vector<R, Complex<R>> fails { Error } {
+    vector<R, Complex<R>>(ctx, data, count, increment)?
+}
+
+pub fn Vector.len<R, S>(v: Vector<R, S>) -> i32 { v.count }
+pub fn Vector.increment<R, S>(v: Vector<R, S>) -> i32 { v.increment }
+
+pub fn Vector.kind<R, S>(v: Vector<R, S>) -> Number { number<R, S>() }
+pub fn Vector.scalars<R, S>(v: Vector<R, S>) -> DeviceView<R> { v.data }
+pub fn Vector.raw<R, S>(v: Vector<R, S>) -> Buffer { v.data.raw() }
+
+/// # Safety
+/// Use only the checked range on this stream. Do not retain the address.
+/// # Errors
+/// The allocation is unavailable in the stream context.
+pub fn Vector.device<R, S>(v: Vector<R, S>, stream: NativeStream) -> u64
+    needs { std.Unsafe } fails { Error } {
+    let range = v.raw()
+    stream.device(range, size(range))?
+}

@@ -1,95 +1,208 @@
-/// Bind cuSOLVER dense operations and share handle and workspace helpers.
+/// Bind cuSOLVER dense operations and share scoped handles, shapes, and workspaces.
 namespace cusolver
 
 pub extern service Library {
     priv fn create(mut handle: u64) -> i32 = "cusolverDnCreate";
     priv fn destroy(handle: u64) -> i32 = "cusolverDnDestroy";
     priv fn stream(handle: u64, queue: u64) -> i32 = "cusolverDnSetStream";
-    priv fn cpotrf_size(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
-        mut count: i32) -> i32 = "cusolverDnCpotrf_bufferSize";
-    priv fn cpotrf(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
-        work: u64, count: i32, info: u64) -> i32 = "cusolverDnCpotrf";
-    priv fn cpotrs(handle: u64, fill: i32, n: i32, columns: i32, a: u64, lda: i32,
-        b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnCpotrs";
-    priv fn zpotrf_size(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
-        mut count: i32) -> i32 = "cusolverDnZpotrf_bufferSize";
-    priv fn zpotrf(handle: u64, fill: i32, n: i32, a: u64, lda: i32,
-        work: u64, count: i32, info: u64) -> i32 = "cusolverDnZpotrf";
-    priv fn zpotrs(handle: u64, fill: i32, n: i32, columns: i32, a: u64, lda: i32,
-        b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnZpotrs";
-    priv fn cheevd_size(handle: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32,
-        w: u64, mut count: i32) -> i32 = "cusolverDnCheevd_bufferSize";
-    priv fn cheevd(handle: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32,
-        w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnCheevd";
-    priv fn zheevd_size(handle: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32,
-        w: u64, mut count: i32) -> i32 = "cusolverDnZheevd_bufferSize";
-    priv fn zheevd(handle: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32,
-        w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnZheevd";
+
+    priv fn spotrf_size(h: u64, fill: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnSpotrf_bufferSize";
+    priv fn dpotrf_size(h: u64, fill: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnDpotrf_bufferSize";
+    priv fn cpotrf_size(h: u64, fill: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnCpotrf_bufferSize";
+    priv fn zpotrf_size(h: u64, fill: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnZpotrf_bufferSize";
+    priv fn spotrf(h: u64, fill: i32, n: i32, a: u64, lda: i32, work: u64, count: i32, info: u64) -> i32 = "cusolverDnSpotrf";
+    priv fn dpotrf(h: u64, fill: i32, n: i32, a: u64, lda: i32, work: u64, count: i32, info: u64) -> i32 = "cusolverDnDpotrf";
+    priv fn cpotrf(h: u64, fill: i32, n: i32, a: u64, lda: i32, work: u64, count: i32, info: u64) -> i32 = "cusolverDnCpotrf";
+    priv fn zpotrf(h: u64, fill: i32, n: i32, a: u64, lda: i32, work: u64, count: i32, info: u64) -> i32 = "cusolverDnZpotrf";
+    priv fn spotrs(h: u64, fill: i32, n: i32, nrhs: i32, a: u64, lda: i32, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnSpotrs";
+    priv fn dpotrs(h: u64, fill: i32, n: i32, nrhs: i32, a: u64, lda: i32, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnDpotrs";
+    priv fn cpotrs(h: u64, fill: i32, n: i32, nrhs: i32, a: u64, lda: i32, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnCpotrs";
+    priv fn zpotrs(h: u64, fill: i32, n: i32, nrhs: i32, a: u64, lda: i32, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnZpotrs";
+
+    priv fn ssyevd_size(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, mut count: i32) -> i32 = "cusolverDnSsyevd_bufferSize";
+    priv fn dsyevd_size(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, mut count: i32) -> i32 = "cusolverDnDsyevd_bufferSize";
+    priv fn cheevd_size(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, mut count: i32) -> i32 = "cusolverDnCheevd_bufferSize";
+    priv fn zheevd_size(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, mut count: i32) -> i32 = "cusolverDnZheevd_bufferSize";
+    priv fn ssyevd(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnSsyevd";
+    priv fn dsyevd(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnDsyevd";
+    priv fn cheevd(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnCheevd";
+    priv fn zheevd(h: u64, mode: i32, fill: i32, n: i32, a: u64, lda: i32, w: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnZheevd";
+
+    priv fn sgetrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnSgetrf_bufferSize";
+    priv fn dgetrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnDgetrf_bufferSize";
+    priv fn cgetrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnCgetrf_bufferSize";
+    priv fn zgetrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnZgetrf_bufferSize";
+    priv fn sgetrf(h: u64, m: i32, n: i32, a: u64, lda: i32, work: u64, ipiv: u64, info: u64) -> i32 = "cusolverDnSgetrf";
+    priv fn dgetrf(h: u64, m: i32, n: i32, a: u64, lda: i32, work: u64, ipiv: u64, info: u64) -> i32 = "cusolverDnDgetrf";
+    priv fn cgetrf(h: u64, m: i32, n: i32, a: u64, lda: i32, work: u64, ipiv: u64, info: u64) -> i32 = "cusolverDnCgetrf";
+    priv fn zgetrf(h: u64, m: i32, n: i32, a: u64, lda: i32, work: u64, ipiv: u64, info: u64) -> i32 = "cusolverDnZgetrf";
+    priv fn sgetrs(h: u64, op: i32, n: i32, nrhs: i32, a: u64, lda: i32, ipiv: u64, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnSgetrs";
+    priv fn dgetrs(h: u64, op: i32, n: i32, nrhs: i32, a: u64, lda: i32, ipiv: u64, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnDgetrs";
+    priv fn cgetrs(h: u64, op: i32, n: i32, nrhs: i32, a: u64, lda: i32, ipiv: u64, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnCgetrs";
+    priv fn zgetrs(h: u64, op: i32, n: i32, nrhs: i32, a: u64, lda: i32, ipiv: u64, b: u64, ldb: i32, info: u64) -> i32 = "cusolverDnZgetrs";
+
+    priv fn sgeqrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnSgeqrf_bufferSize";
+    priv fn dgeqrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnDgeqrf_bufferSize";
+    priv fn cgeqrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnCgeqrf_bufferSize";
+    priv fn zgeqrf_size(h: u64, m: i32, n: i32, a: u64, lda: i32, mut count: i32) -> i32 = "cusolverDnZgeqrf_bufferSize";
+    priv fn sgeqrf(h: u64, m: i32, n: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnSgeqrf";
+    priv fn dgeqrf(h: u64, m: i32, n: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnDgeqrf";
+    priv fn cgeqrf(h: u64, m: i32, n: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnCgeqrf";
+    priv fn zgeqrf(h: u64, m: i32, n: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnZgeqrf";
+
+    priv fn sorgqr_size(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, mut count: i32) -> i32 = "cusolverDnSorgqr_bufferSize";
+    priv fn dorgqr_size(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, mut count: i32) -> i32 = "cusolverDnDorgqr_bufferSize";
+    priv fn cungqr_size(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, mut count: i32) -> i32 = "cusolverDnCungqr_bufferSize";
+    priv fn zungqr_size(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, mut count: i32) -> i32 = "cusolverDnZungqr_bufferSize";
+    priv fn sorgqr(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnSorgqr";
+    priv fn dorgqr(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnDorgqr";
+    priv fn cungqr(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnCungqr";
+    priv fn zungqr(h: u64, m: i32, n: i32, k: i32, a: u64, lda: i32, tau: u64, work: u64, count: i32, info: u64) -> i32 = "cusolverDnZungqr";
+
+    priv fn sgesvd_size(h: u64, m: i32, n: i32, mut count: i32) -> i32 = "cusolverDnSgesvd_bufferSize";
+    priv fn dgesvd_size(h: u64, m: i32, n: i32, mut count: i32) -> i32 = "cusolverDnDgesvd_bufferSize";
+    priv fn cgesvd_size(h: u64, m: i32, n: i32, mut count: i32) -> i32 = "cusolverDnCgesvd_bufferSize";
+    priv fn zgesvd_size(h: u64, m: i32, n: i32, mut count: i32) -> i32 = "cusolverDnZgesvd_bufferSize";
+    priv fn sgesvd(h: u64, jobu: i8, jobvt: i8, m: i32, n: i32, a: u64, lda: i32, s: u64,
+        u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnSgesvd";
+    priv fn dgesvd(h: u64, jobu: i8, jobvt: i8, m: i32, n: i32, a: u64, lda: i32, s: u64,
+        u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnDgesvd";
+    priv fn cgesvd(h: u64, jobu: i8, jobvt: i8, m: i32, n: i32, a: u64, lda: i32, s: u64,
+        u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnCgesvd";
+    priv fn zgesvd(h: u64, jobu: i8, jobvt: i8, m: i32, n: i32, a: u64, lda: i32, s: u64,
+        u: u64, ldu: i32, vt: u64, ldvt: i32, work: u64, count: i32, rwork: u64, info: u64) -> i32 = "cusolverDnZgesvd";
 }
 
 @derive(Copy, Eq)
-pub enum Error { Status(i32), InvalidLayout, Workspace(u64), NotPositiveDefinite(i32), Info(i32) }
+pub enum Error {
+    Status(i32)
+    InvalidLayout
+    Workspace(u64)
+    NotPositiveDefinite(i32)
+    Singular(i32)
+    NoConvergence(i32)
+    Info(i32)
+}
 
-priv const LOWER: i32 = 0
-priv const SINGLE_SCALAR: u64 = 4
-priv const DOUBLE_SCALAR: u64 = 8
-priv const SINGLE_COMPLEX: u64 = 8
-priv const DOUBLE_COMPLEX: u64 = 16
+@derive(Copy, Eq)
+pub enum Op { Normal, Transpose, Adjoint }
 
 @derive(Copy)
-priv struct Handle { raw: u64 }
+pub struct Solver {
+    priv stream: view cuda.NativeStream
+    priv handle: u64
+}
+
+priv const LOWER: i32 = 0
+priv const INFO_BYTES: u64 = 4
 
 @derive(Copy)
 priv struct WorkArea {
     ptr: u64
     count: i32
+    aux_ptr: u64
     info: cuda.Buffer
     info_ptr: u64
 }
 
-priv fn is_single<T>() -> bool { std.mem.size_of<T>() == SINGLE_SCALAR }
+@derive(Copy)
+priv struct FactorScope {}
 
-priv fn scalar_bytes(single: bool) -> u64 {
-    if single { SINGLE_SCALAR } else { DOUBLE_SCALAR }
+priv fn elem_bytes(kind: cuda.Number) -> u64 {
+    match kind {
+        .Real32 => 4,
+        .Real64 => 8,
+        .Complex32 => 8,
+        .Complex64 => 16,
+    }
 }
 
-priv fn complex_bytes(single: bool) -> u64 {
-    if single { SINGLE_COMPLEX } else { DOUBLE_COMPLEX }
+priv fn real_bytes(kind: cuda.Number) -> u64 {
+    match kind {
+        .Real32 => 4,
+        .Real64 => 8,
+        .Complex32 => 4,
+        .Complex64 => 8,
+    }
+}
+
+priv fn op_code(op: Op) -> i32 {
+    match op {
+        .Normal => 0,
+        .Transpose => 1,
+        .Adjoint => 2,
+    }
 }
 
 priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Status(status) }
 }
 
-priv fn destroy(handle: Handle) needs { Library } fails { Error } {
-    if handle.raw != 0 { check(Library.destroy(handle.raw))? }
+priv fn destroy(handle: u64) needs { Library } fails { Error } {
+    if handle != 0 { check(Library.destroy(handle))? }
+}
+
+priv fn single_shape<R, S>(matrix: cuda.Matrix<R, S>) -> cuda.Shape fails { Error } {
+    let shape = matrix.shape()
+    if shape.count != 1 { fail .InvalidLayout }
+    shape
+}
+
+priv fn square_shape<R, S>(matrix: cuda.Matrix<R, S>) -> cuda.Shape fails { Error } {
+    let shape = single_shape(matrix)?
+    if shape.rows != shape.columns { fail .InvalidLayout }
+    shape
+}
+
+priv fn unit_vector<R, S>(vec: cuda.Vector<R, S>, expected: i32) fails { Error } {
+    if vec.increment() != 1 || vec.len() != expected { fail .InvalidLayout }
+}
+
+priv fn check_disjoint(buffers: [cuda.Buffer]) fails { Error } {
+    let n = buffers.len()
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            if cuda.overlaps(buffers[i], buffers[j]) { fail .InvalidLayout }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct WorkNeed {
+    count: i32
+    aux_bytes: u64 = 0
+    kind: cuda.Number
+}
+
+priv fn work_bytes(need: WorkNeed) -> u64 fails { Error } {
+    if need.count < 0 { fail .InvalidLayout }
+    need.count.to_u64() * elem_bytes(need.kind) + need.aux_bytes + INFO_BYTES
 }
 
 /// # Safety
-/// Use the address only within this stream scope and the supplied range.
+/// Use the returned device address only within total bytes on the stream and do not store it.
 /// # Errors
-/// The buffer is invalid, empty, or misaligned.
-priv fn pointer(stream: cuda.NativeStream, data: cuda.Buffer, align: u64) -> u64
+/// Fails with Workspace if the buffer is shorter than total bytes, or with a driver error if the buffer is invalid.
+priv fn workspace_base(stream: cuda.NativeStream, workspace: cuda.Buffer, total: u64) -> u64
     needs { std.Unsafe } fails { cuda.Error, Error } {
-    let ptr = stream.device(data, cuda.size(data))?
-    if ptr % align != 0 { fail .InvalidLayout }
-    ptr
+    try { stream.device(workspace, total)? }
+    catch { cuda.Error.Bounds => fail .Workspace(total), _ => ? }
 }
 
 /// # Safety
-/// Use the returned work and info addresses only within this stream scope.
+/// Use the work and status addresses only on the solver stream.
 /// # Errors
-/// Negative size, insufficient workspace, or an invalid or misaligned buffer stops setup.
-priv fn prepare_work(ctx: cuda.Context, workspace: cuda.Buffer, count: i32,
-    align: u64) -> WorkArea needs { std.Unsafe } fails { cuda.Error, Error } {
-    if count < 0 { fail .InvalidLayout }
-    // cuSOLVER reports work in complex elements and stores devInfo separately.
-    let bytes = count.to_u64() * align
-    let ptr = cuda.address(ctx, workspace)?
-    if cuda.size(workspace) < bytes + 4 { fail .Workspace(bytes + 4) }
+/// A negative work count or released, short, or misaligned storage prevents the call.
+priv fn prepare_work(solver: Solver, workspace: cuda.Buffer, need: WorkNeed) -> WorkArea
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let total = work_bytes(need)?
+    let ptr = workspace_base(solver.stream, workspace, total)?
+    let align = elem_bytes(need.kind)
     if ptr % align != 0 { fail .InvalidLayout }
-    let info = cuda.slice(workspace, bytes, 4)?
-    WorkArea { ptr, count, info, info_ptr: ptr + bytes }
+    let aux_ptr = if need.aux_bytes == 0 { 0u64 } else { ptr + need.count.to_u64() * align }
+    let offset = total - INFO_BYTES
+    let info = cuda.slice(workspace, offset, INFO_BYTES)?
+    WorkArea { ptr, count: need.count, aux_ptr, info, info_ptr: ptr + offset }
 }
 
 priv fn read_info(stream: cuda.NativeStream, info: cuda.Buffer) -> i32
@@ -99,17 +212,19 @@ priv fn read_info(stream: cuda.NativeStream, info: cuda.Buffer) -> i32
     std.bytes.load_i32_le(bytes, 0)
 }
 
+/// Reuse one cuSOLVER handle across dense operations on the target stream.
 /// # Safety
-/// Submit all cuSOLVER calls on the supplied stream and do not retain the handle.
+/// Keep all matrices, vectors, and workspaces exclusive to this stream until GPU work finishes.
+/// After an error, confirm completion before you reuse the buffers.
 /// # Errors
 /// Stream setup, handle creation, the callback, stream drain, or handle cleanup can fail.
-priv fn with_handle(target: cuda.Execution, body: (cuda.NativeStream, Handle) -> () fails E)
+pub fn with_solver(target: cuda.Execution, body: Solver -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let raw = 0u64
-    defer destroy(Handle { raw })?
+    let handle = 0u64
+    defer destroy(handle)?
     cuda.with_native_stream(target.ctx, target.queue) { stream =>
-        check(Library.create(mut raw))?
-        check(Library.stream(raw, stream.raw()))?
-        body(stream, Handle { raw })?
+        check(Library.create(mut handle))?
+        check(Library.stream(handle, stream.raw()))?
+        body(Solver { stream, handle })?
     }?
 }

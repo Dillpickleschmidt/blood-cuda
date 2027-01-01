@@ -1,0 +1,272 @@
+/// Verify real and complex f32/f64 QR factorization, explicit Q formation, and errors.
+namespace solver
+
+priv struct QrHost {
+    m: u64
+    n: u64
+    q: Vec<f64>
+    r: Vec<f64>
+    orig: Vec<f64>
+    tol: f64
+}
+
+priv struct QrTarget<R, S> {
+    mat: cuda.Matrix<R, S>
+    tau: cuda.Vector<R, S>
+    orig: Vec<f64>
+}
+
+priv fn qr_real_4x3() -> Vec<f64> {
+    [
+        1.0, 2.0, -1.0, 3.0,
+        2.0, -1.0, 4.0, 1.0,
+        -1.0, 3.0, 2.0, -2.0
+    ]
+}
+
+priv fn qr_complex_4x3() -> Vec<f64> {
+    [
+        1.0, 1.0, 2.0, -1.0, -1.0, 0.5, 3.0, 0.0,
+        2.0, -0.5, -1.0, 2.0, 4.0, 1.0, 0.5, -2.0,
+        -1.0, 2.0, 3.0, 1.0, 2.0, -1.5, -2.0, 1.0
+    ]
+}
+
+priv fn check_qr_recon_real(h: QrHost) needs { std.sys.Stdio } fails { Failure } {
+    let k = std.num.min(h.m, h.n)
+    for c in 0u64..h.n {
+        for r in 0u64..h.m {
+            let sum = 0.0
+            let limit = std.num.min(k, c + 1)
+            for j in 0u64..limit {
+                sum += h.q[j * h.m + r] * h.r[c * h.m + j]
+            }
+            expect(near(sum, h.orig[c * h.m + r], h.tol), "Real QR reconstruction failed at ($r, $c)")?
+        }
+    }
+}
+
+priv fn check_qr_recon_complex(h: QrHost) needs { std.sys.Stdio } fails { Failure } {
+    let k = std.num.min(h.m, h.n)
+    for c in 0u64..h.n {
+        for r in 0u64..h.m {
+            let re = 0.0
+            let im = 0.0
+            let limit = std.num.min(k, c + 1)
+            for j in 0u64..limit {
+                let qi = 2 * (j * h.m + r)
+                let ri = 2 * (c * h.m + j)
+                re += h.q[qi] * h.r[ri] - h.q[qi + 1] * h.r[ri + 1]
+                im += h.q[qi] * h.r[ri + 1] + h.q[qi + 1] * h.r[ri]
+            }
+            let ai = 2 * (c * h.m + r)
+            expect(near(re, h.orig[ai], h.tol) && near(im, h.orig[ai + 1], h.tol),
+                "Complex QR reconstruction failed at ($r, $c)")?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct QrBytes { qr: u64, form: u64 }
+
+/// # Safety
+/// Keep the target context current and the matrix and tau vector live on the stream.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if the QR workspace queries are under four bytes or disagree with the probe.
+priv fn query_qr<R, S>(target: cuda.Execution, mat: cuda.Matrix<R, S>, tau: cuda.Vector<R, S>) -> QrBytes
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let qr_need = 0u64
+    let q_need = 0u64
+    let probed = 0u64
+    let empty = cuda.slice(mat.raw(), 0, 0)?
+    cusolver.with_solver(target) { solver =>
+        qr_need = cusolver.qr_workspace(solver, mat)?
+        q_need = cusolver.form_q_workspace(solver, mat, tau)?
+        probed = try {
+            cusolver.qr(solver, mat, tau, empty)?
+            0u64
+        } catch { cusolver.Error.Workspace(req) => req, _ => ? }
+    }?
+    expect(qr_need >= 4 && qr_need == probed && q_need >= 4, "QR workspace query must match")?
+    QrBytes { qr: qr_need, form: q_need }
+}
+
+/// # Safety
+/// Keep the context current and the matrix and tau vector exclusive to the stream until completion.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if column padding, Q orthonormality, or QR reconstruction mismatches.
+priv fn run_qr_tall<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, job: QrTarget<R, S>)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let tol = if std.mem.size_of<R>() == 4 { 1e-5 } else { 1e-12 }
+    let stride = std.mem.size_of<S>() / std.mem.size_of<R>()
+    let m = job.mat.shape().rows.to_u64()
+    let n = job.mat.shape().columns.to_u64()
+    let lay = Layout { rows: m, cols: n, ld: job.mat.shape().leading.to_u64(), stride }
+    upload_as<R>(ctx, job.mat.raw(), pad_cols(job.orig, lay))?
+    cuda.sync(ctx)?
+    let QrBytes { qr: qr_need, form: q_need } = query_qr(cuda.on(ctx, queue), job.mat, job.tau)?
+    let work = cuda.allocate(mut ctx, std.num.max(qr_need, q_need))?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.qr(solver, job.mat, job.tau, cuda.slice(work, 0, qr_need)?)?
+    }?
+    let r_mat = unpad_cols(download_as<R>(ctx, job.mat.raw(), job.mat.scalars().len())?, lay)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.form_q(solver, job.mat, job.tau, cuda.slice(work, 0, q_need)?)?
+    }?
+    let q_mat = unpad_cols(download_as<R>(ctx, job.mat.raw(), job.mat.scalars().len())?, lay)?
+    if stride == 1 {
+        check_orthonormal_real(q_mat, lay, tol)?
+        check_qr_recon_real(QrHost { m, n, q: q_mat, r: r_mat, orig: job.orig.clone(), tol })?
+    } else {
+        check_orthonormal_complex(q_mat, lay, tol)?
+        check_qr_recon_complex(QrHost { m, n, q: q_mat, r: r_mat, orig: job.orig.clone(), tol })?
+    }
+    cuda.free(mut ctx, work)?
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the wide and full-Q operations.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if wide QR reconstruction or full Q orthonormality mismatches.
+priv fn check_qr_wide_and_full_q(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let orig: Vec<f64> = [1.0, 2.0, 3.0, -1.0, 0.5, 4.0, -2.0, 1.5]
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 16)?
+    let t_v = cuda.allocate_typed<f64>(mut ctx, 3)?
+    a_v.upload_f64(ctx, orig)?
+    cuda.sync(ctx)?
+    let wide = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 4 })?
+    let q2 = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2 })?
+    let tall = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 3 })?
+    let full = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 4 })?
+    let tau2 = cuda.real_vector(ctx, t_v, 2)?
+    let tau3 = cuda.real_vector(ctx, t_v, 3)?
+    let need = 0u64
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        need = std.num.max(cusolver.qr_workspace(solver, wide)?, cusolver.form_q_workspace(solver, q2, tau2)?)
+        need = std.num.max(need, cusolver.qr_workspace(solver, tall)?)
+        need = std.num.max(need, cusolver.form_q_workspace(solver, full, tau3)?)
+    }?
+    let work = cuda.allocate(mut ctx, need)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.qr(solver, wide, tau2, work)?
+    }?
+    let r_mat = download_as<f64>(ctx, a_v.raw(), 8)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.form_q(solver, q2, tau2, work)?
+    }?
+    let q_mat = download_as<f64>(ctx, q2.raw(), 4)?
+    check_orthonormal_real(q_mat, Layout { rows: 2, cols: 2, ld: 2, stride: 1 }, 1e-12)?
+    check_qr_recon_real(QrHost { m: 2, n: 4, q: q_mat, r: r_mat, orig, tol: 1e-12 })?
+    a_v.upload_f64(ctx, qr_real_4x3())?
+    cuda.sync(ctx)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.qr(solver, tall, tau3, work)?
+        cusolver.form_q(solver, full, tau3, work)?
+    }?
+    let q4 = download_as<f64>(ctx, full.raw(), 16)?
+    check_orthonormal_real(q4, Layout { rows: 4, cols: 4, ld: 4, stride: 1 }, 1e-12)?
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, t_v.raw())?
+    cuda.free(mut ctx, a_v.raw())?
+}
+
+/// # Safety
+/// Keep the matrix, tau vector, and workspace exclusive to the solver stream.
+/// # Errors
+/// Fails if qr returns a driver or solver error other than InvalidLayout.
+priv fn qr_invalid<R, S>(solver: cusolver.Solver, mat: cuda.Matrix<R, S>,
+    tau: cuda.Vector<R, S>, work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.qr(solver, mat, tau, work)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the matrix, tau vector, and workspace exclusive to the solver stream.
+/// # Errors
+/// Fails if form_q returns a driver or solver error other than InvalidLayout.
+priv fn form_q_invalid<R, S>(solver: cusolver.Solver, mat: cuda.Matrix<R, S>,
+    tau: cuda.Vector<R, S>, work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.form_q(solver, mat, tau, work)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open during all negative QR allocations and calls.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if any invalid qr or form_q call succeeds.
+priv fn check_qr_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f32>(mut ctx, 24)?
+    let t_v = cuda.allocate_typed<f32>(mut ctx, 8)?
+    let tall = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
+    let wide = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 3 })?
+    let batch = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
+    let tau2 = cuda.real_vector(ctx, t_v, 2)?
+    let tau3 = cuda.real_vector(ctx, t_v, 3)?
+    let tau_s = cuda.real_vector(ctx, t_v, 2, 2)?
+    let QrBytes { qr: qn, form: fn_ } = query_qr(cuda.on(ctx, queue), tall, tau2)?
+    let need = std.num.max(qn, fn_)
+    let scratch = cuda.allocate(mut ctx, need + 4)?
+    let work = cuda.slice(scratch, 0, need)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        expect(qr_invalid(solver, batch, tau2, work)?, "Batched must fail qr")?
+        expect(qr_invalid(solver, tall, tau3, work)?, "Wrong tau len must fail qr")?
+        expect(qr_invalid(solver, tall, tau_s, work)?, "Strided tau must fail qr")?
+        expect(qr_invalid(solver, tall, tau2, tall.raw())?, "Overlap must fail qr")?
+        expect(form_q_invalid(solver, wide, tau2, work)?, "Wide matrix must fail form_q")?
+        expect(form_q_invalid(solver, tall, tau3, work)?, "tau.len > cols must fail form_q")?
+        expect(form_q_invalid(solver, batch, tau2, work)?, "Batched must fail form_q")?
+        expect(form_q_invalid(solver, tall, tau2, cuda.slice(scratch, 2, need)?)?,
+            "Misaligned workspace must fail form_q")?
+    }?
+    cuda.free(mut ctx, scratch)?
+    cuda.free(mut ctx, t_v.raw())?
+    cuda.free(mut ctx, a_v.raw())?
+}
+
+/// # Safety
+/// Keep the context current and the stream open for the full QR test suite.
+/// # Errors
+/// Fails if any tall, wide, full-Q, or negative QR check returns an error.
+priv fn check_qr_suite(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let sh = cuda.Shape { rows: 4, columns: 3, leading: 6 }
+    let r32 = cuda.allocate_typed<f32>(mut ctx, 18)?
+    let rt32 = cuda.allocate_typed<f32>(mut ctx, 3)?
+    run_qr_tall(mut ctx, queue, QrTarget {
+        mat: cuda.real_matrix(ctx, r32, sh)?, tau: cuda.real_vector(ctx, rt32, 3)?, orig: qr_real_4x3()
+    })?
+    cuda.free(mut ctx, rt32.raw())?
+    cuda.free(mut ctx, r32.raw())?
+    let r64 = cuda.allocate_typed<f64>(mut ctx, 18)?
+    let rt64 = cuda.allocate_typed<f64>(mut ctx, 3)?
+    run_qr_tall(mut ctx, queue, QrTarget {
+        mat: cuda.real_matrix(ctx, r64, sh)?, tau: cuda.real_vector(ctx, rt64, 3)?, orig: qr_real_4x3()
+    })?
+    cuda.free(mut ctx, rt64.raw())?
+    cuda.free(mut ctx, r64.raw())?
+    let c32 = cuda.allocate_typed<f32>(mut ctx, 36)?
+    let ct32 = cuda.allocate_typed<f32>(mut ctx, 6)?
+    run_qr_tall(mut ctx, queue, QrTarget {
+        mat: cuda.complex_matrix(ctx, c32, sh)?, tau: cuda.complex_vector(ctx, ct32, 3)?, orig: qr_complex_4x3()
+    })?
+    cuda.free(mut ctx, ct32.raw())?
+    cuda.free(mut ctx, c32.raw())?
+    let c64 = cuda.allocate_typed<f64>(mut ctx, 36)?
+    let ct64 = cuda.allocate_typed<f64>(mut ctx, 6)?
+    run_qr_tall(mut ctx, queue, QrTarget {
+        mat: cuda.complex_matrix(ctx, c64, sh)?, tau: cuda.complex_vector(ctx, ct64, 3)?, orig: qr_complex_4x3()
+    })?
+    cuda.free(mut ctx, ct64.raw())?
+    cuda.free(mut ctx, c64.raw())?
+    check_qr_wide_and_full_q(mut ctx, queue)?
+    check_qr_errors(mut ctx, queue)?
+}

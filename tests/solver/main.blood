@@ -1,8 +1,16 @@
-/// Check complex Cholesky solves and Hermitian eigensystems on nonblocking streams.
+/// Run GPU tests for typed cuSOLVER operations across f32 and f64 real and complex data.
 namespace solver
 
 @derive(Copy)
 priv enum Failure { Mismatch, Aborted }
+
+@derive(Copy)
+priv struct Layout {
+    rows: u64
+    cols: u64
+    ld: u64
+    stride: u64
+}
 
 priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
     if !ok {
@@ -11,143 +19,263 @@ priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure }
     }
 }
 
-priv const N: u64 = 127
-
-// Only the lower triangle is input. The first subdiagonal is 1 + i.
-priv fn coefficients() -> Vec<f64> {
-    let a: Vec<f64> = Vec.filled(2 * N * N, 0.0)
-    for i in 0u64..N {
-        let at = 2 * i * (N + 1)
-        a[at] = 4.0
-        if i + 1 < N {
-            a[at + 2] = 1.0
-            a[at + 3] = 1.0
-        }
-    }
-    move a
+priv fn near(actual: f64, expected: f64, tol: f64) -> bool {
+    (actual - expected).abs() < tol
 }
 
-// Multiply the tridiagonal matrix by x[row] = row + 1 + c*i.
-priv fn right_hand_sides() -> Vec<f64> {
-    let rhs: Vec<f64> = Vec.filled(6 * N, 0.0)
-    for col in 0u64..3u64 {
-        let c = col.to_f64() - 0.5
-        for row in 0u64..N {
-            let at = 2 * (col * N + row)
-            let x = row.to_f64() + 1.0
-            if row == 0 {
-                rhs[at] = 6.0 + c
-                rhs[at + 1] = 5.0 * c - 2.0
-            } else if row == N - 1 {
-                rhs[at] = 5.0 * x - 1.0 - c
-                rhs[at + 1] = 5.0 * c + x - 1.0
-            } else {
-                rhs[at] = 6.0 * x
-                rhs[at + 1] = 6.0 * c - 2.0
+priv fn check_close(actual: [f64], expected: [f64], tol: f64, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(actual.len() == expected.len(), "$label length mismatch")?
+    for i in 0u64..actual.len() {
+        expect(near(actual[i], expected[i], tol), "$label mismatch at $i")?
+    }
+}
+
+priv fn to_f32_vec(src: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].to_f32()) }
+    move out
+}
+
+priv fn to_f64_vec(src: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].to_f64()) }
+    move out
+}
+
+priv fn upload_as<R>(ctx: cuda.Context, dst: cuda.Buffer, src: [f64])
+    needs { cuda.Driver } fails { cuda.Error } {
+    if std.mem.size_of<R>() == 4 {
+        cuda.upload_f32(ctx, dst, 0, to_f32_vec(src))?
+    } else {
+        cuda.upload_f64(ctx, dst, 0, src)?
+    }
+}
+
+priv fn download_as<R>(ctx: cuda.Context, src: cuda.Buffer, len: u64) -> Vec<f64>
+    needs { cuda.Driver } fails { cuda.Error } {
+    if std.mem.size_of<R>() == 4 {
+        let raw: Vec<f32> = Vec.filled(len, 0.0)
+        let dst = raw.view_of_mut()
+        cuda.download_f32(ctx, src, 0, mut dst)?
+        to_f64_vec(raw)
+    } else {
+        let raw: Vec<f64> = Vec.filled(len, 0.0)
+        let dst = raw.view_of_mut()
+        cuda.download_f64(ctx, src, 0, mut dst)?
+        move raw
+    }
+}
+
+priv fn download_i32(ctx: cuda.Context, src: cuda.DeviceView<i32>) -> Vec<i32>
+    needs { cuda.Driver } fails { cuda.Error } {
+    let n = src.len()
+    let raw: Vec<u8> = Vec.filled(n * 4, 0)
+    let dst = raw.view_of_mut()
+    cuda.download(ctx, src.raw(), 0, mut dst)?
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(std.bytes.load_i32_le(raw.view_of(), i * 4)) }
+    move out
+}
+
+priv fn pad_cols(src: [f64], lay: Layout) -> Vec<f64> {
+    let span = lay.ld * (lay.cols - 1) + lay.rows
+    let out: Vec<f64> = Vec.filled(span * lay.stride, 777.0)
+    for c in 0u64..lay.cols {
+        for r in 0u64..lay.rows {
+            for p in 0u64..lay.stride {
+                out[(c * lay.ld + r) * lay.stride + p] = src[(c * lay.rows + r) * lay.stride + p]
             }
         }
     }
-    move rhs
+    move out
 }
 
-priv fn rejected(target: cuda.Execution, input: cusolver.Matrix, work: cuda.Buffer,
-    expected: cusolver.Error) -> bool needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
-    fails { cuda.Error, cusolver.Error, Failure } {
-    try {
-        cusolver.with_cholesky(target, input, work) { _ =>
-            expect(false, "An invalid matrix or layout must not expose a factor")?
-        }?
-        false
-    } catch {
-        cusolver.Error.InvalidLayout => expected is .InvalidLayout,
-        cusolver.Error.NotPositiveDefinite(pivot) => expected == cusolver.Error.NotPositiveDefinite(pivot),
-        _ => ?
-    }
-}
-
-priv fn invalid_rhs(factor: cusolver.Factor, data: cuda.Buffer, columns: i32) -> bool
-    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
-    try {
-        cusolver.solve(factor, data, columns)?
-        false
-    } catch { cusolver.Error.InvalidLayout => true, _ => ? }
-}
-
-priv fn check_rhs(factor: cusolver.Factor, matrix: cuda.Buffer, work: cuda.Buffer, last: cuda.Buffer)
-    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
-    fails { cuda.Error, cusolver.Error, Failure } {
-    let short = try {
-        cusolver.solve(factor, last, 2)?
-        false
-    } catch { cuda.Error.Bounds => true, _ => ? }
-    expect(short, "Two columns need more than one column of storage")?
-    expect(invalid_rhs(factor, last, 0)?, "A solve needs at least one column")?
-    expect(invalid_rhs(factor, matrix, 1)?, "A solve must not overwrite its factor")?
-    expect(invalid_rhs(factor, work, 1)?, "A solve must not overwrite its workspace")?
-}
-
-priv fn check_solve(mut ctx: cuda.Context, queue: cuda.Stream)
-    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
-    fails { cuda.Error, cusolver.Error, Failure } {
-    let matrix = cuda.allocate(mut ctx, 16 * N * N + 8)?
-    let rhs = cuda.allocate(mut ctx, 48 * N)?
-    let input = coefficients()
-    let result = right_hand_sides()
-    cuda.upload_f64(ctx, matrix, 0, input)?
-    cuda.upload_f64(ctx, rhs, 0, result)?
-    cuda.sync(ctx)?
-    let system = cusolver.Matrix { order: N.to_i32(), data: matrix }
-    let small = cuda.slice(matrix, 0, 0)?
-    let bytes = try {
-        cusolver.with_cholesky(cuda.on(ctx, queue), system, small) { _ =>
-            expect(false, "The workspace must include the device status word")?
-        }?
-        0u64
-    } catch { cusolver.Error.Workspace(required) => required, _ => ? }
-    let scratch = cuda.allocate(mut ctx, std.num.max(bytes, 16 * N))?
-    let work = cuda.slice(scratch, 0, bytes)?
-    cusolver.with_cholesky(cuda.on(ctx, queue), system, work) { factor =>
-        let last = cuda.slice(rhs, 32 * N, 16 * N)?
-        check_rhs(factor, matrix, scratch, last)?
-        cusolver.solve(factor, rhs, 2)?
-        cusolver.solve(factor, last, 1)?
-    }?
-    let dst = result.view_of_mut()
-    cuda.download_f64(ctx, rhs, 0, mut dst)?
-    for col in 0u64..3u64 {
-        for row in 0u64..N {
-            let at = 2 * (col * N + row)
-            expect((result[at] - row.to_f64() - 1.0).abs() < 1e-12 &&
-                (result[at + 1] - col.to_f64() + 0.5).abs() < 1e-12,
-                "The shared factor must recover the complex solution at row $row, column $col")?
+priv fn check_padding(src: [f64], lay: Layout) needs { std.sys.Stdio } fails { Failure } {
+    if lay.ld <= lay.rows || lay.cols <= 1 { return }
+    for c in 0u64..(lay.cols - 1) {
+        for r in lay.rows..lay.ld {
+            let at = (c * lay.ld + r) * lay.stride
+            expect(near(src[at], 777.0, 1e-6), "Leading-dimension padding corrupted at ($r, $c)")?
         }
     }
-    let shifted = cuda.slice(matrix, 8, 16 * N * N)?
-    expect(rejected(cuda.on(ctx, queue), cusolver.Matrix { order: N.to_i32(), data: shifted }, work, .InvalidLayout)?,
-        "An eight-byte shift must break complex double alignment")?
-    expect(rejected(cuda.on(ctx, queue), system, matrix, .InvalidLayout)?,
-        "The workspace must not overlap the matrix")?
-    expect(rejected(cuda.on(ctx, queue), cusolver.Matrix { order: 2147483647, data: matrix }, work, .InvalidLayout)?,
-        "The matrix byte count must not overflow")?
-    input[2 * (N + 1)] = 0.0
-    cuda.upload_f64(ctx, matrix, 0, input)?
-    cuda.sync(ctx)?
-    expect(rejected(cuda.on(ctx, queue), system, work, .NotPositiveDefinite(2))?,
-        "The second leading minor must fail at one-based pivot 2")?
-    cuda.free(mut ctx, scratch)?
-    cuda.free(mut ctx, rhs)?
-    cuda.free(mut ctx, matrix)?
 }
 
+priv fn unpad_cols(src: [f64], lay: Layout) -> Vec<f64> needs { std.sys.Stdio } fails { Failure } {
+    check_padding(src, lay)?
+    let out: Vec<f64> = Vec.with_capacity(lay.rows * lay.cols * lay.stride)
+    for c in 0u64..lay.cols {
+        for r in 0u64..lay.rows {
+            for p in 0u64..lay.stride {
+                out.push(src[(c * lay.ld + r) * lay.stride + p])
+            }
+        }
+    }
+    move out
+}
+
+priv fn real_col_dot(q: [f64], lay: Layout, i: u64, j: u64) -> f64 {
+    let dot = 0.0
+    for r in 0u64..lay.rows { dot += q[i * lay.rows + r] * q[j * lay.rows + r] }
+    dot
+}
+
+priv fn check_orthonormal_real(q: [f64], lay: Layout, tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    for i in 0u64..lay.cols {
+        for j in 0u64..lay.cols {
+            let want = if i == j { 1.0 } else { 0.0 }
+            expect(near(real_col_dot(q, lay, i, j), want, tol),
+                "Real orthonormality failed at ($i, $j)")?
+        }
+    }
+}
+
+priv fn complex_col_dot(q: [f64], lay: Layout, i: u64, j: u64) -> cuda.Complex<f64> {
+    let re = 0.0
+    let im = 0.0
+    for r in 0u64..lay.rows {
+        let a = 2 * (i * lay.rows + r)
+        let b = 2 * (j * lay.rows + r)
+        re += q[a] * q[b] + q[a + 1] * q[b + 1]
+        im += q[a] * q[b + 1] - q[a + 1] * q[b]
+    }
+    cuda.Complex<f64> { re, im }
+}
+
+priv fn check_orthonormal_complex(q: [f64], lay: Layout, tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    for i in 0u64..lay.cols {
+        for j in 0u64..lay.cols {
+            let cuda.Complex { re, im } = complex_col_dot(q, lay, i, j)
+            let want = if i == j { 1.0 } else { 0.0 }
+            expect(near(re, want, tol) && near(im, 0.0, tol),
+                "Complex orthonormality failed at ($i, $j)")?
+        }
+    }
+}
+
+priv fn check_nan_guard() needs { std.sys.Stdio } fails { Failure } {
+    let nan = 0.0 / 0.0
+    expect(!near(nan, 0.0, 1.0), "NaN must never pass tolerance check")?
+    expect(!near(1.0 / 0.0, 1.0, 1.0), "Infinity must never pass tolerance check")?
+}
+
+priv struct SharedSuite {
+    a: cuda.Matrix<f64, f64>
+    b: cuda.Matrix<f64, f64>
+    h: cuda.Matrix<f64, f64>
+    w: cuda.Vector<f64, f64>
+    m: cuda.Matrix<f64, f64>
+    rhs: cuda.Matrix<f64, f64>
+    q: cuda.Matrix<f64, f64>
+    tau: cuda.Vector<f64, f64>
+    s_in: cuda.Matrix<f64, f64>
+    svd: cusolver.Svd<f64, f64>
+}
+
+/// # Safety
+/// Keep the target context current and all suite buffers live on the stream during the queries.
+/// # Errors
+/// Fails if solver setup or any of the six workspace queries returns a CUDA or cuSOLVER error.
+priv fn shared_need(target: cuda.Execution, s: SharedSuite) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    let need = 0u64
+    let eig = cusolver.Eigen { values: s.w, mode: .Values }
+    cusolver.with_solver(target) { solver =>
+        need = std.num.max(need, cusolver.cholesky_workspace(solver, s.a)?)
+        need = std.num.max(need, cusolver.eigh_workspace(solver, s.h, eig)?)
+        need = std.num.max(need, cusolver.lu_workspace(solver, s.m)?)
+        need = std.num.max(need, cusolver.qr_workspace(solver, s.q)?)
+        need = std.num.max(need, cusolver.form_q_workspace(solver, s.q, s.tau)?)
+        need = std.num.max(need, cusolver.svd_workspace(solver, s.s_in)?)
+    }?
+    need
+}
+
+/// # Safety
+/// Keep the target context current and all suite buffers and workspace exclusive to the stream.
+/// # Errors
+/// Fails if solver setup or any of the six sequential dense operations returns a CUDA or cuSOLVER error.
+priv fn run_shared_ops(target: cuda.Execution, s: SharedSuite, work: cuda.Buffer)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    let eig = cusolver.Eigen { values: s.w, mode: .Values }
+    cusolver.with_solver(target) { solver =>
+        cusolver.with_cholesky(solver, s.a, work) { factor =>
+            cusolver.cholesky_solve(factor, s.b)?
+        }?
+        cusolver.eigh(solver, s.h, eig, work)?
+        cusolver.with_lu(solver, s.m, work) { factor =>
+            cusolver.lu_solve(factor, s.rhs)?
+        }?
+        cusolver.qr(solver, s.q, s.tau, work)?
+        cusolver.form_q(solver, s.q, s.tau, work)?
+        cusolver.svd(solver, s.s_in, s.svd, work)?
+    }?
+}
+
+/// # Safety
+/// Keep the context current and the stream open while running the shared-handle solver check.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if any shared-handle operation produces a mismatched output.
+priv fn check_shared_solver(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let pool = cuda.allocate_typed<f64>(mut ctx, 38)?
+    let sh2 = cuda.Shape { rows: 2, columns: 2 }
+    let sh21 = cuda.Shape { rows: 2, columns: 1 }
+    let s = SharedSuite {
+        a: cuda.real_matrix(ctx, pool.slice(0, 4)?, sh2)?,
+        b: cuda.real_matrix(ctx, pool.slice(4, 2)?, sh21)?,
+        h: cuda.real_matrix(ctx, pool.slice(6, 4)?, sh2)?,
+        w: cuda.real_vector(ctx, pool.slice(10, 2)?, 2)?,
+        m: cuda.real_matrix(ctx, pool.slice(12, 4)?, sh2)?,
+        rhs: cuda.real_matrix(ctx, pool.slice(16, 2)?, sh21)?,
+        q: cuda.real_matrix(ctx, pool.slice(18, 4)?, sh2)?,
+        tau: cuda.real_vector(ctx, pool.slice(22, 2)?, 2)?,
+        s_in: cuda.real_matrix(ctx, pool.slice(24, 4)?, sh2)?,
+        svd: cusolver.Svd {
+            values: cuda.real_vector(ctx, pool.slice(28, 2)?, 2)?,
+            u: cuda.real_matrix(ctx, pool.slice(30, 4)?, sh2)?,
+            vt: cuda.real_matrix(ctx, pool.slice(34, 4)?, sh2)?
+        }
+    }
+    s.a.scalars().upload_f64(ctx, [4.0, 2.0, 0.0, 5.0])?
+    s.b.scalars().upload_f64(ctx, [8.0, 12.0])?
+    s.h.scalars().upload_f64(ctx, [2.0, 1.0, 0.0, 2.0])?
+    s.m.scalars().upload_f64(ctx, [0.0, 1.0, 2.0, 3.0])?
+    s.rhs.scalars().upload_f64(ctx, [4.0, 7.0])?
+    s.q.scalars().upload_f64(ctx, [3.0, 4.0, 0.0, 5.0])?
+    s.s_in.scalars().upload_f64(ctx, [3.0, 0.0, 0.0, 2.0])?
+    cuda.sync(ctx)?
+    let work = cuda.allocate(mut ctx, shared_need(cuda.on(ctx, queue), s)?)?
+    run_shared_ops(cuda.on(ctx, queue), s, work)?
+    check_close(download_as<f64>(ctx, s.b.raw(), 2)?, [1.0, 2.0], 1e-12, "shared cholesky")?
+    check_close(download_as<f64>(ctx, s.w.raw(), 2)?, [1.0, 3.0], 1e-12, "shared eigh")?
+    check_close(download_as<f64>(ctx, s.rhs.raw(), 2)?, [1.0, 2.0], 1e-12, "shared lu")?
+    let lay2 = Layout { rows: 2, cols: 2, ld: 2, stride: 1 }
+    check_orthonormal_real(download_as<f64>(ctx, s.q.raw(), 4)?, lay2, 1e-12)?
+    check_close(download_as<f64>(ctx, s.svd.values.raw(), 2)?, [3.0, 2.0], 1e-12, "shared svd")?
+    cuda.free(mut ctx, work)?
+    cuda.free(mut ctx, pool.raw())?
+}
+
+/// # Errors
+/// Fails if NaN validation, device setup, stream creation, or any solver test suite fails.
 pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cusolver.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver, cusolver.Library } {
+            check_nan_guard()?
             let ctx = cuda.open(0)?
             defer { let _ = cuda.close(move ctx) }
-            let queue = cuda.stream(ctx)?
-            check_solve(mut ctx, queue)?
-            check_typed_cholesky(mut ctx)?
-            check_eigen(mut ctx)?
+            cuda.with_stream(mut ctx) { mut inner, queue =>
+                check_shared_solver(mut inner, queue)?
+                check_cholesky_suite(mut inner, queue)?
+                check_eigen_suite(mut inner, queue)?
+                check_lu_suite(mut inner, queue)?
+                check_qr_suite(mut inner, queue)?
+                check_svd_suite(mut inner, queue)?
+            }?
             std.sys.Stdio.eprintln("GPU cuSOLVER checks passed")
         }
     }

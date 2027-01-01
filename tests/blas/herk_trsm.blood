@@ -1,4 +1,4 @@
-/// Verify complex lower HERK scaling/accumulation and left lower non-unit TRSM solves.
+/// Verify HERK, SYRK, and TRSM across real and complex precisions, triangles, sides, and scaling.
 namespace blas
 
 priv fn herk_sentinel() -> Vec<f64> {
@@ -37,38 +37,133 @@ priv fn data_b_adj() -> Vec<f64> {
     [-4.0, -11.0, 5.0, -4.0, 7.0, -4.0, 14.0, 4.0, 6.0, 0.0, 1.0, 3.0]
 }
 
-priv fn check_herk<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if lower or upper HERK updates or untouched sentinels diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_herk<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let a32 = upload<T>(mut ctx, data_a32(), 3, 2)?
-    let a23 = upload<T>(mut ctx, data_a23(), 2, 3)?
-    let c = upload<T>(mut ctx, herk_sentinel(), 3, 3)?
+    let a32 = upload_complex<T>(mut ctx, data_a32(), cuda.Shape { rows: 3, columns: 2 })?
+    let a23 = upload_complex<T>(mut ctx, data_a23(), cuda.Shape { rows: 2, columns: 3 })?
+    let c = upload_complex<T>(mut ctx, herk_sentinel(), cuda.Shape { rows: 3, columns: 3 })?
+    let asc = upload_complex<T>(mut ctx, [1.0, 1.0, -1.0, 2.0, 2.0, -1.0, 1.0, 3.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let cu = upload_complex<T>(mut ctx,
+        [4.0, 0.0, 99.0, 77.0, 61.0, 62.0, 1.0, -2.0, 6.0, 0.0, 63.0, 64.0],
+        cuda.Shape { rows: 2, columns: 2, leading: 3 })?
     cuda.sync(ctx)?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-        cublas.herk(blas, cublas.Operand { matrix: a32.matrix },
-            cublas.Scale { alpha: 2.0, beta: 0.0 }, c.matrix)?
+        cublas.herk(blas, cublas.Operand { matrix: a32.matrix }, c.matrix,
+            cublas.Rank { alpha: r<T>(2.0), beta: r<T>(0.0) })?
     }?
-    check_matrix(ctx, c.matrix, expected_herk1(), "herk $tag normal")?
+    check_raw<T>(ctx, c.root, expected_herk1(), "herk $tag normal")?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-        cublas.herk(blas, cublas.Operand { matrix: a23.matrix, op: .Adjoint },
-            cublas.Scale { alpha: -0.5, beta: 1.5 }, c.matrix)?
+        cublas.herk(blas, cublas.Operand { matrix: a23.matrix, op: .Adjoint }, c.matrix,
+            cublas.Rank { alpha: r<T>(-0.5), beta: r<T>(1.5) })?
+        cublas.herk(blas, cublas.Operand { matrix: asc.matrix }, cu.matrix,
+            cublas.Rank { alpha: r<T>(1.5), beta: r<T>(-0.5), fill: .Upper })?
     }?
-    check_matrix(ctx, c.matrix, expected_herk2(), "herk $tag adjoint accumulate")?
-    free_all(mut ctx, [a32.root, a23.root, c.root])?
+    check_raw<T>(ctx, c.root, expected_herk2(), "herk $tag adjoint accumulate")?
+    check_raw<T>(ctx, cu.root,
+        [8.5, 0.0, 99.0, 77.0, 61.0, 62.0, -0.5, -14.0, 19.5, 0.0, 63.0, 64.0],
+        "herk $tag upper ld")?
+    free_all(mut ctx, [a32.root, a23.root, c.root, asc.root, cu.root])?
 }
 
-priv fn check_trsm<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if real or complex SYRK updates or untouched sentinels diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_syrk<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let l = upload<T>(mut ctx, data_lower(), 3, 3)?
-    let bn = upload<T>(mut ctx, data_b_norm(), 3, 2)?
-    let ba = upload<T>(mut ctx, data_b_adj(), 3, 2)?
+    let ar = upload_real<T>(mut ctx, [1.0, 3.0, -1.0, -2.0, 1.0, 2.0],
+        cuda.Shape { rows: 3, columns: 2 })?
+    let cr_low = upload_real<T>(mut ctx, [2.0, 2.0, 2.0, 91.0, 2.0, 2.0, 92.0, 93.0, 2.0],
+        cuda.Shape { rows: 3, columns: 3 })?
+    let cr_up = upload_real<T>(mut ctx, [4.0, 94.0, 4.0, 4.0], cuda.Shape { rows: 2, columns: 2 })?
+    let ac = upload_complex<T>(mut ctx, [1.0, 1.0, -1.0, 2.0, 2.0, -1.0, 1.0, 3.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let cc_low = upload_complex<T>(mut ctx, [1.0, 2.0, 4.0, 5.0, 95.0, 96.0, -2.0, 1.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let cc_up = upload_complex<T>(mut ctx, [0.0, 0.0, 97.0, 98.0, 0.0, 0.0, 0.0, 0.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.syrk(blas, cublas.Operand { matrix: ar.matrix }, cr_low.matrix,
+            cublas.Rank { alpha: r<T>(2.0), beta: r<T>(0.5) })?
+        cublas.syrk(blas, cublas.Operand { matrix: ar.matrix, op: .Adjoint }, cr_up.matrix,
+            cublas.Rank { alpha: r<T>(-1.0), beta: r<T>(1.5), fill: .Upper })?
+        cublas.syrk(blas, cublas.Operand { matrix: ac.matrix }, cc_low.matrix,
+            cublas.Rank { alpha: z<T>(1.0, -1.0), beta: z<T>(0.5, 0.5) })?
+        cublas.syrk(blas, cublas.Operand { matrix: ac.matrix, op: .Transpose }, cc_up.matrix,
+            cublas.Rank { alpha: z<T>(2.0, 1.0), beta: z<T>(0.0, 0.0), fill: .Upper })?
+    }?
+    check_raw<T>(ctx, cr_low.root, [11.0, 3.0, -9.0, 91.0, 21.0, -1.0, 92.0, 93.0, 11.0],
+        "syrk $tag real lower")?
+    check_raw<T>(ctx, cr_up.root, [-5.0, 94.0, 7.0, -3.0], "syrk $tag real upper")?
+    check_raw<T>(ctx, cc_low.root, [0.5, -3.5, 7.5, 8.5, 95.0, 96.0, -10.5, 12.5],
+        "syrk $tag complex lower")?
+    check_raw<T>(ctx, cc_up.root, [-4.0, -7.0, 97.0, 98.0, -8.0, -4.0, -12.0, -1.0],
+        "syrk $tag complex upper T")?
+    free_all(mut ctx, [ar.root, cr_low.root, cr_up.root, ac.root, cc_low.root, cc_up.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if left, right, upper, unit-diagonal, or padded TRSM solves diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_trsm_variants<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let lr = upload_real<T>(mut ctx, [2.0, 1.0, -1.0, 50.0, 4.0, 2.0, -30.0, 60.0, 5.0],
+        cuda.Shape { rows: 3, columns: 3 })?
+    let blr = upload_real<T>(mut ctx, [-10.0, -12.0, 10.0, 71.0, 14.0, -52.0, -50.0, 72.0],
+        cuda.Shape { rows: 3, columns: 2, leading: 4 })?
+    let ur = upload_real<T>(mut ctx, [99.0, 50.0, 2.0, 88.0], cuda.Shape { rows: 2, columns: 2 })?
+    let bur = upload_real<T>(mut ctx, [0.5, 1.0, -0.5, -0.5, 4.0, 1.5],
+        cuda.Shape { rows: 3, columns: 2 })?
+    let uc = upload_complex<T>(mut ctx, [99.0, -88.0, 77.0, 66.0, 1.0, 2.0, -55.0, 44.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let buc = upload_complex<T>(mut ctx, [-0.6, -2.8, -1.4, 1.8, 0.8, -0.6, -0.6, -0.8],
+        cuda.Shape { rows: 2, columns: 2 })?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.trsm(blas, cublas.Operand { matrix: lr.matrix, op: .Transpose }, blr.matrix,
+            cublas.Trsm { alpha: r<T>(-0.5) })?
+        cublas.trsm(blas, cublas.Operand { matrix: ur.matrix }, bur.matrix,
+            cublas.Trsm { alpha: r<T>(2.0), side: .Right, fill: .Upper, diag: .Unit })?
+        cublas.trsm(blas, cublas.Operand { matrix: uc.matrix, op: .Adjoint }, buc.matrix,
+            cublas.Trsm { alpha: z<T>(1.0, 2.0), side: .Right, fill: .Upper, diag: .Unit })?
+    }?
+    check_raw<T>(ctx, blr.root, [1.0, 2.0, -1.0, 71.0, -3.0, 4.0, 5.0, 72.0],
+        "trsm $tag real left lower T ld")?
+    check_raw<T>(ctx, bur.root, [1.0, 2.0, -1.0, -3.0, 4.0, 5.0],
+        "trsm $tag real right upper unit")?
+    check_raw<T>(ctx, buc.root, [1.0, -1.0, -2.0, 3.0, 2.0, 1.0, 1.0, -2.0],
+        "trsm $tag complex right upper unit H")?
+    free_all(mut ctx, [lr.root, blr.root, ur.root, bur.root, uc.root, buc.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if normal, adjoint, or variant TRSM solves diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_trsm<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let l = upload_complex<T>(mut ctx, data_lower(), cuda.Shape { rows: 3, columns: 3 })?
+    let bn = upload_complex<T>(mut ctx, data_b_norm(), cuda.Shape { rows: 3, columns: 2 })?
+    let ba = upload_complex<T>(mut ctx, data_b_adj(), cuda.Shape { rows: 3, columns: 2 })?
     cuda.sync(ctx)?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
         cublas.trsm(blas, cublas.Operand { matrix: l.matrix }, bn.matrix)?
         cublas.trsm(blas, cublas.Operand { matrix: l.matrix, op: .Adjoint }, ba.matrix)?
     }?
-    check_matrix(ctx, bn.matrix, expected_x(), "trsm $tag normal")?
-    check_matrix(ctx, ba.matrix, expected_x(), "trsm $tag adjoint")?
+    check_raw<T>(ctx, bn.root, expected_x(), "trsm $tag normal")?
+    check_raw<T>(ctx, ba.root, expected_x(), "trsm $tag adjoint")?
     free_all(mut ctx, [l.root, bn.root, ba.root])?
+    check_trsm_variants<T>(mut ctx, queue, tag)?
 }
