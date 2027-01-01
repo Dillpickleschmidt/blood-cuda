@@ -7,6 +7,8 @@ Compare direct calls and graph replay in Blood ([matrix steps](compute.blood) an
 - [Independent FFTs](#independent-ffts) compare batching and one or two streams.
 - [One request with transfers](#one-request-with-transfers) measures the time until the host has the result.
 
+See the [FFT kernel comparison](cufftdx/README.md) for cuFFTDx, cuFFT plans, and store callbacks.
+
 ## Blood, Rust, and CUDA C++
 
 Each mark compares Blood with Rust or CUDA C++ for the same workload, GPU, and mode.

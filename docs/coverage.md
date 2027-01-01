@@ -4,29 +4,30 @@
 
 Select a Blood package to see its operations. ❌ means this repository has no binding for that API.
 
-| NVIDIA API                                                             | Blood package              | Purpose                                                 |
-| ---------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------- |
-| [CUDA Driver](https://docs.nvidia.com/cuda/cuda-driver-api/index.html) | ✅ [`cuda`](#cuda-driver)  | Devices, memory, kernels, streams, events, and graphs   |
-| [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html)                 | ✅ [`nvrtc`](#nvrtc)       | Compile CUDA C++ at runtime                             |
-| [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)       | Fourier transforms                                      |
-| [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)     | Matrix and vector operations                            |
-| [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver) | Dense matrix factorizations and solves                  |
-| CUDA Runtime (`cudart`)                                                | ❌                         | Runtime calls such as `cudaMalloc`                      |
-| nvJitLink                                                              | ❌                         | Link device code at runtime                             |
-| nvFatbin                                                               | ❌                         | Build fatbins at runtime                                |
-| NVBLAS                                                                 | ❌                         | Run CPU BLAS calls on the GPU                           |
-| cuRAND                                                                 | ❌                         | Random number generation                                |
-| cuBLASLt                                                               | ❌                         | Matrix multiplication with custom layouts and epilogues |
-| cuSPARSE                                                               | ❌                         | Sparse matrix operations                                |
-| cuSPARSELt                                                             | ❌                         | Structured sparse matrix multiplication                 |
-| cuDSS                                                                  | ❌                         | Sparse direct solves                                    |
-| cuTENSOR                                                               | ❌                         | Tensor contractions and reductions                      |
-| NCCL                                                                   | ❌                         | Communication between GPUs                              |
-| cuDNN                                                                  | ❌                         | Neural network operations                               |
-| NPP                                                                    | ❌                         | Image and signal processing                             |
-| nvJPEG                                                                 | ❌                         | JPEG encoding and decoding                              |
-| cuFile                                                                 | ❌                         | Direct transfers between storage and GPU memory         |
-| CUPTI                                                                  | ❌                         | Profiling and tracing                                   |
+| NVIDIA API                                                             | Blood package                | Purpose                                                 |
+| ---------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------- |
+| [CUDA Driver](https://docs.nvidia.com/cuda/cuda-driver-api/index.html) | ✅ [`cuda`](#cuda-driver)    | Devices, memory, kernels, streams, events, and graphs   |
+| [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html)                 | ✅ [`nvrtc`](#nvrtc)         | Compile CUDA C++ at runtime                             |
+| [nvJitLink](https://docs.nvidia.com/cuda/nvjitlink/index.html)         | ✅ [`nvjitlink`](#nvjitlink) | Link LTO IR at runtime                                  |
+| [cuFFTDx](https://docs.nvidia.com/cuda/libmathdx/cufftdx.html)         | 🟡 [`cufftdx`](#cufftdx)     | Generate an FFT device function for a caller kernel     |
+| [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)         | Fourier transforms                                      |
+| [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)       | Matrix and vector operations                            |
+| [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)   | Dense matrix factorizations and solves                  |
+| CUDA Runtime (`cudart`)                                                | ❌                           | Runtime calls such as `cudaMalloc`                      |
+| nvFatbin                                                               | ❌                           | Build fatbins at runtime                                |
+| NVBLAS                                                                 | ❌                           | Run CPU BLAS calls on the GPU                           |
+| cuRAND                                                                 | ❌                           | Random number generation                                |
+| cuBLASLt                                                               | ❌                           | Matrix multiplication with custom layouts and epilogues |
+| cuSPARSE                                                               | ❌                           | Sparse matrix operations                                |
+| cuSPARSELt                                                             | ❌                           | Structured sparse matrix multiplication                 |
+| cuDSS                                                                  | ❌                           | Sparse direct solves                                    |
+| cuTENSOR                                                               | ❌                           | Tensor contractions and reductions                      |
+| NCCL                                                                   | ❌                           | Communication between GPUs                              |
+| cuDNN                                                                  | ❌                           | Neural network operations                               |
+| NPP                                                                    | ❌                           | Image and signal processing                             |
+| nvJPEG                                                                 | ❌                           | JPEG encoding and decoding                              |
+| cuFile                                                                 | ❌                           | Direct transfers between storage and GPU memory         |
+| CUPTI                                                                  | ❌                           | Profiling and tracing                                   |
 
 ## Operation coverage
 
@@ -47,7 +48,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | Unified memory and custom memory pools                                     |   ❌    |                                                                   |
 | Peer access and copies between GPUs                                        |   ❌    |                                                                   |
 | CUDA memory and event sharing between processes                            |   ❌    |                                                                   |
-| [Kernel modules](usage.md#load-ptx-and-choose-an-argument-format)          |   ✅    | PTX and version 1 fatbins                                         |
+| [Kernel modules](usage.md#load-ptx-and-choose-an-argument-format)          |   ✅    | PTX, CUDA CUBINs, and version 1 fatbins                           |
 | [Kernel launches](usage.md#launch-a-kernel-in-blood)                       |   ✅    | 1D, 2D, or 3D grids and blocks with dynamic shared memory         |
 | [Kernel arguments](usage.md#check-a-kernel-layout)                         |   ✅    | Raw bytes or checked layouts for buffers, `u32`, `u64`, and `f32` |
 | Module globals                                                             |   🟡    | Write a complete global as `u64` words.                           |
@@ -65,9 +66,21 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [Compile CUDA C++ to PTX](usage.md#compile-cuda-c-with-nvrtc) |   ✅    |
 | Compiler options and in-memory headers                        |   ✅    |
 | Compiler version, logs, and error descriptions                |   ✅    |
-| CUBIN and LTO IR output                                       |   ❌    |
+| [Compile CUDA C++ to LTO IR](usage.md#link-device-code)       |   ✅    |
+| CUBIN output                                                  |   ❌    |
 | Name expressions and lookup of lowered names                  |   ❌    |
 | Query the architectures that NVRTC supports                   |   ❌    |
+
+### nvJitLink
+
+[Link named LTO IR inputs](usage.md#link-device-code) to a CUBIN or PTX image.
+The package exposes the linker version, options, and logs. It accepts only LTO IR inputs.
+
+### cuFFTDx
+
+[Generate a device function](cufftdx.md) for a 1D block complex FFT in FP32 or FP64.
+Select forward or inverse direction. Query the block dimensions, thread storage, shared memory, and symbol.
+Only the native register API with a regular thread layout is available.
 
 ### cuFFT
 

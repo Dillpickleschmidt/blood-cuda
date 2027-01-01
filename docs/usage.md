@@ -104,6 +104,35 @@ let twice = cuda.kernel(ctx, module, c"double_values")?
 The [NVRTC test](../tests/nvrtc/main.blood) selects the GPU architecture and supplies a header in memory.
 Read warnings from `compiled.log`. On failure, `nvrtc.Error.Compile` includes the status and compiler log.
 
+### Link device code
+
+Add [pkg/nvjitlink](../pkg/nvjitlink) and provide `nvjitlink.Library`.
+Use the same CUDA major version for all LTO IR inputs. Use a [linker](https://docs.nvidia.com/cuda/nvjitlink/index.html)
+at least as new as the compilers. Select the target device before compilation.
+
+```blood
+let target = cuda.device_info(0)?.compute_capability
+let options = ["-arch=compute_${target.major}${target.minor}"]
+let caller = nvrtc.compile_lto(source, "caller.cu", options)?
+let function = nvrtc.compile_lto(device_source, "device.cu", options)?
+let inputs = [
+    nvjitlink.Input { name: "caller", ir: caller.ir },
+    nvjitlink.Input { name: "device", ir: function.ir }
+]
+let image = nvjitlink.link(target, inputs)?
+let module = image.load(ctx)?
+```
+
+`compile_lto` adds `-dlto`. The linker borrows the inputs and returns an owned CUBIN.
+Pass `.Ptx` as the third argument to get PTX. Read `image.log` for messages.
+On failure, `nvjitlink.Error.Link` contains the status and the available error log.
+The linker can leave external calls in PTX. The driver rejects unresolved calls when it loads the image.
+
+`Image.load` and `cuda.load_cubin` require `std.Unsafe`. Load only trusted images.
+For a saved CUBIN, call `cuda.load_cubin(ctx, bytes)`.
+It checks the CUDA ELF header, and the driver takes no length. Supply the complete file.
+See the [link test](../tests/nvjitlink/main.blood) and the [cuFFTDx guide](cufftdx.md).
+
 ## Launch a kernel in Blood
 
 For the [parity example](../examples/parity/main.blood)'s `double_values` entry, you can replace the manual argument
