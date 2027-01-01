@@ -317,8 +317,10 @@ sh tests/toolkit.sh blas
 sh tests/toolkit.sh solver
 sh tests/toolkit.sh joint
 sh tests/toolkit.sh rtc
+sh tests/toolkit.sh jit
 ```
 
+The `jit` suite links and runs both CUBIN and PTX images. For [cuFFTDx](cufftdx.md), run `sh tests/cufftdx/run.sh`.
 The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
 The [joint test](../tests/joint/main.blood) captures a matrix product and a real
 2D transform in one graph. Create the handle and plan before capture. Each

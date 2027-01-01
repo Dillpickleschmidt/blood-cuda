@@ -1,0 +1,12 @@
+Package {
+    name: "fft_kernel"
+    src: "."
+    caps: []
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "nvrtc", caps: [], allow_ffi: true },
+        Dep { name: "nvjitlink", caps: [], allow_ffi: true },
+        Dep { name: "cufftdx", caps: [], allow_ffi: true }
+    ]
+}

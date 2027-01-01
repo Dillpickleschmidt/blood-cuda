@@ -1,0 +1,14 @@
+Package {
+    name: "dx"
+    src: "."
+    entry: "dx.main"
+    caps: [.Stdio, .Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "fft_kernel", caps: [], allow_ffi: true },
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "nvrtc", caps: [], allow_ffi: true },
+        Dep { name: "nvjitlink", caps: [], allow_ffi: true },
+        Dep { name: "cufftdx", caps: [], allow_ffi: true }
+    ]
+}

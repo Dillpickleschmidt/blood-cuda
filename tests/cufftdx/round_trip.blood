@@ -1,0 +1,51 @@
+/// Verify a forward and an inverse FFT in one kernel with distinct type names and one shared memory buffer.
+namespace dx
+
+priv const ROUND_TRIP: str = """
+    #include "forward.cuh"
+    #include "inverse.cuh"
+    static_assert(FFT::ffts_per_block == 1);
+    static_assert(FFT::elements_per_thread * FFT::stride == FFT::size);
+    extern "C" __global__ void pair(const float2* input, float2* output,
+                                    unsigned count, float scale) {
+        if (blockIdx.x >= count) return;
+        extern __shared__ __align__(16) char scratch[];
+        float2 data[FFT::storage_size] = {};
+        unsigned base = blockIdx.x * FFT::size + threadIdx.x;
+        #pragma unroll
+        for (unsigned i = 0; i < FFT::elements_per_thread; ++i)
+            data[i] = input[base + i * FFT::stride];
+        FFT::execute(data, scratch);
+        __syncthreads();
+        FFT_cufftdx::execute(data, scratch);
+        #pragma unroll
+        for (unsigned i = 0; i < FFT::elements_per_thread; ++i)
+            output[base + i * FFT::stride] = make_float2(data[i].x * scale, data[i].y * scale);
+    }
+    """
+
+priv fn round_trip(mut ctx: cuda.Context, spec: cufftdx.Spec)
+    needs { cuda.Driver, std.Unsafe, cufftdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Fs }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
+    let forward = cufftdx.generate(spec)?
+    let inverse = cufftdx.generate(cufftdx.Spec { direction: .Inverse, ..spec })?
+    let req = forward.requirements()
+    if req.traits() != inverse.requirements().traits() { fail .Contract }
+    let headers = [
+        nvrtc.Header { name: "forward.cuh", source: req.cuda_header()? },
+        nvrtc.Header { name: "inverse.cuh", source: inverse.requirements().cuda_header("FFT_cufftdx")? }
+    ]
+    let target = spec.target.capability
+    let caller = nvrtc.compile_lto(ROUND_TRIP, "pair.cu", ["-arch=compute_${target.major}${target.minor}"], headers)?
+    let inputs = [
+        nvjitlink.Input { name: "caller", ir: caller.ir },
+        nvjitlink.Input { name: "forward", ir: forward.lto_ir() },
+        nvjitlink.Input { name: "inverse", ir: inverse.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, .Cubin, ["-optimize-unused-variables", "-kernels-used=pair"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"pair")?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, req.traits().shared_bytes)?
+    let kernel = cuda.bind(ctx, entry, [.Device, .Device, .U32, .F32])?
+    exercise(mut ctx, req, kernel, "roundtrip")?
+}

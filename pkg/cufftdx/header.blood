@@ -1,0 +1,43 @@
+/// Declare a generated block FFT for a CUDA C++ caller.
+namespace cufftdx
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for byte in std.bytes.of_str(name) {
+        if byte != '_' && !std.text.is_ascii_alnum(byte) { return false }
+    }
+    true
+}
+
+priv const DETAIL: str = "blood_cufftdx_detail"
+
+/// Generate a CUDA C++ header. Use a distinct, valid C++ type name for each FFT.
+/// Pass a 16-byte aligned shared buffer to execute. Synchronize the block before reuse.
+/// # Errors
+/// InvalidIdentifier means name is not a valid ASCII identifier, matches req.symbol(), or equals blood_cufftdx_detail.
+pub fn Requirements.cuda_header(req: Requirements, name: str = "FFT") -> str fails { Error } {
+    if !identifier(name) { fail .InvalidIdentifier }
+    if name == req.symbol || name == DETAIL { fail .InvalidIdentifier }
+    let value = if req.spec.precision is .Single { "float2" } else { "double2" }
+    let scratch = if req.version == V032 { "char" } else { "void" }
+    let t = req.traits
+    """
+        #pragma once
+        extern "C" __device__ void ${req.symbol}($value*, $scratch*);
+        namespace $DETAIL {
+            struct ${name}_cufftdx {
+                using value_type = $value;
+                static constexpr unsigned size = ${req.spec.size};
+                static constexpr unsigned storage_size = ${t.storage_size};
+                static constexpr unsigned elements_per_thread = ${t.elements_per_thread};
+                static constexpr unsigned ffts_per_block = ${t.ffts_per_block};
+                static constexpr unsigned stride = ${t.stride};
+                static constexpr unsigned shared_memory_size = ${t.shared_bytes};
+                static __device__ __forceinline__ void execute(value_type* data, char* shared) {
+                    ::${req.symbol}(data, shared);
+                }
+            };
+        }
+        using $name = ::${DETAIL}::${name}_cufftdx;
+        """
+}

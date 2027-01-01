@@ -1,0 +1,173 @@
+/// Compare five implementations of normalized bin power with the same inputs and stream.
+namespace fft_bench
+
+priv const SIZE: u32 = 1024
+priv const GROUPS: u64 = 32
+
+@derive(Copy, Eq)
+priv enum Route { Default, Tuned, Template, Plan, Callback }
+
+@derive(Copy)
+priv enum Failure { Argument, File }
+
+@derive(Copy)
+priv struct Run {
+    target: cufftdx.Target
+    route: Route
+    batch: u32
+}
+
+@derive(Copy)
+priv struct Batch {
+    input: cuda.Buffer
+    output: cuda.Buffer
+}
+
+priv struct Buffers {
+    batches: Vec<Batch>
+    output: cuda.Buffer
+    upload: cuda.Pinned
+    download: cuda.Pinned
+}
+
+priv fn options(target: cufftdx.Target) -> Run needs { std.sys.Env } fails { Failure } {
+    let route: Route = match std.sys.Env.var("ROUTE") ?? "" {
+        "default" => .Default,
+        "tuned" => .Tuned,
+        "template" => .Template,
+        "plan" => .Plan,
+        "callback" => .Callback,
+        _ => fail .Argument
+    }
+    let batch: u32 = match std.sys.Env.var("BATCH") ?? "" {
+        "16" => 16,
+        "256" => 256,
+        _ => fail .Argument
+    }
+    Run { target, route, batch }
+}
+
+priv fn batches(input: cuda.Buffer, output: cuda.Buffer) -> Vec<Batch> fails { cuda.Error } {
+    let src = cuda.size(input) / GROUPS
+    let dst = cuda.size(output) / GROUPS
+    let list: Vec<Batch> = Vec.with_capacity(GROUPS)
+    for i in 0u64..GROUPS {
+        list.push(Batch { input: cuda.slice(input, i * src, src)?, output: cuda.slice(output, i * dst, dst)? })
+    }
+    list
+}
+
+@derive(Copy)
+priv enum Operation {
+    Fused(view Kernel),
+    Plan { plan: view cufft.Plan, temp: cuda.Buffer, post: view Kernel },
+    Callback(view cufft.Plan)
+}
+
+priv fn submit(target: cuda.Execution, operation: Operation, batch: Batch)
+    needs { cuda.Driver, std.Unsafe, cufft.Library } fails { cuda.Error, cufft.Error } {
+    match operation {
+        .Fused(kernel) => {
+            kernel.bound.dispatch_on(target, kernel.shape, [.Device(batch.input), .Device(batch.output)])?
+        },
+        .Plan { plan, temp, post } => {
+            cufft.forward_out(plan, batch.input, temp)?
+            post.bound.dispatch_on(target, post.shape, [.Device(temp), .Device(batch.output)])?
+        },
+        .Callback(plan) => cufft.forward_out(plan, batch.input, batch.output)?
+    }
+}
+
+priv fn execute(target: cuda.Execution, data: Buffers, kernel: Kernel)
+    needs { cuda.Driver, std.Unsafe, cufft.Library, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, cufft.Error, std.sys.IoError } {
+    std.sys.Stdio.eprintln("threads ${kernel.shape.block_x * kernel.shape.block_y}")
+    std.sys.Stdio.eprintln("shared_bytes ${kernel.shape.shared_bytes}")
+    measure(target, data, .Fused(kernel))?
+}
+
+priv fn Run.plan_spec(run: Run) -> cufft.Spec {
+    cufft.Spec { shape: .D1(SIZE.to_i32()), batch: run.batch.to_i32() }
+}
+
+priv fn planned(mut ctx: cuda.Context, queue: cuda.Stream, data: Buffers, run: Run)
+    needs { cuda.Driver, std.Unsafe, cufft.Library, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, std.sys.IoError } {
+    let spec = run.plan_spec()
+    if run.route is .Callback {
+        let code = std.sys.Fs.read("store.fatbin")?
+        let callbacks = [cufft.Callback { kind: .Store, name: c"store_power", code }]
+        let target = cuda.on(ctx, queue)
+        let start = std.sys.Clock.now()
+        cufft.with_plan(target, spec, callbacks) { plan =>
+            std.sys.Stdio.eprintln("plan_ns ${std.sys.Clock.now() - start}")
+            std.sys.Stdio.eprintln("workspace_bytes ${plan.work_bytes}")
+            measure(target, data, .Callback(plan))?
+        }?
+        return
+    }
+    let post = magnitude(ctx, run)?
+    let temp = cuda.allocate(mut ctx, cuda.size(data.batches[0].input))?
+    defer cuda.free(mut ctx, temp)?
+    std.sys.Stdio.eprintln("intermediate_bytes ${cuda.size(temp)}")
+    let target = cuda.on(ctx, queue)
+    let start = std.sys.Clock.now()
+    cufft.with_plan(target, spec, []) { plan =>
+        std.sys.Stdio.eprintln("plan_ns ${std.sys.Clock.now() - start}")
+        std.sys.Stdio.eprintln("workspace_bytes ${plan.work_bytes}")
+        measure(target, data, .Plan { plan, temp, post })?
+    }?
+}
+
+priv fn benchmark(mut ctx: cuda.Context, queue: cuda.Stream, run: Run)
+    needs { cuda.Driver, std.Unsafe, cufft.Library, cufftdx.Library, nvrtc.Library, nvjitlink.Library,
+        std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, cufftdx.Error, nvrtc.Error, nvjitlink.Error, std.sys.IoError, std.Malformed, Failure } {
+    let bytes = run.batch.to_u64() * SIZE.to_u64() * 8
+    let source = std.sys.Fs.read("input.bin")?
+    if source.len() != GROUPS * bytes { fail .File }
+    let input = cuda.allocate(mut ctx, source.len())?
+    defer cuda.free(mut ctx, input)?
+    let stride = if run.route is .Callback { cufft.extents(run.plan_spec())?.output_bytes } else { bytes / 2 }
+    let output = cuda.allocate(mut ctx, GROUPS * stride)?
+    defer cuda.free(mut ctx, output)?
+    let upload = cuda.pin(mut ctx, queue, bytes)?
+    defer cuda.unpin(mut ctx, upload)?
+    let download = cuda.pin(mut ctx, queue, bytes / 2)?
+    defer cuda.unpin(mut ctx, download)?
+    let data = Buffers { batches: batches(input, output)?, output, upload, download }
+    cuda.stage(ctx, upload, source[0..bytes])?
+    cuda.upload(ctx, input, 0, source)?
+    cuda.sync(ctx)?
+    std.sys.Stdio.eprintln("io_bytes ${cuda.size(input) + cuda.size(output)}")
+    std.sys.Stdio.eprintln("pinned_bytes ${bytes + bytes / 2}")
+    match run.route {
+        .Plan | .Callback => planned(mut ctx, queue, data, run)?,
+        .Template => {
+            let kernel = template_fft(mut ctx, run)?
+            execute(cuda.on(ctx, queue), data, kernel)?
+        },
+        .Default | .Tuned => execute(cuda.on(ctx, queue), data, generated(ctx, run)?)?
+    }
+}
+
+/// # Errors
+/// The benchmark stops on a setup, compilation, transfer, or execution error.
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+    fails { cuda.Error, cufft.Error, cufftdx.Error, nvrtc.Error, nvjitlink.Error, std.sys.IoError, std.Malformed, Failure } {
+    // SAFETY: The benchmark owns all kernel sources and verifies each allocation before launch.
+    provide { std.Unsafe, cuda.Driver, cufft.Library, cufftdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let target = cufftdx.Target.from_device(cuda.device_info(0)?)
+        if std.sys.Env.var("ROUTE") == .Some("device") {
+            let version = cufftdx.version()?
+            std.sys.Stdio.eprintln("sm ${target.capability.major}${target.capability.minor}")
+            std.sys.Stdio.eprintln("libmathdx ${version.major}.${version.minor}.${version.patch}")
+            return
+        }
+        let run = options(target)?
+        cuda.with_context(0) { mut ctx =>
+            let queue = cuda.stream(ctx)?
+            benchmark(mut ctx, queue, run)?
+        }?
+    }
+}

@@ -1,0 +1,107 @@
+/// Read and validate the cuFFTDx traits for a block FFT.
+namespace cufftdx
+
+priv const VALUE_TYPE: i32 = 0
+priv const INPUT_TYPE: i32 = 1
+priv const OUTPUT_TYPE: i32 = 2
+priv const IMPLICIT_TYPE_BATCHING: i32 = 3
+priv const ELEMENTS_PER_THREAD: i32 = 4
+priv const STORAGE_SIZE: i32 = 5
+priv const STRIDE: i32 = 6
+priv const BLOCK_DIM: i32 = 7
+priv const SHARED_MEMORY_SIZE: i32 = 8
+priv const FFTS_PER_BLOCK: i32 = 9
+priv const SYMBOL_NAME: i32 = 10
+priv const INPUT_LENGTH: i32 = 11
+priv const OUTPUT_LENGTH: i32 = 12
+priv const INPUT_ELEMENTS_PER_THREAD: i32 = 13
+priv const OUTPUT_ELEMENTS_PER_THREAD: i32 = 14
+
+priv fn check_types(d: Descriptor, precision: Precision) needs { Library } fails { Error } {
+    let fp = resolve(d.lib, c"cufftdxGetTraitCommondxDataType")?
+    let expected = if precision is .Single { 13i32 } else { 15i32 }
+    for key in [VALUE_TYPE, INPUT_TYPE, OUTPUT_TYPE] {
+        let value = -1i32
+        check(d.lib, "cufftdxGetTraitCommondxDataType", Library.data_type(fp, d.handle, key, mut value))?
+        if value != expected { fail .InvalidTraits }
+    }
+}
+
+priv fn unsigned(value: i64) -> u32 fails { Error } {
+    if value < 0 || value > std.u32.MAX.to_i64() { fail .InvalidTraits }
+    value.to_u32()
+}
+
+priv fn scalar(d: Descriptor, fp: u64, key: i32) -> u32 needs { Library } fails { Error } {
+    let value = -1i64
+    check(d.lib, "cufftdxGetTraitInt64", Library.scalar(fp, d.handle, key, mut value))?
+    unsigned(value)?
+}
+
+priv fn dimensions(d: Descriptor) -> cuda.Dimensions needs { Library } fails { Error } {
+    let fp = resolve(d.lib, c"cufftdxGetTraitInt64s")?
+    let dims = [0i64; 3]
+    check(d.lib, "cufftdxGetTraitInt64s", Library.dimensions(fp, d.handle, BLOCK_DIM, std.ffi.CSize.from_u64(3), mut dims))?
+    let x = unsigned(dims[0])?
+    let y = unsigned(dims[1])?
+    if x == 0 || y == 0 { fail .InvalidTraits }
+    if dims[2] != 1 { fail .InvalidTraits }
+    if x.to_u64() * y.to_u64() > 1024 { fail .Unsupported }
+    cuda.Dimensions { x, y, z: 1 }
+}
+
+priv fn check_io(d: Descriptor, fp: u64, size: u32, elements: u32) needs { Library } fails { Error } {
+    if scalar(d, fp, IMPLICIT_TYPE_BATCHING)? != 1 { fail .InvalidTraits }
+    if scalar(d, fp, INPUT_LENGTH)? != size { fail .InvalidTraits }
+    if scalar(d, fp, OUTPUT_LENGTH)? != size { fail .InvalidTraits }
+    if scalar(d, fp, INPUT_ELEMENTS_PER_THREAD)? != elements { fail .InvalidTraits }
+    if scalar(d, fp, OUTPUT_ELEMENTS_PER_THREAD)? != elements { fail .InvalidTraits }
+}
+
+priv fn check_layout(spec: Spec, t: Traits) fails { Error } {
+    if (spec.elements_per_thread ?? t.elements_per_thread) != t.elements_per_thread { fail .InvalidTraits }
+    if (spec.ffts_per_block ?? t.ffts_per_block) != t.ffts_per_block { fail .InvalidTraits }
+    if t.stride != t.block.x || t.ffts_per_block != t.block.y { fail .InvalidTraits }
+    if t.stride.to_u64() * t.elements_per_thread.to_u64() < spec.size.to_u64() { fail .InvalidTraits }
+    if t.storage_size < t.elements_per_thread { fail .InvalidTraits }
+}
+
+priv fn symbol(d: Descriptor) -> str needs { Library } fails { Error } {
+    let count = resolve(d.lib, c"cufftdxGetTraitStrSize")?
+    let read = resolve(d.lib, c"cufftdxGetTraitStr")?
+    let bytes = std.ffi.CSize.from_u64(0)
+    check(d.lib, "cufftdxGetTraitStrSize", Library.name_size(count, d.handle, SYMBOL_NAME, mut bytes))?
+    let size = bytes.to_u64()
+    if size < 2 || size > std.i64.MAX.to_u64() { fail .InvalidTraits }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    dst[size - 1] = 255
+    check(d.lib, "cufftdxGetTraitStr", Library.name(read, d.handle, SYMBOL_NAME, bytes, mut dst))?
+    decode_symbol(move out)?
+}
+
+priv fn decode_symbol(move out: std.bytes.Bytes) -> str fails { Error } {
+    let size = out.len()
+    if out.byte(size - 1) != 0 { fail .InvalidTraits }
+    out.truncate(size - 1)
+    let name = out.into_str_lossy()
+    if !identifier(name) { fail .InvalidTraits }
+    name
+}
+
+priv fn requirements(d: Descriptor, spec: Spec) -> Requirements needs { Library } fails { Error } {
+    check_types(d, spec.precision)?
+    let fp = resolve(d.lib, c"cufftdxGetTraitInt64")?
+    let traits = Traits {
+        block: dimensions(d)?,
+        elements_per_thread: scalar(d, fp, ELEMENTS_PER_THREAD)?,
+        ffts_per_block: scalar(d, fp, FFTS_PER_BLOCK)?,
+        storage_size: scalar(d, fp, STORAGE_SIZE)?,
+        stride: scalar(d, fp, STRIDE)?,
+        shared_bytes: scalar(d, fp, SHARED_MEMORY_SIZE)?
+    }
+    if traits.shared_bytes > spec.target.max_shared_bytes { fail .Unsupported }
+    check_layout(spec, traits)?
+    check_io(d, fp, spec.size, traits.elements_per_thread)?
+    Requirements { spec, version: d.version, traits, symbol: symbol(d)? }
+}

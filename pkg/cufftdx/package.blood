@@ -1,0 +1,9 @@
+Package {
+    name: "cufftdx"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect"]
+    }
+}

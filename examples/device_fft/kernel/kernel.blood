@@ -1,0 +1,54 @@
+/// Compile a CUDA kernel that scales each bin after a complex FFT.
+namespace fft_kernel
+
+priv const SOURCE: str = """
+    #include "fft.cuh"
+    extern "C" __global__ void transform(const FFT::value_type* input,
+                                         FFT::value_type* output,
+                                         unsigned count, float scale) {
+        extern __shared__ __align__(16) char scratch[];
+        FFT::value_type data[FFT::storage_size] = {};
+        unsigned batch = blockIdx.x * blockDim.y + threadIdx.y;
+        unsigned long long base = (unsigned long long)batch * FFT::size;
+        #pragma unroll
+        for (unsigned i = 0; i < FFT::elements_per_thread; ++i) {
+            unsigned k = threadIdx.x + i * FFT::stride;
+            if (batch < count && k < FFT::size) data[i] = input[base + k];
+        }
+        FFT::execute(data, scratch);
+        #pragma unroll
+        for (unsigned i = 0; i < FFT::elements_per_thread; ++i) {
+            unsigned k = threadIdx.x + i * FFT::stride;
+            if (batch < count && k < FFT::size) {
+                data[i].x *= scale;
+                data[i].y *= scale;
+                output[base + k] = data[i];
+            }
+        }
+    }
+    """
+
+/// Compile the caller kernel, link it with the generated FFT, and bind its arguments.
+/// # Safety
+/// Use trusted code for the compute capability of the current device.
+/// # Errors
+/// A header, NVRTC, nvJitLink, or CUDA driver error prevents the launch.
+pub fn prepare(ctx: cuda.Context, code: cufftdx.Generated, output: nvjitlink.Output = .Cubin)
+    -> cuda.BoundKernel needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { nvrtc.Error, nvjitlink.Error, cuda.Error, cufftdx.Error } {
+    let req = code.requirements()
+    let target = req.spec().target.capability
+    let headers = [nvrtc.Header { name: "fft.cuh", source: req.cuda_header()? }]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let caller = nvrtc.compile_lto(SOURCE, "transform.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "transform", ir: caller.ir },
+        nvjitlink.Input { name: "fft", ir: code.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, output, ["-optimize-unused-variables", "-kernels-used=transform"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"transform")?
+    let bytes = req.traits().shared_bytes
+    if bytes > 0 { cuda.set_max_dynamic_shared_bytes(ctx, entry, bytes)? }
+    cuda.bind(ctx, entry, [.Device, .Device, .U32, .F32])?
+}

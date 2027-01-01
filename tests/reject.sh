@@ -4,8 +4,9 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R workspace.blood pkg examples tests "$dir/"
-mkdir "$dir/bench"
+mkdir -p "$dir/bench/cufftdx"
 cp bench/*.blood "$dir/bench/"
+cp bench/cufftdx/*.blood "$dir/bench/cufftdx/"
 cd "$dir"
 blood check
 
@@ -210,4 +211,15 @@ priv fn escape(target: cuda.Execution) -> Option<cusolver.Solver>
         saved = .Some(solver)
     }?
     saved
+}'
+
+reject mathdx sealed_field_read '
+priv fn forge(code: cufftdx.Generated) -> cufftdx.Requirements {
+    code.requirements
+}'
+reject mathdx live_view '
+priv fn stale(move code: cufftdx.Generated) -> u64 {
+    let ir = code.lto_ir()
+    let _ = code.into_lto_ir()
+    ir.len()
 }'

@@ -1,4 +1,4 @@
-/// Verify NVRTC input checks, diagnostics, options, and execution of a compiled kernel.
+/// Check NVRTC input validation, diagnostics, LTO IR compilation, and PTX execution.
 namespace rtc
 
 @derive(Copy)
@@ -30,6 +30,17 @@ priv fn check_options() needs { nvrtc.Library } fails { nvrtc.Error, Failure } {
     if !(invalid is .Err(.Compile { status: 5, .. })) { fail .Diagnostics }
     let lto = try nvrtc.compile("__global__ void k() {}", "", ["-dlto"])
     if !(lto is .Err(.InvalidPtx { .. })) { fail .Diagnostics }
+}
+
+priv fn check_lto() needs { nvrtc.Library } fails { nvrtc.Error, Failure } {
+    let headers = [nvrtc.Header { name: "value.h", source: "#define FACTOR 3" }]
+    let source = """
+        #include "value.h"
+        #warning lto_marker
+        extern "C" __device__ int value() { return FACTOR + BIAS; }
+        """
+    let compiled = nvrtc.compile_lto(source, "value.cu", ["-DBIAS=2"], headers)?
+    if compiled.ir.is_empty() || !compiled.log.contains("lto_marker") { fail .Source }
 }
 
 priv fn build_kernel(ctx: cuda.Context) -> cuda.Kernel
@@ -78,6 +89,7 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, nvrtc.Error, Failure }
             check_inputs()?
             check_diagnostics()?
             check_options()?
+            check_lto()?
             cuda.with_context(0) { mut ctx => run(mut ctx)? }?
         }
     }
