@@ -20,8 +20,11 @@ priv fn reject_bad_links(target: cuda.ComputeCapability, kernel: [u8])
 
 priv fn reject_output_options(target: cuda.ComputeCapability, inputs: [nvjitlink.Input])
     needs { nvjitlink.Library } fails { Failure } {
-    for opts in [["-r"], ["-r=true"], ["-ptx"], ["-ptx=true"], ["-arch=sm_80"], ["-lto=false"]] {
-        let result = try nvjitlink.link(target, inputs, .Cubin, opts)
+    for options in [
+        ["-r"], ["-r=true"], ["-rdc=false"], ["-relocatable"], ["-ptx"], ["-ptxas-options=-c"],
+        ["-arch=sm_80"], ["-lto=false"], ["-Xptxas=-c"], ["-Xptxas=--compile-only"]
+    ] {
+        let result = try nvjitlink.link(target, inputs, .Cubin, options)
         if !(result is .Err(.InvalidInput)) { fail .Input }
     }
 }

@@ -105,11 +105,10 @@ priv fn cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } 
 }
 
 priv fn managed_option(option: str) -> bool {
-    let end = std.text.find(option, "=") ?? option.len()
-    match option[0..end] {
-        "-arch" | "-ptx" | "-r" | "-lto" => true,
-        _ => false
+    for prefix in ["-arch", "-ptx", "-r", "-lto"] {
+        if option.starts_with(prefix) { return true }
     }
+    option == "-Xptxas=-c" || option == "-Xptxas=--compile-only"
 }
 
 priv fn arguments(target: cuda.ComputeCapability, output: Output, options: [str])
@@ -148,7 +147,8 @@ priv fn image_bytes(handle: u64, output: Output) -> Vec<u8> needs { Library } fa
 }
 
 /// Link borrowed LTO IR. The image owns the linked bytes and the information log.
-/// Do not pass -arch, -lto, -ptx, or -r in options. Pass other options as separate strings.
+/// Do not pass options with the prefixes -arch, -lto, -ptx, or -r, or the flags
+/// -Xptxas=-c and -Xptxas=--compile-only. Pass other options as separate strings.
 /// For PTX, the driver can report unresolved device calls at load time.
 /// # Errors
 /// InvalidInput means empty input, an invalid target, or an invalid option or name.

@@ -125,6 +125,9 @@ let module = image.load(ctx)?
 
 `compile_lto` adds `-dlto`. The linker borrows the inputs and returns an owned CUBIN.
 Pass `.Ptx` as the third argument to get PTX. Read `image.log` for messages.
+`nvjitlink.link` rejects options with the prefixes `-arch`, `-lto`, `-ptx`, or `-r`,
+as well as `-Xptxas=-c` and `-Xptxas=--compile-only`.
+For example, nvJitLink 13.5 treats `-rdc=false` as a request for relocatable output.
 On failure, `nvjitlink.Error.Link` contains the status and the available error log.
 The linker can leave external calls in PTX. The driver rejects unresolved calls when it loads the image.
 
