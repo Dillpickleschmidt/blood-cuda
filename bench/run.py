@@ -62,11 +62,11 @@ def summary(values):
 
 def compare(clients):
     results = defaultdict(lambda: defaultdict(list))
-    for order in permutations(clients):
+    for order in list(permutations(clients)) * 2:
         for name in order:
             for case, us in sample(clients[name]).items():
                 results[case][name].append(us)
-    print("Microseconds per step. Median (range) of six process medians.")
+    print("Microseconds per step. Median (range) of 12 process medians.")
     print("Window | N | Mode | Blood | cudarc | C++")
     for case, runs in sorted(results.items()):
         print(*case, *(summary(runs[name]) for name in clients), sep=" | ")

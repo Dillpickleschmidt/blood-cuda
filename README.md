@@ -35,10 +35,10 @@ Each cell shows **direct calls / graph replay** in microseconds per step. Lower 
 
 | GPU             | Measurement                |           Blood | Rust (`cudarc`) |        CUDA C++ |
 | --------------- | -------------------------- | --------------: | --------------: | --------------: |
-| RTX 3080 Laptop | 1,024 steps on the GPU     |   16.40 / 15.19 |   16.40 / 15.19 |   16.40 / 15.19 |
-| RTX 5070 Ti     | 1,024 steps on the GPU     |    9.44 / 10.39 |    9.45 / 10.40 |    9.44 / 10.39 |
-| RTX 3080 Laptop | One request with transfers | 351.72 / 354.41 | 351.97 / 354.66 | 357.94 / 354.20 |
-| RTX 5070 Ti     | One request with transfers |   59.50 / 64.79 |   62.31 / 63.51 |   61.84 / 63.13 |
+| RTX 3080 Laptop | 1,024 steps on the GPU     |   16.39 / 15.19 |   16.40 / 15.17 |   16.39 / 15.18 |
+| RTX 5070 Ti     | 1,024 steps on the GPU     |    9.44 / 10.40 |    9.45 / 10.40 |    9.44 / 10.39 |
+| RTX 3080 Laptop | One request with transfers | 354.59 / 354.06 | 352.16 / 354.60 | 351.57 / 354.32 |
+| RTX 5070 Ti     | One request with transfers |   64.64 / 63.30 |   65.03 / 63.56 |   61.93 / 63.31 |
 
 Replay reduced batch time on the RTX 3080 Laptop and increased it on the RTX 5070 Ti.
 Single requests showed no consistent benefit from replay.

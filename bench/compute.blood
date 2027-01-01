@@ -4,8 +4,41 @@ namespace bench
 @derive(Copy)
 priv enum Failure { Mismatch }
 
-priv fn check_spectrum(data: [u8], n: u64, trial: u64, steps: u64)
-    needs { std.sys.Stdio } fails { Failure } {
+extern service HostAccess {
+    @c_symbol("bench_bias") fn writer() -> std.ffi.CFn<fn(mut [u8], u64) -> u64>
+    @c_symbol("bench_check") fn reader() -> std.ffi.CFn<fn([u8], u64) -> u64>
+}
+
+@derive(Copy)
+priv struct Workload {
+    side: i32
+    batch: u64
+}
+
+@derive(Copy)
+priv struct Trial {
+    index: u64
+    steps: u64
+}
+
+priv fn cases() -> [Workload; 2] {
+    [Workload { side: 64, batch: 4096 }, Workload { side: 256, batch: 1024 }]
+}
+
+priv fn trial(work: Workload, index: u64) -> Trial {
+    Trial { index, steps: if index < 16 { work.batch } else { 1u64 } }
+}
+
+/// Use an initialized matrix. Only the first cell changes between trials.
+@export("bench_bias")
+pub fn set_bias(mut data: [u8], bias: u64) -> u64 {
+    if data.len() < 4 { return 0 }
+    std.bytes.store_u32_le_slice(mut data, 0, bias.to_f32().to_bits())
+    data.len()
+}
+
+priv fn first_mismatch(data: [u8], work: Workload, sample: Trial) -> u64 {
+    let n = work.side.to_u64()
     let columns = n / 2 + 1
     for i in 0u64..(n * columns) {
         let value = 4u64
@@ -14,11 +47,23 @@ priv fn check_spectrum(data: [u8], n: u64, trial: u64, steps: u64)
         if i == 0 { value += n * n * n }
         let real = std.f32.from_bits(std.bytes.load_u32_le(data, i * 8))
         let imag = std.f32.from_bits(std.bytes.load_u32_le(data, i * 8 + 4))
-        if real != (steps * (value + 4 * trial)).to_f32() || imag != 0.0 {
-            std.sys.Stdio.eprintln("Mismatch at size $n, trial $trial, bin $i")
-            fail .Mismatch
+        if real != (sample.steps * (value + 4 * sample.index)).to_f32() || imag != 0.0 {
+            return i
         }
     }
+    n * columns
+}
+
+/// Return the index of the first incorrect bin or the total bin count.
+@export("bench_check")
+pub fn check_spectrum(data: [u8], index: u64) -> u64 {
+    for work in cases() {
+        let n = work.side.to_u64()
+        if data.len() == n * (n / 2 + 1) * 8 {
+            return first_mismatch(data, work, trial(work, index))
+        }
+    }
+    0
 }
 
 priv struct Host {
@@ -51,11 +96,11 @@ priv fn step(product: Product)
 /// Keep the captured resources live for all launches.
 /// # Errors
 /// Stop if a direct call or a graph launch fails.
-priv fn dispatch(product: Product, graph: cuda.Graph, trial: u64, steps: u64)
+priv fn dispatch(product: Product, graph: cuda.Graph, sample: Trial)
     needs { std.Unsafe, cuda.Driver, cublas.Library, cufft.Library }
     fails { cuda.Error, cublas.Error, cufft.Error } {
-    for _ in 0u64..steps {
-        if trial % 2 == 0 { step(product)? } else { graph.launch()? }
+    for _ in 0u64..sample.steps {
+        if sample.index % 2 == 0 { step(product)? } else { graph.launch()? }
     }
 }
 
@@ -70,34 +115,34 @@ priv fn upload(ctx: cuda.Context, product: Product, host: Host)
 /// Use one stream and keep the buffers live until it finishes.
 /// # Errors
 /// Stop on a failed transfer, capture, computation, or check.
-priv fn run(target: cuda.Execution, batch: u64, product: Product, host: Host)
-    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, cuda.Driver, cublas.Library, cufft.Library }
+priv fn run(target: cuda.Execution, work: Workload, product: Product, host: Host)
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, HostAccess, cuda.Driver, cublas.Library, cufft.Library }
     fails { cuda.Error, cublas.Error, cufft.Error, Failure, std.sys.IoError } {
     let cuda.Execution { ctx, queue } = target
-    let n = product.out.shape().rows.to_u64()
+    let n = work.side.to_u64()
     let input = Vec.filled(n * n * 4, 0u8)
     for i in 0u64..(n * n) { std.bytes.store_u32_le_slice(mut input, i * 4, 1.0f32.to_bits()) }
     std.bytes.store_u32_le_slice(mut input, 0, 3.0f32.to_bits())
-    let initial = Vec.filled(input.len(), 0u8)
-    let actual = Vec.filled(product.result.len() * 4, 0u8)
+    let write = HostAccess.writer()
+    let read = HostAccess.reader()
     let start = cuda.event(ctx)?
     let end = cuda.event(ctx)?
     cuda.stage(ctx, host.input, input)?
-    cuda.stage(ctx, host.initial, initial)?
+    cuda.stage(ctx, host.initial, Vec.filled(input.len(), 0u8))?
     upload(ctx, product, host)?
     step(product)?
     cuda.finish(ctx, queue)?
     cuda.with_graph(target, { _ => step(product)? }) { graph =>
         graph.launch()?
         cuda.finish(ctx, queue)?
-        for trial in 0u64..80u64 {
-            let steps = if trial < 16 { batch } else { 1u64 }
-            std.bytes.store_u32_le_slice(mut initial, 0, (4 * trial * steps).to_f32().to_bits())
-            cuda.stage(ctx, host.initial, initial)?
+        for index in 0u64..80u64 {
+            let sample = trial(work, index)
+            let steps = sample.steps
+            cuda.write_pinned(ctx, host.initial, write, 4 * index * steps)?
             let before = std.sys.Clock.now()
             upload(ctx, product, host)?
             if steps > 1 { cuda.record_on(ctx, queue, start)? }
-            dispatch(product, graph, trial, steps)?
+            dispatch(product, graph, sample)?
             if steps > 1 { cuda.record_on(ctx, queue, end)? }
             cuda.download_async(ctx, host.result, product.result.raw())?
             cuda.finish(ctx, queue)?
@@ -105,9 +150,12 @@ priv fn run(target: cuda.Execution, batch: u64, product: Product, host: Host)
             let ns = if steps == 1 { elapsed.to_f64() } else {
                 cuda.elapsed_ms(ctx, start, end)?.to_f64() * 1000000.0
             }
-            cuda.read_staged(ctx, host.result, mut actual)?
-            check_spectrum(actual, n, trial, steps)?
-            std.sys.Stdio.write_out(std.bytes.of_str("$n $trial $steps $ns\n"))?
+            let bin = cuda.read_pinned(ctx, host.result, read, index)?
+            if bin != product.result.len() / 2 {
+                std.sys.Stdio.eprintln("Mismatch at size $n, trial $index, bin $bin")
+                fail .Mismatch
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("$n $index $steps $ns\n"))?
         }
     }?
 }
@@ -116,9 +164,10 @@ priv fn run(target: cuda.Execution, batch: u64, product: Product, host: Host)
 /// Use the current context and one nonblocking stream for all operations.
 /// # Errors
 /// Stop on a driver or library error or an incorrect result.
-priv fn measure(mut ctx: cuda.Context, queue: cuda.Stream, n: i32, batch: u64)
-    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, cuda.Driver, cublas.Library, cufft.Library }
+priv fn measure(mut ctx: cuda.Context, queue: cuda.Stream, work: Workload)
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, HostAccess, cuda.Driver, cublas.Library, cufft.Library }
     fails { cuda.Error, cublas.Error, cufft.Error, std.sys.IoError, Failure } {
+    let n = work.side
     let side = n.to_u64()
     let cells = side * side
     let shape = cuda.Shape { rows: n, columns: n }
@@ -145,7 +194,7 @@ priv fn measure(mut ctx: cuda.Context, queue: cuda.Stream, n: i32, batch: u64)
     cublas.with_blas(target) { handle =>
         let op = handle.with_scale(1.0f32, 1.0f32)
         cufft.with_plan(target, spec, []) { plan =>
-            run(target, batch, Product { op, left, right, out, result, plan }, host)?
+            run(target, work, Product { op, left, right, out, result, plan }, host)?
         }?
     }?
 }
@@ -155,11 +204,12 @@ priv fn measure(mut ctx: cuda.Context, queue: cuda.Stream, n: i32, batch: u64)
 pub fn main() needs { std.sys.Stdio, std.sys.Clock }
     fails { cuda.Error, cublas.Error, cufft.Error, std.sys.IoError, Failure } {
     // SAFETY: The context owns the stream and all buffers until graph replay finishes.
-    provide { std.Unsafe, cuda.Driver, cublas.Library, cufft.Library } {
+    provide { std.Unsafe, HostAccess, cuda.Driver, cublas.Library, cufft.Library } {
         cuda.with_context(0) { mut ctx =>
             let queue = cuda.stream(ctx)?
-            measure(mut ctx, queue, 64, 4096)?
-            measure(mut ctx, queue, 256, 1024)?
+            for work in cases() {
+                measure(mut ctx, queue, work)?
+            }
         }?
     }
 }

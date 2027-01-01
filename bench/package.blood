@@ -3,7 +3,7 @@ Package {
     src: "."
     entry: "bench.main"
     caps: [.Clock, .Stdio]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["bench_bias", "bench_check"] }
     deps: [
         Dep { name: "cuda", caps: [], allow_ffi: true },
         Dep { name: "cublas", caps: [], allow_ffi: true },
