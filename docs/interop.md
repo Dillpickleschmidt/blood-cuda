@@ -319,9 +319,8 @@ the solver did not converge.
 
 ## Run the GPU tests
 
-Run `sh tests/reject.sh` without a GPU.
-The shared memory test requires an NVIDIA GPU and Python with `os.memfd_create` on Linux.
-The command below also runs Compute Sanitizer.
+The shared memory test uses Python with `os.memfd_create` on Linux.
+Run it with Compute Sanitizer to check for leaks.
 
 ```sh
 sh tests/pinned/run.sh compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
@@ -338,7 +337,8 @@ sh tests/math.sh solver
 sh tests/math.sh joint
 ```
 
-To check device memory, pass Compute Sanitizer to `sh tests/math.sh <name>`.
+The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
+To check device memory, pass Compute Sanitizer to the test script.
 
 ```sh
 sh tests/math.sh interop compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1

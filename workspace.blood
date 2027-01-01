@@ -7,7 +7,8 @@ Workspace {
         "tests/interop",
         "tests/blas",
         "tests/solver",
-        "tests/joint"
+        "tests/joint",
+        "tests/graphs"
     ]
     toolchain: "0.0.28"
 }

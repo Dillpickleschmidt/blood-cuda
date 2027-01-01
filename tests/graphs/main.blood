@@ -1,0 +1,43 @@
+/// Check driver errors and graph cleanup on failed capture and replay.
+namespace graphs
+
+@derive(Copy)
+priv enum Failure { UnknownStage, Mismatch }
+
+priv fn expected_error() -> cuda.Error needs { std.sys.Env } fails { Failure } {
+    match std.sys.Env.var("FAIL_GRAPH") ?? "" {
+        "begin" => .Cuda(900),
+        "end" => .Cuda(901),
+        "instantiate" => .Cuda(2),
+        "release" => .Cuda(1),
+        "launch" => .Cuda(701),
+        "sync" => .Cuda(700),
+        "destroy" => .Cuda(400),
+        "missing" => .MissingSymbol,
+        "record" | "record-end" => .BadCallback,
+        "replay" | "replay-sync" => .BadLaunch,
+        _ => fail .UnknownStage,
+    }
+}
+
+/// # Errors
+/// A test driver call fails or the caller receives the wrong error.
+pub fn main() needs { std.sys.Env } fails { cuda.Error, Failure } {
+    let expected = expected_error()?
+    // SAFETY: The test driver owns the stream. The empty graph uses no host memory.
+    provide { std.Unsafe, cuda.Driver } {
+        let ctx = cuda.open(0)?
+        defer { let _ = cuda.close(move ctx) }
+        cuda.with_stream(mut ctx) { current, queue =>
+            let target = cuda.on(current, queue)
+            let result = try cuda.with_graph(target, { _ =>
+                if expected == .BadCallback { fail .BadCallback }
+            }) { graph =>
+                if !((try graph.upload()) is .Err(.MissingSymbol)) { fail .Bounds }
+                graph.launch()?
+                if expected == .BadLaunch { fail .BadLaunch }
+            }
+            if !(result is .Err(error) && error == expected) { fail .Mismatch }
+        }?
+    }
+}

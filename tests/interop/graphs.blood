@@ -1,0 +1,88 @@
+/// Check stream ownership, kernel replay, and cleanup after callback errors.
+namespace interop
+
+/// # Safety
+/// Use a target that must fail validation before capture starts.
+/// # Errors
+/// A callback runs or the stream check returns the wrong error.
+priv fn reject_graph(target: cuda.Execution, expected: cuda.Error)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { Failure } {
+    let recorded = false
+    let replayed = false
+    let result = try cuda.with_graph(target, { _ => recorded = true }) { _ => replayed = true }
+    expect(result is .Err(error) && error == expected, "Reject an invalid graph stream")?
+    expect(!recorded && !replayed, "Reject the stream before recording")?
+}
+
+/// # Safety
+/// Start with ctx current and no capture in progress on this thread.
+/// # Errors
+/// A context switch fails or the graph accepts a different context or an expired stream.
+priv fn check_graph_streams(mut ctx: cuda.Context)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    reject_graph(cuda.on(ctx, cuda.default_stream(ctx)), .InvalidStream)?
+    let old_queue: Option<cuda.Stream> = .None
+    cuda.with_stream(mut ctx) { current, scoped =>
+        old_queue = .Some(scoped)
+        cuda.with_graph(cuda.on(current, scoped), { _ => }) { graph =>
+            cuda.with_context(0) { other =>
+                reject_graph(cuda.on(other, scoped), .WrongContext)?
+                reject_graph(cuda.on(current, scoped), .WrongContext)?
+                expect((try graph.upload()) is .Err(.WrongContext), "Upload must use the capture context")?
+                expect((try graph.launch()) is .Err(.WrongContext), "Replay must use the capture context")?
+            }?
+            graph.launch()?
+        }?
+    }?
+    let .Some(expired) = old_queue else { fail .Mismatch }
+    reject_graph(cuda.on(ctx, expired), .InvalidStream)?
+}
+
+/// # Safety
+/// Use a nonblocking stream in the current context. Bind increment to one device word and a u32.
+/// # Errors
+/// A CUDA operation fails, replay changes the wrong value, or a callback error is lost.
+priv fn check_graphs(mut ctx: cuda.Context, queue: cuda.Stream, entry: cuda.BoundKernel)
+    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    check_graph_streams(mut ctx)?
+    let data = cuda.allocate(mut ctx, 4)?
+    defer cuda.free(mut ctx, data)?
+    cuda.upload(ctx, data, 0, [1, 0, 0, 0])?
+    cuda.sync(ctx)?
+    let execution = cuda.on(ctx, queue)
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let aborted = try {
+        cuda.with_graph(execution, { target =>
+            entry.dispatch_on(target, shape, [.Device(data), .U32(100)])?
+            fail .Expected
+        }) { _ => fail .Mismatch }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    expect(aborted, "Capture must return the recording error")?
+
+    let records = 0u32
+    let failed = try {
+        cuda.with_graph(execution, { target =>
+            records += 1
+            entry.dispatch_on(target, shape, [.Device(data), .U32(2)])?
+            entry.dispatch_on(target, shape, [.Device(data), .U32(3)])?
+        }) { graph =>
+            graph.upload()?
+            let allocations = std.perf.heap_allocs()
+            let copies = std.perf.buffer_copies()
+            graph.launch()?
+            graph.launch()?
+            expect(std.perf.heap_allocs() == allocations, "Replay must not allocate on the Blood heap")?
+            expect(std.perf.buffer_copies() == copies, "Replay must not copy Blood buffers")?
+            fail .Expected
+        }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    expect(records == 1 && failed, "Record once and preserve the replay error")?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        expect(Native.query(stream.raw()) == 0, "A replay error must leave no pending work")?
+    }?
+    let bytes: [u8; 4] = [0; 4]
+    cuda.download(ctx, data, 0, mut bytes)?
+    expect(std.bytes.load_u32_le(bytes, 0) == 11, "Only the two launches must run the two kernels")?
+}

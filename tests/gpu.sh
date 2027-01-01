@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# Keep the optional dependency out of the library and CPU-only CI.
+# Build the optional projection with the local PTX package.
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R pkg/cuda tests/gpu "${1:?pass the blood-incantation checkout}/pkg/ptx" "$dir/"

@@ -1,4 +1,4 @@
-# Order transfers across streams
+# Work with CUDA streams
 
 Use an event to pass a buffer between streams without a wait on the host.
 The [two-stream example](../tests/gpu/main.blood) uploads data on one stream and runs a kernel on the other.
@@ -74,6 +74,39 @@ reclaim outstanding allocations. For a single scope,
 buffer after the callback returns. Return `Result<(), cuda.Error>` from
 the callback. If both release and the callback fail, `with_allocation`
 returns the release error.
+
+## Replay a CUDA graph
+
+Use `cuda.with_graph` to submit a fixed sequence many times on one nonblocking stream.
+This example records one launch of the `increment` kernel per device buffer.
+
+```blood
+let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+cuda.with_graph(cuda.on(ctx, queue), { target =>
+    for buffer in buffers {
+        cuda.dispatch_on(target, entry, shape, [.Device(buffer)])?
+    }
+}) { graph =>
+    for _ in 0u32..100 {
+        graph.launch()?
+    }
+}?
+```
+
+Capture and replay require `cuda.Driver` and `std.Unsafe`. Use the same stream for pinned transfers
+and library plans. Allocate buffers and run any plan that needs initial setup before capture.
+Record only operations that support capture. Each launch queues the sequence without
+a host wait. The scope waits when the replay callback exits.
+
+You can change [the data in the same buffers](../tests/interop/reuse.blood).
+Capture again if an address, transfer size, launch shape, or scalar argument changes.
+Do not launch while a callback holds a captured host buffer. Wait for the stream before
+the CPU accesses that buffer. After an error, confirm completion with
+`cuda.finish(ctx, queue)?` before you reuse or release the buffers.
+
+To prepare the graph while you do other work, call `graph.upload()?` before the first launch.
+To overlap independent work, use a separate graph and stream for each set of buffers.
+Compare total time with direct submission. A shorter CPU call can still take longer on the GPU.
 
 ## Time a kernel
 

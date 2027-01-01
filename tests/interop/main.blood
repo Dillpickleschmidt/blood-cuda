@@ -57,6 +57,7 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     let bound = cuda.bind(ctx, entry, [.Device, .U32])?
     let streams = Streams { producer: queue, consumer: cuda.stream(ctx)? }
     check_owner(mut ctx, bound, streams)?
+    check_graphs(mut ctx, queue, bound)?
     let exits: [Exit; 3] = [.Normal, .Early, .Failure]
     for mode in exits {
         check_context(ctx, mode)?

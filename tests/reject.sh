@@ -17,7 +17,7 @@ reject() {
         echo "Blood accepted an invalid operation ($reason) in $code" >&2
         exit 1
     fi
-    grep -F "rejected $reason" result || {
+    grep -Fq "rejected $reason" result || {
         echo "Blood must reject this operation for $reason in $code" >&2
         cat result >&2
         exit 1
@@ -50,6 +50,33 @@ priv fn release_during_write(mut ctx: cuda.Context, host: cuda.Pinned)
     cuda.fill_pinned(ctx, host) { _, n =>
         cuda.unpin(mut ctx, host)?
         n
+    }?
+}'
+
+reject interop moved_read_param '
+priv fn keep_graph(graph: cuda.Graph) -> cuda.Graph { move graph }'
+reject interop sealed_field_read '
+priv fn raw_graph(graph: cuda.Graph) -> u64 { graph.handle }'
+reject interop service_wiring '
+priv fn replay(graph: cuda.Graph) needs { cuda.Driver } fails { cuda.Error } { graph.launch()? }'
+reject interop view_escapes '
+priv fn escape(target: cuda.Execution) -> Option<view cuda.Graph>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let saved: Option<view cuda.Graph> = .None
+    cuda.with_graph(target, { _ => }) { graph => saved = .Some(graph) }?
+    saved
+}'
+reject interop live_view '
+priv fn free_during_capture(mut ctx: cuda.Context, queue: cuda.Stream, data: cuda.Buffer)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    cuda.with_graph(cuda.on(ctx, queue), { _ => cuda.free(mut ctx, data)? }) { _ => }?
+}'
+reject interop live_view '
+priv fn unpin_during_replay(mut ctx: cuda.Context, queue: cuda.Stream, host: cuda.Pinned)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    cuda.with_graph(cuda.on(ctx, queue), { _ => }) { graph =>
+        cuda.unpin(mut ctx, host)?
+        graph.launch()?
     }?
 }'
 
