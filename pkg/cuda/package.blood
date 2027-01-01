@@ -4,6 +4,6 @@ Package {
     caps: []
     ffi: Ffi {
         linux: Link { c_sources: ["launch.c"] }
-        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "blood_cuda_launch", "memcpy", "memset", "strlen"]
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "blood_cuda_launch", "memcpy", "memset"]
     }
 }

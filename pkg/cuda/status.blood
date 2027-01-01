@@ -11,15 +11,9 @@ pub struct StatusInfo {
 }
 
 // Copy the string before closing libcuda because the driver owns the pointer.
-priv fn copy_cstr(ptr: u64) -> str needs { Driver } fails { Error } {
-    if ptr == 0 { fail .Cuda(CUDA_ERROR_INVALID_VALUE) }
-    let len = Driver.text_length(ptr)
-    let bytes = std.bytes.Bytes.zeroed(len)
-    if len != 0 {
-        let dst = bytes.slice_mut(0, len)
-        let _ = Driver.read_host(mut dst, ptr, len)
-    }
-    bytes.into_str_lossy()
+priv fn copy_cstr(ptr: Option<std.ffi.CStr>) -> str fails { Error } {
+    let .Some(text) = ptr else { fail .Cuda(CUDA_ERROR_INVALID_VALUE) }
+    try { text.to_str()? } catch { std.Malformed { .. } => fail .Cuda(CUDA_ERROR_INVALID_VALUE) }
 }
 
 /// Look up a driver error even if context creation failed.
@@ -30,9 +24,9 @@ pub fn status_info(status: i32) -> StatusInfo needs { Driver } fails { Error } {
     defer { let _ = Driver.close(lib) }
     let get_name = symbol(lib, c"cuGetErrorName")?
     let get_string = symbol(lib, c"cuGetErrorString")?
-    let name_ptr = 0u64
+    let name_ptr: Option<std.ffi.CStr> = .None
     check(Driver.error_name(get_name, status, mut name_ptr))?
-    let desc_ptr = 0u64
+    let desc_ptr: Option<std.ffi.CStr> = .None
     check(Driver.error_string(get_string, status, mut desc_ptr))?
     let name = copy_cstr(name_ptr)?
     let description = copy_cstr(desc_ptr)?
