@@ -161,3 +161,8 @@ priv fn escape(target: cuda.Execution, a: cuda.ComplexMatrix<f32>, work: cuda.Bu
     }?
     saved
 }'
+
+reject interop service_wiring '
+priv fn unguarded(mut ctx: cuda.Context, queue: cuda.Stream) needs { cuda.Driver } fails { cuda.Error } {
+    cuda.with_scratch<u32>(mut ctx, queue, 1) { _, _ => }?
+}'

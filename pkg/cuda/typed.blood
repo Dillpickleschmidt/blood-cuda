@@ -4,12 +4,17 @@ namespace cuda
 @derive(Copy)
 pub struct DeviceView<T> { priv buffer: Buffer }
 
+priv fn allocation_bytes<T>(count: u64) -> u64 fails { Error } {
+    let width = std.mem.size_of<T>()
+    if width == 0 { fail .Bounds }
+    if count == 0 || count > std.u64.MAX / width { fail .Bounds }
+    count * width
+}
+
 /// Allocate count elements. A zero byte count or size overflow returns Bounds.
 /// Release the root allocation with free(mut ctx, data.raw()).
 pub fn allocate_typed<T: std.Copy>(mut ctx: Context, count: u64) -> DeviceView<T> needs { Driver } fails { Error } {
-    let width = std.mem.size_of<T>()
-    if width == 0 || count > std.u64.MAX / width { fail .Bounds }
-    let buffer = allocate(mut ctx, count * width)?
+    let buffer = allocate(mut ctx, allocation_bytes<T>(count)?)?
     let result = try device_view<T>(ctx, buffer)
     if result is .Err(_) { free(mut ctx, buffer)? }
     result?
