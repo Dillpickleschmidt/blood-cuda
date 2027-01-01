@@ -1,0 +1,275 @@
+/// Validate cuFFT shapes, packed real-transform dimensions, strides, and byte extents.
+namespace cufft
+
+@derive(Copy, Eq)
+pub enum Error { Status(i32), InvalidLayout, Workspace(u64) }
+
+@derive(Copy, Eq)
+pub enum Precision { Single, Double }
+
+@derive(Copy, Eq)
+pub enum Transform { Complex, RealToComplex, ComplexToReal }
+
+/// Row-major logical transform dimensions, with the last axis fastest.
+@derive(Copy, Eq)
+pub enum Shape {
+    D1(i32),
+    D2(i32, i32),
+    D3(i32, i32, i32)
+}
+
+/// Custom element stride, batch distance, and optional embedded storage dimensions.
+@derive(Copy, Eq)
+pub struct Strides {
+    pub stride: i32 = 1
+    pub distance: Option<i32> = .None
+    pub embed: Option<Shape> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Layout { Contiguous, Interleaved, Strided(Strides) }
+
+pub struct Spec {
+    pub shape: Shape
+    pub transform: Transform = .Complex
+    pub precision: Precision = .Single
+    pub batch: i32 = 1
+    pub input: Layout = .Contiguous
+    pub output: Layout = .Contiguous
+    pub workspace: Option<cuda.Buffer> = .None
+}
+
+/// Checked element and byte counts required for a plan's input and output buffers.
+@derive(Copy, Eq)
+pub struct Extents {
+    pub input_elements: u64
+    pub output_elements: u64
+    pub input_bytes: u64
+    pub output_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct Dims {
+    rank: i32
+    d0: i32
+    d1: i32
+    d2: i32
+}
+
+@derive(Copy, Eq)
+priv struct Side {
+    embed: Dims
+    stride: i32
+    distance: i32
+    elements: u64
+    bytes: u64
+}
+
+priv struct SideQuery {
+    logical: Dims
+    layout: Layout
+    batch: i32
+    width: u64
+    require_disjoint: bool
+}
+
+@derive(Copy)
+priv struct StrideSpan {
+    embed: Dims
+    stride: i32
+    distance: Option<i32>
+}
+
+priv struct Resolved {
+    dims: Dims
+    batch: i32
+    transform: Transform
+    precision: Precision
+    input: Side
+    output: Side
+    in_place_safe: bool
+    workspace: Option<cuda.Buffer>
+}
+
+priv const MAX_ELEMENTS: u64 = 2147483647
+priv const C2C: i32 = 0x29
+priv const R2C: i32 = 0x2a
+priv const C2R: i32 = 0x2c
+priv const Z2Z: i32 = 0x69
+priv const D2Z: i32 = 0x6a
+priv const Z2D: i32 = 0x6c
+
+priv fn real_width(precision: Precision) -> u64 {
+    if precision is .Double { 8 } else { 4 }
+}
+
+priv fn complex_width(precision: Precision) -> u64 {
+    2 * real_width(precision)
+}
+
+priv fn cufft_type(transform: Transform, precision: Precision) -> i32 {
+    if precision is .Double {
+        if transform is .RealToComplex { return D2Z }
+        if transform is .ComplexToReal { return Z2D }
+        return Z2Z
+    }
+    if transform is .RealToComplex { return R2C }
+    if transform is .ComplexToReal { return C2R }
+    C2C
+}
+
+priv fn unpack_shape(shape: Shape) -> Dims fails { Error } {
+    let dims = match shape {
+        .D1(nx) => Dims { rank: 1, d0: nx, d1: 1, d2: 1 },
+        .D2(nx, ny) => Dims { rank: 2, d0: nx, d1: ny, d2: 1 },
+        .D3(nx, ny, nz) => Dims { rank: 3, d0: nx, d1: ny, d2: nz }
+    }
+    if dims.d0 <= 0 { fail .InvalidLayout }
+    if dims.d1 <= 0 { fail .InvalidLayout }
+    if dims.d2 <= 0 { fail .InvalidLayout }
+    dims
+}
+
+priv fn pack_inner(dims: Dims) -> Dims {
+    if dims.rank == 1 { return Dims { rank: 1, d0: dims.d0 / 2 + 1, d1: 1, d2: 1 } }
+    if dims.rank == 2 { return Dims { rank: 2, d0: dims.d0, d1: dims.d1 / 2 + 1, d2: 1 } }
+    Dims { rank: 3, d0: dims.d0, d1: dims.d1, d2: dims.d2 / 2 + 1 }
+}
+
+priv fn mul_limit(a: u64, b: u64, limit: u64) -> u64 fails { Error } {
+    if b != 0 && a > limit / b { fail .InvalidLayout }
+    a * b
+}
+
+priv fn add_limit(a: u64, b: u64, limit: u64) -> u64 fails { Error } {
+    if a > limit - b { fail .InvalidLayout }
+    a + b
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn volume(dims: Dims) -> u64 fails { Error } {
+    let xy = mul_limit(dims.d0.to_u64(), dims.d1.to_u64(), MAX_ELEMENTS)?
+    mul_limit(xy, dims.d2.to_u64(), MAX_ELEMENTS)?
+}
+
+priv fn max_coord(logical: Dims, embed: Dims) -> u64 {
+    let x = (logical.d0 - 1).to_u64()
+    if logical.rank == 1 { return x }
+    let xy = x * embed.d1.to_u64() + (logical.d1 - 1).to_u64()
+    if logical.rank == 2 { return xy }
+    xy * embed.d2.to_u64() + (logical.d2 - 1).to_u64()
+}
+
+priv fn resolve_embed(logical: Dims, custom: Option<Shape>) -> Dims fails { Error } {
+    let .Some(shape) = custom else { return logical }
+    let embed = unpack_shape(shape)?
+    if embed.rank != logical.rank { fail .InvalidLayout }
+    if embed.d0 < logical.d0 { fail .InvalidLayout }
+    if embed.d1 < logical.d1 { fail .InvalidLayout }
+    if embed.d2 < logical.d2 { fail .InvalidLayout }
+    embed
+}
+
+priv fn check_disjoint(query: SideQuery, span: StrideSpan, distance: i32, max_p: u64) fails { Error } {
+    if !query.require_disjoint || query.batch <= 1 { return }
+    let s = span.stride.to_u64()
+    let d = distance.to_u64()
+    // The first common offset is s / gcd(d, s) batches and d / gcd(d, s) elements away.
+    let g = gcd(d, s)
+    if s / g < query.batch.to_u64() && d / g <= max_p { fail .InvalidLayout }
+}
+
+priv fn finish_side(query: SideQuery, span: StrideSpan) -> Side fails { Error } {
+    if span.stride <= 0 { fail .InvalidLayout }
+    let embed_vol = volume(span.embed)?
+    let max_p = max_coord(query.logical, span.embed)
+    let inner = mul_limit(max_p, span.stride.to_u64(), MAX_ELEMENTS - 1)?
+    let distance = if span.distance is .Some(d) {
+        if d <= 0 { fail .InvalidLayout }
+        d
+    } else if query.batch == 1 {
+        (inner + 1).to_i32()
+    } else {
+        mul_limit(embed_vol, span.stride.to_u64(), MAX_ELEMENTS)?.to_i32()
+    }
+    check_disjoint(query, span, distance, max_p)?
+    let outer = mul_limit((query.batch - 1).to_u64(), distance.to_u64(), MAX_ELEMENTS - 1)?
+    let elements = add_limit(outer, inner, MAX_ELEMENTS - 1)? + 1
+    Side {
+        embed: span.embed, stride: span.stride, distance,
+        elements, bytes: elements * query.width
+    }
+}
+
+priv fn resolve_side(query: SideQuery) -> Side fails { Error } {
+    let span = match query.layout {
+        .Contiguous => StrideSpan { embed: query.logical, stride: 1, distance: .None },
+        .Interleaved => StrideSpan { embed: query.logical, stride: query.batch, distance: .Some(1) },
+        .Strided(s) => StrideSpan {
+            embed: resolve_embed(query.logical, s.embed)?,
+            stride: s.stride,
+            distance: s.distance
+        }
+    }
+    finish_side(query, span)?
+}
+
+priv fn resolve(spec: Spec) -> Resolved fails { Error } {
+    if spec.batch <= 0 { fail .InvalidLayout }
+    let dims = unpack_shape(spec.shape)?
+    let packed = pack_inner(dims)
+    let in_dims = if spec.transform is .ComplexToReal { packed } else { dims }
+    let out_dims = if spec.transform is .RealToComplex { packed } else { dims }
+    let in_width = if spec.transform is .RealToComplex {
+        real_width(spec.precision)
+    } else {
+        complex_width(spec.precision)
+    }
+    let out_width = if spec.transform is .ComplexToReal {
+        real_width(spec.precision)
+    } else {
+        complex_width(spec.precision)
+    }
+    // Complex-to-real transforms overwrite input, so their input batches must be disjoint.
+    let in_query = SideQuery {
+        logical: in_dims, layout: spec.input, batch: spec.batch,
+        width: in_width, require_disjoint: spec.transform is .ComplexToReal
+    }
+    let out_query = SideQuery {
+        logical: out_dims, layout: spec.output, batch: spec.batch,
+        width: out_width, require_disjoint: true
+    }
+    let input = resolve_side(in_query)?
+    let output = resolve_side(out_query)?
+    let in_place_safe = (spec.transform is .Complex) && input == output
+    Resolved {
+        dims, batch: spec.batch, transform: spec.transform, precision: spec.precision,
+        input, output, in_place_safe, workspace: spec.workspace
+    }
+}
+
+/// Validate a plan specification and compute its required input and output buffer sizes.
+/// # Errors
+/// Invalid dimensions, strides, distances, embedded shapes, overlapping write layouts, or overflow return InvalidLayout.
+pub fn extents(spec: Spec) -> Extents fails { Error } {
+    sizes(resolve(spec)?)
+}
+
+priv fn sizes(resolved: Resolved) -> Extents {
+    Extents {
+        input_elements: resolved.input.elements,
+        output_elements: resolved.output.elements,
+        input_bytes: resolved.input.bytes,
+        output_bytes: resolved.output.bytes
+    }
+}

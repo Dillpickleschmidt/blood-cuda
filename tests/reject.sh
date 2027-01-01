@@ -85,9 +85,14 @@ priv fn upload(ctx: cuda.Context, data: cuda.DeviceView<u16>) needs { cuda.Drive
     data.upload_f32(ctx, [1.0])?
 }'
 reject interop type_mismatch '
-priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<f64>)
+priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<f64>, out: cuda.DeviceView<f32>)
     needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
-    cufft.forward_f32(plan, data)?
+    cufft.forward_out(plan, data, out)?
+}'
+reject interop trait_impl '
+priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<u32>)
+    needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
+    cufft.forward(plan, data)?
 }'
 reject interop linear_not_consumed '
 priv fn forget(mut ctx: cuda.Context, queue: cuda.Stream) needs { cuda.Driver } fails { cuda.Error } {

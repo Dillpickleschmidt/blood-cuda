@@ -1,0 +1,144 @@
+/// Provide host 1D/2D/3D DFT oracles, index helpers, and finite checks for cuFFT tests.
+namespace interop
+
+@derive(Copy)
+priv struct Grid {
+    nx: u64
+    ny: u64
+    nz: u64
+}
+
+@derive(Copy)
+priv struct SideMap {
+    e1: u64
+    e2: u64
+    stride: u64
+    dist: u64
+}
+
+@derive(Copy)
+priv struct Complex64 {
+    re: f64
+    im: f64
+}
+
+@derive(Copy)
+priv struct SignalPoint {
+    batch: u64
+    x: u64
+    y: u64
+    z: u64
+}
+
+priv fn shape_grid(shape: cufft.Shape) -> Grid {
+    match shape {
+        .D1(nx) => Grid { nx: nx.to_u64(), ny: 1, nz: 1 },
+        .D2(nx, ny) => Grid { nx: nx.to_u64(), ny: ny.to_u64(), nz: 1 },
+        .D3(nx, ny, nz) => Grid { nx: nx.to_u64(), ny: ny.to_u64(), nz: nz.to_u64() }
+    }
+}
+
+priv fn packed_shape_grid(shape: cufft.Shape) -> Grid {
+    match shape {
+        .D1(nx) => Grid { nx: (nx / 2 + 1).to_u64(), ny: 1, nz: 1 },
+        .D2(nx, ny) => Grid { nx: nx.to_u64(), ny: (ny / 2 + 1).to_u64(), nz: 1 },
+        .D3(nx, ny, nz) => Grid { nx: nx.to_u64(), ny: ny.to_u64(), nz: (nz / 2 + 1).to_u64() }
+    }
+}
+
+priv fn grid_size(g: Grid) -> u64 { g.nx * g.ny * g.nz }
+
+priv fn decode_point(g: Grid, batch: u64, flat: u64) -> SignalPoint {
+    let z = flat % g.nz
+    let xy = flat / g.nz
+    let y = xy % g.ny
+    let x = xy / g.ny
+    SignalPoint { batch, x, y, z }
+}
+
+priv fn map_index(m: SideMap, p: SignalPoint) -> u64 {
+    p.batch * m.dist + ((p.x * m.e1 + p.y) * m.e2 + p.z) * m.stride
+}
+
+priv fn contiguous_map(g: Grid) -> SideMap {
+    SideMap { e1: g.ny, e2: g.nz, stride: 1, dist: grid_size(g) }
+}
+
+priv fn interleaved_map(g: Grid, batch: u64) -> SideMap {
+    SideMap { e1: g.ny, e2: g.nz, stride: batch, dist: 1 }
+}
+
+priv fn close_f64(actual: f64, expected: f64, tol: f64) -> bool {
+    std.f64.is_finite(actual) && (actual - expected).abs() <= tol
+}
+
+priv fn to_f32_vec(src: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0)
+    for i in 0u64..src.len() { out[i] = src[i].to_f32() }
+    out
+}
+
+priv fn to_f64_vec(src: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(src.len(), 0.0)
+    for i in 0u64..src.len() { out[i] = src[i].to_f64() }
+    out
+}
+
+priv fn sample_real(p: SignalPoint) -> f64 {
+    let tag = ((p.batch * 13 + p.x * 7 + p.y * 5 + p.z * 3) % 11).to_f64() - 5.0
+    0.35 * (p.batch + 1).to_f64() + 0.25 * p.x.to_f64() - 0.18 * p.y.to_f64() +
+        0.11 * p.z.to_f64() + 0.17 * tag
+}
+
+priv fn sample_complex(p: SignalPoint) -> Complex64 {
+    let im_tag = ((p.batch * 5 + p.x * 3 + p.y * 11 + p.z * 7) % 9).to_f64() - 4.0
+    Complex64 {
+        re: sample_real(p),
+        im: -0.22 * (p.batch + 1).to_f64() + 0.14 * p.x.to_f64() + 0.19 * p.y.to_f64() -
+            0.09 * p.z.to_f64() + 0.13 * im_tag
+    }
+}
+
+priv fn dft_phase(g: Grid, k: SignalPoint, n: SignalPoint, sign: f64) -> f64 {
+    let fx = (k.x * n.x).to_f64() / g.nx.to_f64()
+    let fy = (k.y * n.y).to_f64() / g.ny.to_f64()
+    let fz = (k.z * n.z).to_f64() / g.nz.to_f64()
+    sign * 2.0 * std.f64.PI * (fx + fy + fz)
+}
+
+priv fn dft_bin(g: Grid, src: [Complex64], k: SignalPoint, sign: f64) -> Complex64 {
+    let acc_re = 0.0f64
+    let acc_im = 0.0f64
+    let total = grid_size(g)
+    for flat in 0u64..total {
+        let n = decode_point(g, k.batch, flat)
+        let val = src[flat]
+        let (s, c) = std.f64.sin_cos(dft_phase(g, k, n, sign))
+        acc_re += val.re * c - val.im * s
+        acc_im += val.re * s + val.im * c
+    }
+    Complex64 { re: acc_re, im: acc_im }
+}
+
+priv fn build_batch(g: Grid, batch: u64, real_only: bool) -> Vec<Complex64> {
+    let total = grid_size(g)
+    let out: Vec<Complex64> = Vec.filled(total, Complex64 { re: 0.0, im: 0.0 })
+    for flat in 0u64..total {
+        let p = decode_point(g, batch, flat)
+        out[flat] = if real_only {
+            Complex64 { re: sample_real(p), im: 0.0 }
+        } else {
+            sample_complex(p)
+        }
+    }
+    out
+}
+
+priv fn assert_unchanged(actual: [f64], expected: [f64], label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(actual.len() == expected.len(), "$label length must match")?
+    for i in 0u64..actual.len() {
+        expect(std.f64.is_finite(actual[i]) && actual[i] == expected[i],
+            "$label must stay unmodified at index $i")?
+    }
+}

@@ -1,0 +1,242 @@
+/// Verify 1D/2D/3D complex cuFFT plans (C2C/Z2Z) out-of-place, in-place, strided, and workspaces.
+namespace interop
+
+priv struct ComplexCase {
+    shape: cufft.Shape
+    grid: Grid
+    batch: u64
+    in_layout: cufft.Layout
+    out_layout: cufft.Layout
+    in_map: SideMap
+    out_map: SideMap
+    label: str
+}
+
+priv fn fill_complex(cfg: ComplexCase, count: u64) -> Vec<f64> {
+    let buf: Vec<f64> = Vec.filled(count * 2, 0.0)
+    let total = grid_size(cfg.grid)
+    for b in 0u64..cfg.batch {
+        for flat in 0u64..total {
+            let p = decode_point(cfg.grid, b, flat)
+            let v = sample_complex(p)
+            let at = map_index(cfg.in_map, p) * 2
+            buf[at] = v.re
+            buf[at + 1] = v.im
+        }
+    }
+    buf
+}
+
+priv fn verify_complex(cfg: ComplexCase, got: [f64], sign: f64, tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    let total = grid_size(cfg.grid)
+    for b in 0u64..cfg.batch {
+        let batch_src = build_batch(cfg.grid, b, false)
+        for flat in 0u64..total {
+            let k = decode_point(cfg.grid, b, flat)
+            let want = dft_bin(cfg.grid, batch_src.view_of(), k, sign)
+            let at = map_index(cfg.out_map, k) * 2
+            expect(close_f64(got[at], want.re, tol), "${cfg.label} real mismatch")?
+            expect(close_f64(got[at + 1], want.im, tol), "${cfg.label} imag mismatch")?
+        }
+    }
+}
+
+priv fn contiguous_complex(shape: cufft.Shape, batch: u64, label: str) -> ComplexCase {
+    let g = shape_grid(shape)
+    let map = contiguous_map(g)
+    ComplexCase {
+        shape, grid: g, batch,
+        in_layout: .Contiguous, out_layout: .Contiguous,
+        in_map: map, out_map: map, label: label.clone()
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread with a live stream from it, and match the case maps to its shape, batch, and layouts.
+/// # Errors
+/// Fails if CUDA memory calls, cuFFT C2C plan creation or execution, or DFT and input checks fail.
+priv fn run_c2c_out(mut ctx: cuda.Context, queue: cuda.Stream, cfg: ComplexCase)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let spec = cufft.Spec {
+        shape: cfg.shape, transform: .Complex, precision: .Single,
+        batch: cfg.batch.to_i32(), input: cfg.in_layout, output: cfg.out_layout
+    }
+    let ext = cufft.extents(spec)?
+    let host_in = to_f32_vec(fill_complex(cfg, ext.input_elements).view_of())
+    let dev_in = cuda.allocate_typed<f32>(mut ctx, ext.input_elements * 2)?
+    let dev_out = cuda.allocate_typed<f32>(mut ctx, ext.output_elements * 2)?
+    defer cuda.free(mut ctx, dev_in.raw())?
+    defer cuda.free(mut ctx, dev_out.raw())?
+    dev_in.upload_f32(ctx, host_in.view_of())?
+    cuda.sync(ctx)?
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        expect(plan.extents().input_bytes == ext.input_bytes && plan.extents().output_bytes == ext.output_bytes,
+            "${cfg.label} plan bytes match extents")?
+        cufft.forward_out(plan, dev_in, dev_out)?
+    }?
+    let got: Vec<f32> = Vec.filled(ext.output_elements * 2, 0.0)
+    let dst = got.view_of_mut()
+    dev_out.download_f32(ctx, mut dst)?
+    let got_f64 = to_f64_vec(got.view_of())
+    verify_complex(cfg, got_f64.view_of(), -1.0, 2e-4)?
+    let check_in: Vec<f32> = Vec.filled(ext.input_elements * 2, 0.0)
+    let in_dst = check_in.view_of_mut()
+    dev_in.download_f32(ctx, mut in_dst)?
+    let check_f64 = to_f64_vec(check_in.view_of())
+    let orig_f64 = to_f64_vec(host_in.view_of())
+    assert_unchanged(check_f64.view_of(), orig_f64.view_of(), cfg.label)?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread with a live stream from it, and match the case maps to its shape, batch, and layouts.
+/// # Errors
+/// Fails if CUDA memory calls, cuFFT Z2Z plan creation or execution, or forward and inverse checks fail.
+priv fn run_z2z_roundtrip(mut ctx: cuda.Context, queue: cuda.Stream, cfg: ComplexCase)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let spec = cufft.Spec {
+        shape: cfg.shape, transform: .Complex, precision: .Double,
+        batch: cfg.batch.to_i32(), input: cfg.in_layout, output: cfg.out_layout
+    }
+    let ext = cufft.extents(spec)?
+    let host_in = fill_complex(cfg, ext.input_elements)
+    let dev_in = cuda.allocate_typed<f64>(mut ctx, ext.input_elements * 2)?
+    let dev_mid = cuda.allocate_typed<f64>(mut ctx, ext.output_elements * 2)?
+    let dev_back = cuda.allocate_typed<f64>(mut ctx, ext.output_elements * 2)?
+    defer cuda.free(mut ctx, dev_in.raw())?
+    defer cuda.free(mut ctx, dev_mid.raw())?
+    defer cuda.free(mut ctx, dev_back.raw())?
+    dev_in.upload_f64(ctx, host_in.view_of())?
+    cuda.sync(ctx)?
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        cufft.forward_out(plan, dev_in, dev_mid)?
+        cufft.inverse_out(plan, dev_mid, dev_back)?
+    }?
+    let mid: Vec<f64> = Vec.filled(ext.output_elements * 2, 0.0)
+    let mid_dst = mid.view_of_mut()
+    dev_mid.download_f64(ctx, mut mid_dst)?
+    verify_complex(cfg, mid.view_of(), -1.0, 1e-11)?
+    let back: Vec<f64> = Vec.filled(ext.output_elements * 2, 0.0)
+    let back_dst = back.view_of_mut()
+    dev_back.download_f64(ctx, mut back_dst)?
+    let scale = grid_size(cfg.grid).to_f64()
+    for i in 0u64..back.len() {
+        expect(close_f64(back[i], host_in[i] * scale, 1e-11), "${cfg.label} inverse mismatch at $i")?
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA memory calls, strided Z2Z execution, DFT verification, or sentinel checks fail.
+priv fn check_strided_padded_z2z(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let in_s = cufft.Strides { stride: 2, embed: .Some(.D2(3, 6)) }
+    let out_s = cufft.Strides { stride: 3, distance: .Some(60), embed: .Some(.D2(3, 6)) }
+    let cfg = ComplexCase {
+        shape: .D2(3, 5), grid: Grid { nx: 3, ny: 5, nz: 1 }, batch: 2,
+        in_layout: .Strided(in_s), out_layout: .Strided(out_s),
+        in_map: SideMap { e1: 6, e2: 1, stride: 2, dist: 36 },
+        out_map: SideMap { e1: 6, e2: 1, stride: 3, dist: 60 },
+        label: "2D strided padded Z2Z"
+    }
+    let spec = cufft.Spec {
+        shape: cfg.shape, transform: .Complex, precision: .Double, batch: 2,
+        input: cfg.in_layout, output: cfg.out_layout
+    }
+    let ext = cufft.extents(spec)?
+    let host_in = fill_complex(cfg, ext.input_elements)
+    let sentinel = -777.25f64
+    let host_out: Vec<f64> = Vec.filled(ext.output_elements * 2, sentinel)
+    let dev_in = cuda.allocate(mut ctx, ext.input_bytes)?
+    let dev_out = cuda.allocate(mut ctx, ext.output_bytes)?
+    defer cuda.free(mut ctx, dev_in)?
+    defer cuda.free(mut ctx, dev_out)?
+    cuda.upload_f64(ctx, dev_in, 0, host_in.view_of())?
+    cuda.upload_f64(ctx, dev_out, 0, host_out.view_of())?
+    cuda.sync(ctx)?
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        cufft.forward_out(plan, dev_in, dev_out)?
+    }?
+    let dst = host_out.view_of_mut()
+    cuda.download_f64(ctx, dev_out, 0, mut dst)?
+    verify_complex(cfg, host_out.view_of(), -1.0, 1e-11)?
+    expect(host_out[2] == sentinel && host_out[3] == sentinel, "Stride gap must stay untouched")?
+    expect(host_out[30] == sentinel && host_out[31] == sentinel, "Row padding must stay untouched")?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA memory calls, the workspace probe, overlap rejection, in-place Z2Z execution, or DFT checks fail.
+priv fn check_multid_inplace_and_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let cfg = contiguous_complex(.D3(2, 3, 4), 2, "3D in-place Z2Z with workspace")
+    let base_spec = cufft.Spec { shape: cfg.shape, precision: .Double, batch: 2 }
+    let ext = cufft.extents(base_spec)?
+    let dev = cuda.allocate(mut ctx, ext.input_bytes)?
+    defer cuda.free(mut ctx, dev)?
+    let tiny = cuda.slice(dev, 0, 1)?
+    let probe = cufft.Spec {
+        shape: cfg.shape, precision: .Double, batch: 2, workspace: .Some(tiny)
+    }
+    let required = try {
+        cufft.with_plan(cuda.on(ctx, queue), probe, []) { plan =>
+            expect(plan.work_bytes <= 1, "Tiny workspace accepted only when plan needs <= 1 byte")?
+        }?
+        0u64
+    } catch { cufft.Error.Workspace(bytes) => bytes, _ => ? }
+    let work = cuda.allocate(mut ctx, std.num.max(required, ext.input_bytes))?
+    defer cuda.free(mut ctx, work)?
+    let host = fill_complex(cfg, ext.input_elements)
+    cuda.upload_f64(ctx, dev, 0, host.view_of())?
+    cuda.sync(ctx)?
+    let run_spec = cufft.Spec {
+        shape: cfg.shape, precision: .Double, batch: 2, workspace: .Some(work)
+    }
+    cufft.with_plan(cuda.on(ctx, queue), run_spec, []) { plan =>
+        expect_invalid_op(plan, .Forward, Pair { a: work, b: work }, "Data must not overlap workspace")?
+        cufft.forward(plan, dev)?
+    }?
+    let got: Vec<f64> = Vec.filled(ext.output_elements * 2, 0.0)
+    let dst = got.view_of_mut()
+    cuda.download_f64(ctx, dev, 0, mut dst)?
+    verify_complex(cfg, got.view_of(), -1.0, 1e-11)?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if any complex C2C or Z2Z CUDA call, cuFFT transform, or assertion fails.
+priv fn check_fft_complex(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    run_c2c_out(mut ctx, queue, contiguous_complex(.D1(8), 2, "1D even C2C out-of-place"))?
+    run_z2z_roundtrip(mut ctx, queue, contiguous_complex(.D1(7), 2, "1D odd Z2Z round-trip"))?
+    run_c2c_out(mut ctx, queue, contiguous_complex(.D2(4, 5), 2, "2D batched C2C out-of-place"))?
+    run_c2c_out(mut ctx, queue, contiguous_complex(.D3(2, 3, 5), 2, "3D odd batched C2C out-of-place"))?
+
+    let g_asym = shape_grid(.D1(5))
+    run_c2c_out(mut ctx, queue, ComplexCase {
+        shape: .D1(5), grid: g_asym, batch: 3,
+        in_layout: .Interleaved, out_layout: .Contiguous,
+        in_map: interleaved_map(g_asym, 3), out_map: contiguous_map(g_asym),
+        label: "1D asymmetric interleaved-to-contiguous C2C"
+    })?
+
+    let g2_int = shape_grid(.D2(3, 4))
+    let map2_int = interleaved_map(g2_int, 2)
+    run_z2z_roundtrip(mut ctx, queue, ComplexCase {
+        shape: .D2(3, 4), grid: g2_int, batch: 2,
+        in_layout: .Interleaved, out_layout: .Interleaved,
+        in_map: map2_int, out_map: map2_int,
+        label: "2D interleaved Z2Z round-trip"
+    })?
+
+    check_strided_padded_z2z(mut ctx, queue)?
+    check_multid_inplace_and_workspace(mut ctx, queue)?
+}

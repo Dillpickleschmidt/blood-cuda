@@ -17,14 +17,14 @@ priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
     let doubles = cuda.device_view<f64>(ctx, raw)?
     data.upload_f32(ctx, [7.0, 8.0, 1.0, 0.0, 2.0, 0.0])?
     cuda.sync(ctx)?
-    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length: 2 }, []) { plan =>
+    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { shape: .D1(2) }, []) { plan =>
         let mismatch = try {
-            cufft.forward_f64(plan, doubles)?
+            cufft.forward(plan, doubles)?
             false
         } catch { cufft.Error.InvalidLayout => true, _ => ? }
         expect(mismatch, "A single precision plan must reject double precision storage")?
-        cufft.forward_f32(plan, part)?
-        cufft.inverse_f32(plan, part)?
+        cufft.forward(plan, part)?
+        cufft.inverse(plan, part)?
     }?
     let result: [f32; 6] = [0.0; 6]
     data.download_f32(ctx, mut result)?
@@ -32,9 +32,9 @@ priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
         "The unscaled FFT round trip must double only the two complex values in the slice")?
     doubles.upload_f64(ctx, [3.0, 0.0, 2.0, 0.0])?
     cuda.sync(ctx)?
-    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { length: 2, precision: .Double }, []) { plan =>
-        cufft.forward_f64(plan, doubles)?
-        cufft.inverse_f64(plan, doubles)?
+    cufft.with_plan(cuda.on(ctx, queue), cufft.Spec { shape: .D1(2), precision: .Double }, []) { plan =>
+        cufft.forward(plan, doubles)?
+        cufft.inverse(plan, doubles)?
     }?
     let pair: [f64; 4] = [0.0; 4]
     doubles.download_f64(ctx, mut pair)?

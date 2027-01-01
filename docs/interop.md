@@ -159,54 +159,54 @@ Each package links its own NVIDIA library. See [library paths and tests](#run-th
 
 ## Run cuFFT
 
-Use matching cuFFT, nvJitLink, NVRTC, and nvcc versions. The tests use CUDA Toolkit 13.5.
+Use matching versions of cuFFT, nvJitLink, NVRTC, and nvcc.
 
 ```blood
-let spec = cufft.Spec { length: 8, batch: 2, layout: .Interleaved }
+let spec = cufft.Spec { shape: .D1(8), batch: 2, input: .Interleaved, output: .Interleaved }
 cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
     cufft.forward(plan, points)?
 }?
 ```
 
-Both directions run in place. Use `cufft.inverse(plan, points)?` for the
-inverse. cuFFT does not normalize either direction. A forward transform
-and its inverse multiply each sample by `length`. Divide by `length` to
-recover the original values.
-
-Use real and imaginary components in that order. The default precision
-is `.Single` (two `f32` values per sample, aligned to 8 bytes). For
-`precision: .Double`, use two `f64` values per sample and 16-byte alignment.
-Use `cuda.upload_f64` and `cuda.download_f64` with byte offsets.
-
-The default layout stores each transform in consecutive samples.
+Set `shape` to `.D1(n)`, `.D2(rows, columns)`, or `.D3(depth, rows, columns)`.
+The last axis changes fastest. Each batch is contiguous by default.
 For interleaved batches, adjacent samples belong to different transforms.
-Use positive dimensions with at most 2,147,483,647 samples in total.
+For padding or other strides, use `.Strided(cufft.Strides { stride, distance, embed })`.
+Strides and batch distances count elements on that side of the transform.
+Write batches must be disjoint. The overlap check includes gaps in embedded rows.
 
-To [reuse one plan with changing inputs](../tests/interop/reuse.blood),
-pin both host buffers on the plan's stream before `cufft.with_plan`.
-Inside the scope, repeat the write, upload, transform, download, and read.
+Use `cufft.extents(spec)?` or `plan.extents()` to size each buffer.
+Each side can span up to 2,147,483,647 elements. Use `cuda.Buffer` or a
+`cuda.DeviceView` of the matching scalar type. Store real and imaginary
+components in that order. Align all pointers, including real data and
+workspace, to 8 bytes for `.Single` (`f32`, default) or 16 for `.Double` (`f64`).
 
-Both `forward` and `inverse` queue work.
+| Transform            | In place                                   | Separate buffers             |
+| -------------------- | ------------------------------------------ | ---------------------------- |
+| `.Complex` (default) | `forward`, `inverse` with matching layouts | `forward_out`, `inverse_out` |
+| `.RealToComplex`     | —                                          | `real_to_complex`            |
+| `.ComplexToReal`     | —                                          | `complex_to_real`            |
+
+For a real transform, the complex side has `n / 2 + 1` elements along
+the last axis of length `n`. Supply a Hermitian spectrum for the inverse.
+**cuFFT can overwrite this spectrum.** Refill it before reuse or graph replay.
+After a forward and inverse transform, divide by the product of the logical dimensions.
+
 The scope waits for the stream before it destroys the plan.
-cuFFT allocates its own workspace by default. To reuse device memory,
-set `workspace: .Some(work)` in the spec. Align the workspace like the
-samples. An undersized buffer returns `cufft.Error.Workspace(bytes)`
-with the required size. A valid plan reports `plan.work_bytes`.
-Keep the workspace, input and callback data in separate ranges.
-Do not reuse a workspace across concurrent plans.
+To [reuse a plan](../tests/interop/reuse.blood), pin the host buffers before
+`with_plan` and repeat transfers and transforms inside its scope.
+cuFFT allocates workspace by default. For external workspace, set
+`workspace: .Some(work)`. A short buffer returns `cufft.Error.Workspace(bytes)`.
+A valid plan reports `plan.work_bytes`. Keep the workspace separate from
+input, output, callback data, and workspaces of concurrent plans.
 
-For a JIT load or store callback, compile device code with
-`nvcc --fatbin -dc -dlto -arch=native`. Pass a `cufft.Callback` with
-the symbol name, kind, LTO fatbin bytes and optional device data.
-Use the NVIDIA [LTO callback signatures](https://docs.nvidia.com/cuda/cufft/index.html)
-with an unsigned 64-bit offset. Use `cufftComplex` for single precision
-and `cufftDoubleComplex` for double precision. The plan selects the
-callback kind. It cannot check the type or alignment of user data.
-Supply enough memory for the callback and any pointers it uses.
-Keep that memory valid until the scope ends.
-See the [two-callback transform](../tests/interop/transforms.blood).
-Plans without callbacks request LTO with `NVFFT_PLAN_PROPERTY_INT64_PATIENT_JIT`.
-Allow extra time for the first plan. `cufft.Error.Status` carries the native error code.
+For [JIT callbacks](../tests/interop/transforms.blood), compile with
+`nvcc --fatbin -dc -dlto -arch=native`. Pass at most one `.Load` and one
+`.Store` callback. Use the NVIDIA [LTO signatures](https://docs.nvidia.com/cuda/cufft/index.html)
+with an unsigned 64-bit offset and the element type for that side of the plan.
+Keep callback data valid through the scope. The plan cannot check its type or alignment.
+Plans without callbacks request patient JIT. Allow extra time for the first plan.
+`cufft.Error.Status` carries the native error code.
 
 ## View complex matrices
 
@@ -347,8 +347,7 @@ sh tests/toolkit.sh interop compute-sanitizer --tool memcheck --leak-check full 
 
 ### Known cuFFT diagnostic
 
-On an RTX 3080 Laptop GPU with cuFFT 12.5.0.65, Compute Sanitizer
-reported one 4,335,936-byte allocation after destruction of a contiguous
-8,192-point double plan. A native cuFFT program gave the same result
-after one or three plans. The interleaved two-transform case passed
-the leak check with patient JIT enabled.
+With cuFFT 12.5.0.65 on an RTX 3080 Laptop GPU, the full leak check reports
+6,967,984 bytes for single precision and 4,335,936 bytes for double precision.
+A native C program reports the same two allocations after it creates and
+destroys the same 49 plan configurations once or 20 times each.

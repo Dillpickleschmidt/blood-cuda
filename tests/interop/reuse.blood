@@ -31,7 +31,7 @@ priv fn check_reuse(mut ctx: cuda.Context, queue: cuda.Stream)
     let read = Native.spectrum()
     let completed = 0u64
     let target = cuda.on(ctx, queue)
-    cufft.with_plan(target, cufft.Spec { length }, []) { plan =>
+    cufft.with_plan(target, cufft.Spec { shape: .D1(length) }, []) { plan =>
         for iteration in 0u64..65u64 {
             let amplitude = 64 - iteration
             if amplitude == 0 {

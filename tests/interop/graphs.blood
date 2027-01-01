@@ -43,7 +43,7 @@ priv fn check_graph_streams(mut ctx: cuda.Context)
 /// # Errors
 /// A CUDA operation fails, replay changes the wrong value, or a callback error is lost.
 priv fn check_graphs(mut ctx: cuda.Context, queue: cuda.Stream, entry: cuda.BoundKernel)
-    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
     check_graph_streams(mut ctx)?
     let data = cuda.allocate(mut ctx, 4)?
     defer cuda.free(mut ctx, data)?
@@ -79,9 +79,7 @@ priv fn check_graphs(mut ctx: cuda.Context, queue: cuda.Stream, entry: cuda.Boun
         false
     } catch { Failure.Expected => true, _ => ? }
     expect(records == 1 && failed, "Record once and preserve the replay error")?
-    cuda.with_native_stream(ctx, queue) { stream =>
-        expect(Native.query(stream.raw()) == 0, "A replay error must leave no pending work")?
-    }?
+    expect(cuda.stream_ready(ctx, queue)?, "A replay error must leave no pending work")?
     let bytes: [u8; 4] = [0; 4]
     cuda.download(ctx, data, 0, mut bytes)?
     expect(std.bytes.load_u32_le(bytes, 0) == 11, "Only the two launches must run the two kernels")?
