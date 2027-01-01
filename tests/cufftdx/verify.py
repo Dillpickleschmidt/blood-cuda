@@ -9,6 +9,7 @@ import numpy as np
 CASES = {
     "default": (1024, np.complex64),
     "tuned": (1024, np.complex64),
+    "roundtrip": (1024, np.complex64),
     "partial": (1024, np.complex64),
     "inverse": (1024, np.complex128),
     "small": (16, np.complex64),
@@ -25,13 +26,21 @@ def inputs(size, dtype):
         values.tofile(f"{size}-{dtype().itemsize}-{index}.bin")
 
 
+def reference(name, data, size):
+    if name == "roundtrip":
+        return data * size
+    if name == "inverse":
+        return np.fft.ifft(data) * size
+    return np.fft.fft(data)
+
+
 def check(name, size, dtype):
     worst = 0.0
     peak = 0.0
     for index in range(3):
         raw = np.fromfile(f"{size}-{dtype().itemsize}-{index}.bin", dtype).reshape(3, size)
         data = raw.astype(np.complex128)
-        expected = np.fft.ifft(data) * size if name == "inverse" else np.fft.fft(data)
+        expected = reference(name, data, size)
         actual = np.fromfile(f"{name}-{index}.out", dtype).reshape(expected.shape)
         error = np.abs(actual - expected)
         relative = np.linalg.norm(error) / np.linalg.norm(expected)

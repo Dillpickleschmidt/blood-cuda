@@ -50,6 +50,7 @@ The result owns the code. It has no live native descriptor.
 1. Use `let req = code.requirements()` after `let code = cufftdx.generate(spec)?`. Pass `req.cuda_header()?` as an NVRTC header.
    It declares the symbol from `req.symbol()` and defines the CUDA C++ type `FFT`.
    For multiple transforms, pass a distinct C++ type name to `req.cuda_header("MyFFT")?`.
+   The header reserves the namespace `blood_cufftdx_detail`.
 2. In the [caller kernel](../examples/device_fft/kernel/kernel.blood), allocate
    `FFT::value_type data[FFT::storage_size]` per thread. `FFT::value_type` is `float2` for FP32 and `double2` for FP64.
    Reserve `traits.shared_bytes` per block in dynamic shared memory with 16-byte alignment.
@@ -76,6 +77,8 @@ The result owns the code. It has no live native descriptor.
 Run `sh tests/mathdx/run.sh` to check failures and cleanup without a GPU or toolkit.
 The [GPU test](../tests/cufftdx/main.blood) requires Python and NumPy.
 It checks one direct launch and two graph replays with different data against a complex128 reference.
+The [round-trip test](../tests/cufftdx/round_trip.blood) calls a forward and an inverse FFT in one kernel.
+It checks that each output equals the input times the transform size.
 Both the relative L2 error and the peak error divided by the largest reference magnitude
 must be at most `1e-5` for FP32 and `1e-12` for FP64.
 On the RTX 5070 Ti, libmathdx 0.3.2 rejected a 1,019-point FFT. Version 0.5.0 supported it

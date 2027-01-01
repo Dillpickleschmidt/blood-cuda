@@ -24,12 +24,10 @@ priv fn sample(target: cuda.Execution, data: Data, index: u32, run: cuda.Executi
     std.sys.Fs.write("${data.name}-$index.out", bytes)?
 }
 
-priv fn exercise(mut ctx: cuda.Context, code: cufftdx.Generated, name: str, format: nvjitlink.Output)
-    needs { cuda.Driver, std.Unsafe, nvrtc.Library, nvjitlink.Library, std.sys.Fs }
-    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, cufftdx.Error, std.sys.IoError, Failure } {
-    let req = code.requirements()
+priv fn exercise(mut ctx: cuda.Context, req: cufftdx.Requirements, kernel: cuda.BoundKernel, name: str)
+    needs { cuda.Driver, std.Unsafe, std.sys.Fs }
+    fails { cuda.Error, cufftdx.Error, std.sys.IoError, Failure } {
     let shape = req.launch(3)?
-    let kernel = fft_kernel.prepare(ctx, code, format)?
     let size = req.spec().size
     let width = if req.spec().precision is .Single { 8u64 } else { 16u64 }
     let bytes = 3 * size.to_u64() * width
@@ -57,7 +55,8 @@ priv fn verify(mut ctx: cuda.Context, spec: cufftdx.Spec, name: str, format: nvj
     let code = cufftdx.generate(spec)?
     if req != code.requirements() || req.spec() != spec { fail .Contract }
     if req.traits().workspace_bytes != 0 || code.lto_ir().is_empty() { fail .Contract }
-    exercise(mut ctx, code, name, format)?
+    let kernel = fft_kernel.prepare(ctx, code, format)?
+    exercise(mut ctx, req, kernel, name)?
 }
 
 priv fn reject_invalid(target: cufftdx.Target) needs { cufftdx.Library } fails { Failure } {
@@ -86,12 +85,17 @@ priv fn reject_unsupported(target: cufftdx.Target) needs { cufftdx.Library } fai
     if !((try cufftdx.query(old)) is .Err(.Unsupported)) { fail .Support }
 }
 
-priv fn check_batch(req: cufftdx.Requirements) needs { nvrtc.Library } fails { Failure, cufftdx.Error, nvrtc.Error } {
+priv fn check_batch(req: cufftdx.Requirements) fails { Failure, cufftdx.Error } {
     if req.launch(3)?.grid_x != 2 || req.traits().block.y != 2 { fail .Contract }
     for count in [0u64, std.u64.MAX] {
         if !((try req.launch(count)) is .Err(.InvalidBatch)) { fail .Contract }
     }
-    if !((try req.cuda_header("bad-name")) is .Err(.InvalidIdentifier)) { fail .Contract }
+}
+
+priv fn check_names(req: cufftdx.Requirements) needs { nvrtc.Library } fails { Failure, cufftdx.Error, nvrtc.Error } {
+    for name in ["", "1FFT", "bad-name", "blood_cufftdx_detail", req.symbol().to_owned()] {
+        if !((try req.cuda_header(name)) is .Err(.InvalidIdentifier)) { fail .Contract }
+    }
     let headers = [nvrtc.Header { name: "size.cuh", source: req.cuda_header("size")? }]
     let _ = nvrtc.compile_lto("""
         #include "size.cuh"
@@ -109,8 +113,10 @@ priv fn cases(mut ctx: cuda.Context, target: cufftdx.Target)
     let pair = cufftdx.Spec { ffts_per_block: .Some(2), ..tuned }
     let req = cufftdx.query(pair)?
     check_batch(req)?
+    check_names(req)?
     verify(mut ctx, base, "default")?
     verify(mut ctx, tuned, "tuned")?
+    round_trip(mut ctx, tuned)?
     verify(mut ctx, pair, "partial", .Ptx)?
     verify(mut ctx, cufftdx.Spec { direction: .Inverse, precision: .Double, ..base }, "inverse")?
     verify(mut ctx, cufftdx.Spec { size: 16, target }, "small")?
