@@ -25,20 +25,25 @@ priv fn source() -> std.bytes.Bytes {
             st.global.f32 [p], z;
             ret;
         }
-        .visible .entry wide(
-            .param .u32 a, .param .u64 b, .param .u64 c, .param .u64 d,
-            .param .u64 e, .param .u64 f, .param .u64 g, .param .u64 h, .param .u64 dst
-        ) {
-            .reg .u32 x;
-            .reg .u64 p, y, z;
-            ld.param.u32 x, [a];
-            ld.param.u64 y, [b];
-            ld.param.u64 p, [dst];
-            cvt.u64.u32 z, x;
-            add.u64 z, z, y;
-            st.global.u64 [p], z;
-            ret;
-        }
+        """)
+    for slots in [32u64, 33u64] {
+        code.push_str(".visible .entry wide$slots(.param .u32 a, .param .u64 b, ")
+        for i in 3u64..slots { code.push_str(".param .u64 pad$i, ") }
+        code.push_str("""
+            .param .u64 dst) {
+                .reg .u32 x;
+                .reg .u64 p, y, z;
+                ld.param.u32 x, [a];
+                ld.param.u64 y, [b];
+                ld.param.u64 p, [dst];
+                cvt.u64.u32 z, x;
+                add.u64 z, z, y;
+                st.global.u64 [p], z;
+                ret;
+            }
+            """)
+    }
+    code.push_str("""
         .visible .entry aligned(.param .u32 a, .param .align 16 .b8 b[8]) { ret; }
         .visible .global .align 8 .u64 marker;
         .visible .entry mark() {
@@ -71,11 +76,13 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     let add = cuda.bind(ctx, entry, [.U32, .Device, .F32])?
     let shape = cuda.Launch { grid_x: 1, block_x: 1 }
     let mark = cuda.bind(ctx, cuda.kernel(ctx, module, c"mark")?, [])?
-    let out = cuda.allocate(mut ctx, 12)?
+    let out = cuda.allocate(mut ctx, 20)?
     cuda.zero(ctx, out)?
     cuda.sync(ctx)?
-    let second = cuda.slice(out, 4, 4)?
+    let bound_on_stream = cuda.slice(out, 4, 4)?
     let marker = cuda.slice(out, 8, 4)?
+    let direct = cuda.slice(out, 12, 4)?
+    let direct_on_stream = cuda.slice(out, 16, 4)?
     cuda.write_global(ctx, module, c"marker", [cuda.address(ctx, marker)?])?
     let queue = cuda.stream(ctx)?
     if !((try add.dispatch(ctx, shape, [])) is .Err(.BadLaunch)) { fail .Count }
@@ -84,29 +91,37 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     let before = std.perf.heap_allocs()
     mark.dispatch(ctx, shape, [])?
     add.dispatch(ctx, shape, [.U32(2), .Device(out), .F32(0.5)])?
-    add.dispatch_on(cuda.on(ctx, queue), shape, [.U32(5), .Device(second), .F32(-1.5)])?
+    add.dispatch_on(cuda.on(ctx, queue), shape, [.U32(5), .Device(bound_on_stream), .F32(-1.5)])?
+    cuda.dispatch(ctx, entry, shape, [.U32(6), .Device(direct), .F32(1.5)])?
+    cuda.dispatch_on(cuda.on(ctx, queue), entry, shape, [.U32(4), .Device(direct_on_stream), .F32(0.25)])?
     if std.perf.heap_allocs() != before { fail .Allocation }
     check_completion(ctx, queue)?
-    let result: Vec<f32> = Vec.filled(3, 0.0)
-    let dst = result.view_of_mut()
-    cuda.download_f32(ctx, out, 0, mut dst)?
-    let expected: [f32; 3] = [2.5, 3.5, 1.0]
+    let result: [f32; 5] = [0.0; 5]
+    cuda.download_f32(ctx, out, 0, mut result)?
+    let expected: [f32; 5] = [2.5, 3.5, 1.0, 7.5, 4.25]
     for i in 0u64..expected.len() {
         if result[i] != expected[i] { fail .Result }
     }
     cuda.free(mut ctx, out)?
-    let stale = try add.dispatch(ctx, shape, [.U32(2), .Device(second), .F32(0.5)])
+    let stale = try add.dispatch(ctx, shape, [.U32(2), .Device(bound_on_stream), .F32(0.5)])
     if !(stale is .Err(.InvalidBuffer)) { fail .Lifetime }
 }
 
-priv fn check_wide(mut ctx: cuda.Context, module: cuda.Module)
+priv fn check_wide(mut ctx: cuda.Context, entry: cuda.Kernel, slots: u64)
     needs { cuda.Driver } fails { cuda.Error, Failure } {
-    let wide = cuda.bind(ctx, cuda.kernel(ctx, module, c"wide")?,
-        [.U32, .U64, .U64, .U64, .U64, .U64, .U64, .U64, .Device])?
+    let params: Vec<cuda.Param> = Vec.filled(slots, .U64)
+    params[0] = .U32
+    params[slots - 1] = .Device
+    let wide = cuda.bind(ctx, entry, params.view_of())?
     let out = cuda.allocate(mut ctx, 8)?
     cuda.zero(ctx, out)?
-    wide.dispatch(ctx, cuda.Launch { grid_x: 1, block_x: 1 },
-        [.U32(3), .U64(0x100000000), .U64(0), .U64(0), .U64(0), .U64(0), .U64(0), .U64(0), .Device(out)])?
+    let args: Vec<cuda.Arg> = Vec.filled(slots, .U64(0))
+    args[0] = .U32(3)
+    args[1] = .U64(0x100000000)
+    args[slots - 1] = .Device(out)
+    let before = std.perf.heap_allocs()
+    wide.dispatch(ctx, cuda.Launch { grid_x: 1, block_x: 1 }, args.view_of())?
+    if slots * 8 == 256 && std.perf.heap_allocs() != before { fail .Allocation }
     let result: [u8; 8] = [0; 8]
     cuda.download(ctx, out, 0, mut result)?
     if std.bytes.load_u64_le(result, 0) != 0x100000003 { fail .WideResult }
@@ -124,7 +139,10 @@ pub fn main() fails { cuda.Error, Failure } {
             let entry = cuda.kernel(ctx, module, c"add")?
             check_layout(ctx, module, entry)?
             check_dispatch(mut ctx, module, entry)?
-            check_wide(mut ctx, module)?
+            let exact = cuda.kernel(ctx, module, c"wide32")?
+            let larger = cuda.kernel(ctx, module, c"wide33")?
+            check_wide(mut ctx, exact, 32)?
+            check_wide(mut ctx, larger, 33)?
             check_device_queries(mut ctx, info, entry)?
         }
     }

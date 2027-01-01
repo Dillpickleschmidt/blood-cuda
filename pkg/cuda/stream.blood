@@ -66,8 +66,7 @@ pub fn wait_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fail
 
 pub fn dispatch_on(target: Execution, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
     check_stream(target.ctx, target.queue)?
-    let data = pack(target.ctx, args)?
-    submit(target, entry, shape, data.view_of())?
+    submit_args(target, entry, shape, measure_args(args)?)?
 }
 
 /// A staging allocation belongs to one stream for its entire lifetime.
