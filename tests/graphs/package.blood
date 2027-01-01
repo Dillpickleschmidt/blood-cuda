@@ -1,0 +1,8 @@
+Package {
+    name: "graphs"
+    src: "."
+    entry: "graphs.main"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+}

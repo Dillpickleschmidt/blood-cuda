@@ -28,6 +28,7 @@ priv fn check_graph_streams(mut ctx: cuda.Context)
             cuda.with_context(0) { other =>
                 reject_graph(cuda.on(other, scoped), .WrongContext)?
                 reject_graph(cuda.on(current, scoped), .WrongContext)?
+                expect((try graph.upload()) is .Err(.WrongContext), "Upload must use the capture context")?
                 expect((try graph.launch()) is .Err(.WrongContext), "Replay must use the capture context")?
             }?
             graph.launch()?
