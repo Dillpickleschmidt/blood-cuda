@@ -1,0 +1,172 @@
+/// Compare cuFFT batching and graph replay on one or two streams.
+namespace bench
+
+priv const FRAMES: u64 = 8
+priv const SAMPLES: u64 = 1024
+priv const BINS: u64 = SAMPLES / 2 + 1
+priv const PAIRS: u64 = 512
+
+@derive(Copy)
+priv struct Frames {
+    input: cuda.DeviceView<f32>
+    output: cuda.DeviceView<f32>
+}
+
+@derive(Copy)
+priv struct Group {
+    plan: view cufft.Plan
+    frames: view Frames
+}
+
+priv fn half(data: Frames, offset: u64) -> Frames fails { cuda.Error } {
+    let inputs = FRAMES * SAMPLES
+    let outputs = FRAMES * BINS * 2
+    Frames {
+        input: data.input.slice(offset * inputs, inputs)?,
+        output: data.output.slice(offset * outputs, outputs)?
+    }
+}
+
+/// # Safety
+/// Keep the plan and both buffers live until the plan stream finishes.
+/// # Errors
+/// Stop if a slice or transform fails.
+priv fn transform(group: Group) needs { std.Unsafe, cuda.Driver, cufft.Library }
+    fails { cuda.Error, cufft.Error } {
+    let width = group.plan.extents().input_elements
+    let count = group.plan.extents().output_elements * 2
+    for i in 0u64..(group.frames.input.len() / width) {
+        let src = group.frames.input.slice(i * width, width)?
+        let dst = group.frames.output.slice(i * count, count)?
+        cufft.real_to_complex(group.plan, src, dst)?
+    }
+}
+
+priv fn impulses(index: u64) -> Vec<f32> {
+    let input = Vec.filled(2 * FRAMES * SAMPLES, 0.0f32)
+    for frame in 0u64..(2 * FRAMES) {
+        input[frame * SAMPLES] = (index * 2 * FRAMES + frame + 1).to_f32()
+        input[frame * SAMPLES + SAMPLES / 4] = 1.0
+    }
+    input
+}
+
+priv fn check_frames(data: [f32], index: u64) needs { std.sys.Stdio } fails { Failure } {
+    let real = [1.0f32, 0.0, -1.0, 0.0]
+    let imag = [0.0f32, -1.0, 0.0, 1.0]
+    for frame in 0u64..(2 * FRAMES) {
+        let amplitude = (index * 2 * FRAMES + frame + 1).to_f32()
+        for bin in 0u64..BINS {
+            let i = (frame * BINS + bin) * 2
+            if data[i] != amplitude + real[bin % 4] || data[i + 1] != imag[bin % 4] {
+                std.sys.Stdio.eprintln("Mismatch at trial $index, frame $frame, bin $bin")
+                fail .Mismatch
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CapturedGroup {
+    work: view Group
+    graph: view cuda.Graph
+}
+
+/// # Safety
+/// Keep the frame buffers live on the target stream through capture and replay.
+/// # Errors
+/// Stop if plan creation, graph capture, or the callback fails.
+priv fn with_group(target: cuda.Execution, frames: Frames, batch: i32,
+    body: CapturedGroup -> () fails E)
+    needs { std.Unsafe, cuda.Driver, cufft.Library } fails { cuda.Error, cufft.Error, E } {
+    let spec = cufft.Spec { shape: .D1(SAMPLES.to_i32()), transform: .RealToComplex, batch }
+    cufft.with_plan(target, spec, []) { plan =>
+        let work = Group { plan, frames }
+        cuda.with_graph(target, { _ => transform(work)? }) { graph =>
+            body(CapturedGroup { work, graph })?
+        }?
+    }?
+}
+
+@derive(Copy)
+priv struct Streams {
+    ctx: view cuda.Context
+    first: cuda.Stream
+    second: cuda.Stream
+    count: u64
+}
+
+/// # Safety
+/// Use disjoint slices for the two groups. Bind each plan to its stream.
+/// # Errors
+/// Stop if a CUDA operation, output write, or spectrum check fails.
+priv fn time_pairs(streams: Streams, frames: Frames, left: CapturedGroup, right: CapturedGroup)
+    needs { std.sys.Stdio, std.Unsafe, cuda.Driver, cufft.Library }
+    fails { cuda.Error, cufft.Error, Failure, std.sys.IoError } {
+    let ctx = streams.ctx
+    let start = cuda.event(ctx)?
+    let done = cuda.event(ctx)?
+    let end = cuda.event(ctx)?
+    let count = streams.count
+    let batch = left.work.plan.extents().input_elements / SAMPLES
+    let output = Vec.filled(frames.output.len(), 0.0f32)
+    for index in 0u64..16u64 {
+        frames.input.upload_f32(ctx, impulses(index))?
+        cuda.sync(ctx)?
+        cuda.record_on(ctx, streams.first, start)?
+        cuda.wait_on(ctx, streams.second, start)?
+        for _ in 0u64..PAIRS {
+            if index % 2 == 0 {
+                transform(left.work)?
+                transform(right.work)?
+            } else {
+                left.graph.launch()?
+                right.graph.launch()?
+            }
+        }
+        cuda.record_on(ctx, streams.second, done)?
+        cuda.wait_on(ctx, streams.first, done)?
+        cuda.record_on(ctx, streams.first, end)?
+        cuda.finish(ctx, streams.first)?
+        let ns = cuda.elapsed_ms(ctx, start, end)?.to_f64() * 1000000.0
+        frames.output.download_f32(ctx, mut output)?
+        check_frames(output, index)?
+        std.sys.Stdio.write_out(std.bytes.of_str("fft $count $batch $index $PAIRS $ns\n"))?
+    }
+}
+
+/// # Safety
+/// Keep both buffers live until both streams finish.
+/// # Errors
+/// Stop on a driver, FFT, output, or validation error.
+priv fn run_groups(streams: Streams, data: Frames, batch: i32)
+    needs { std.sys.Stdio, std.Unsafe, cuda.Driver, cufft.Library }
+    fails { cuda.Error, cufft.Error, Failure, std.sys.IoError } {
+    with_group(cuda.on(streams.ctx, streams.first), half(data, 0)?, batch) { left =>
+        with_group(cuda.on(streams.ctx, streams.second), half(data, 1)?, batch) { right =>
+            time_pairs(streams, data, left, right)?
+        }?
+    }?
+}
+
+/// # Safety
+/// Keep the context current until both streams finish.
+/// # Errors
+/// Stop on a CUDA, output, or validation error.
+priv fn compare_ffts(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { std.sys.Stdio, std.Unsafe, cuda.Driver, cufft.Library }
+    fails { cuda.Error, cufft.Error, Failure, std.sys.IoError } {
+    let other = cuda.stream(ctx)?
+    let input = cuda.allocate_typed<f32>(mut ctx, 2 * FRAMES * SAMPLES)?
+    defer cuda.free(mut ctx, input.raw())?
+    let output = cuda.allocate_typed<f32>(mut ctx, 2 * FRAMES * BINS * 2)?
+    defer cuda.free(mut ctx, output.raw())?
+    let frames = Frames { input, output }
+    for count in [1u64, 2u64] {
+        let second = if count == 1 { queue } else { other }
+        let streams = Streams { ctx, first: queue, second, count }
+        for batch in [1i32, FRAMES.to_i32()] {
+            run_groups(streams, frames, batch)?
+        }
+    }
+}

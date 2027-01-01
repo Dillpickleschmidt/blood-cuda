@@ -1,4 +1,4 @@
-/// Measure a matrix product and a real FFT on one stream with Blood.
+/// Measure matrix products and FFTs with direct calls and CUDA graph replay.
 namespace bench
 
 @derive(Copy)
@@ -13,6 +13,7 @@ extern service HostAccess {
 priv struct Workload {
     side: i32
     batch: u64
+    depth: u64 = 1
 }
 
 @derive(Copy)
@@ -82,9 +83,9 @@ priv struct Product {
 }
 
 /// # Safety
-/// Keep the input and output buffers available on the plan stream.
+/// Keep the input and output buffers live until the plan stream finishes.
 /// # Errors
-/// The matrix product or transform can fail.
+/// Stop if the matrix product or transform fails.
 priv fn step(product: Product)
     needs { std.Unsafe, cuda.Driver, cublas.Library, cufft.Library }
     fails { cuda.Error, cublas.Error, cufft.Error } {
@@ -96,11 +97,13 @@ priv fn step(product: Product)
 /// Keep the captured resources live for all launches.
 /// # Errors
 /// Stop if a direct call or a graph launch fails.
-priv fn dispatch(product: Product, graph: cuda.Graph, sample: Trial)
+priv fn dispatch(product: Product, graph: cuda.Graph, sample: Trial, depth: u64)
     needs { std.Unsafe, cuda.Driver, cublas.Library, cufft.Library }
     fails { cuda.Error, cublas.Error, cufft.Error } {
-    for _ in 0u64..sample.steps {
-        if sample.index % 2 == 0 { step(product)? } else { graph.launch()? }
+    if sample.index % 2 == 0 {
+        for _ in 0u64..sample.steps { step(product)? }
+    } else {
+        for _ in 0u64..(sample.steps / depth) { graph.launch()? }
     }
 }
 
@@ -112,7 +115,7 @@ priv fn upload(ctx: cuda.Context, product: Product, host: Host)
 }
 
 /// # Safety
-/// Use one stream and keep the buffers live until it finishes.
+/// Use one stream and keep the buffers live until the stream finishes.
 /// # Errors
 /// Stop on a failed transfer, capture, computation, or check.
 priv fn run(target: cuda.Execution, work: Workload, product: Product, host: Host)
@@ -120,44 +123,65 @@ priv fn run(target: cuda.Execution, work: Workload, product: Product, host: Host
     fails { cuda.Error, cublas.Error, cufft.Error, Failure, std.sys.IoError } {
     let cuda.Execution { ctx, queue } = target
     let n = work.side.to_u64()
+    let depth = work.depth
     let input = Vec.filled(n * n * 4, 0u8)
     for i in 0u64..(n * n) { std.bytes.store_u32_le_slice(mut input, i * 4, 1.0f32.to_bits()) }
     std.bytes.store_u32_le_slice(mut input, 0, 3.0f32.to_bits())
-    let write = HostAccess.writer()
-    let read = HostAccess.reader()
-    let start = cuda.event(ctx)?
-    let end = cuda.event(ctx)?
+    let chain = Chain { target, product, host, start: cuda.event(ctx)?, end: cuda.event(ctx)? }
     cuda.stage(ctx, host.input, input)?
     cuda.stage(ctx, host.initial, Vec.filled(input.len(), 0u8))?
     upload(ctx, product, host)?
     step(product)?
     cuda.finish(ctx, queue)?
-    cuda.with_graph(target, { _ => step(product)? }) { graph =>
+    cuda.with_graph(target, { _ =>
+        for _ in 0u64..depth { step(product)? }
+    }) { graph =>
         graph.launch()?
         cuda.finish(ctx, queue)?
-        for index in 0u64..80u64 {
-            let sample = trial(work, index)
-            let steps = sample.steps
-            cuda.write_pinned(ctx, host.initial, write, 4 * index * steps)?
-            let before = std.sys.Clock.now()
-            upload(ctx, product, host)?
-            if steps > 1 { cuda.record_on(ctx, queue, start)? }
-            dispatch(product, graph, sample)?
-            if steps > 1 { cuda.record_on(ctx, queue, end)? }
-            cuda.download_async(ctx, host.result, product.result.raw())?
-            cuda.finish(ctx, queue)?
-            let elapsed = std.sys.Clock.now() - before
-            let ns = if steps == 1 { elapsed.to_f64() } else {
-                cuda.elapsed_ms(ctx, start, end)?.to_f64() * 1000000.0
-            }
-            let bin = cuda.read_pinned(ctx, host.result, read, index)?
-            if bin != product.result.len() / 2 {
-                std.sys.Stdio.eprintln("Mismatch at size $n, trial $index, bin $bin")
-                fail .Mismatch
-            }
-            std.sys.Stdio.write_out(std.bytes.of_str("$n $index $steps $ns\n"))?
+        let trials = if depth == 1 { 80u64 } else { 16u64 }
+        for index in 0u64..trials {
+            chain.time_trial(graph, trial(work, index), depth)?
         }
     }?
+}
+
+priv struct Chain {
+    target: cuda.Execution
+    product: view Product
+    host: view Host
+    start: cuda.Event
+    end: cuda.Event
+}
+
+/// # Safety
+/// Keep the plan and buffers on the same stream until the download finishes.
+/// # Errors
+/// Stop on an API error or an incorrect spectrum.
+priv fn Chain.time_trial(chain: Chain, graph: cuda.Graph, sample: Trial, depth: u64)
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, HostAccess, cuda.Driver, cublas.Library, cufft.Library }
+    fails { cuda.Error, cublas.Error, cufft.Error, Failure, std.sys.IoError } {
+    let Chain { target, product, host, start, end } = chain
+    let cuda.Execution { ctx, queue } = target
+    let Trial { index, steps } = sample
+    let n = product.out.shape().rows
+    cuda.write_pinned(ctx, host.initial, HostAccess.writer(), 4 * index * steps)?
+    let before = std.sys.Clock.now()
+    upload(ctx, product, host)?
+    if steps > 1 { cuda.record_on(ctx, queue, start)? }
+    dispatch(product, graph, sample, depth)?
+    if steps > 1 { cuda.record_on(ctx, queue, end)? }
+    cuda.download_async(ctx, host.result, product.result.raw())?
+    cuda.finish(ctx, queue)?
+    let elapsed = std.sys.Clock.now() - before
+    let ns = if steps == 1 { elapsed.to_f64() } else {
+        cuda.elapsed_ms(ctx, start, end)?.to_f64() * 1000000.0
+    }
+    let bin = cuda.read_pinned(ctx, host.result, HostAccess.reader(), index)?
+    if bin != product.result.len() / 2 {
+        std.sys.Stdio.eprintln("Mismatch at size $n, trial $index, bin $bin")
+        fail .Mismatch
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("chain $n $depth $index $steps $ns\n"))?
 }
 
 /// # Safety
@@ -200,16 +224,19 @@ priv fn measure(mut ctx: cuda.Context, queue: cuda.Stream, work: Workload)
 }
 
 /// # Errors
-/// Stop on a failed CUDA operation, output error, or incorrect spectrum.
+/// Stop on a failed CUDA operation, output error, or incorrect result.
 pub fn main() needs { std.sys.Stdio, std.sys.Clock }
     fails { cuda.Error, cublas.Error, cufft.Error, std.sys.IoError, Failure } {
-    // SAFETY: The context owns the stream and all buffers until graph replay finishes.
+    // SAFETY: The context outlives all streams, buffers, plans, and graphs in this block.
     provide { std.Unsafe, HostAccess, cuda.Driver, cublas.Library, cufft.Library } {
         cuda.with_context(0) { mut ctx =>
             let queue = cuda.stream(ctx)?
             for work in cases() {
-                measure(mut ctx, queue, work)?
+                for depth in [1u64, 8u64, 32u64] {
+                    measure(mut ctx, queue, Workload { side: work.side, batch: work.batch, depth })?
+                }
             }
+            compare_ffts(mut ctx, queue)?
         }?
     }
 }

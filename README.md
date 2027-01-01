@@ -158,18 +158,25 @@ The example compares the GPU result with a CPU calculation.
 
 ## Performance
 
-One step multiplies two 256 × 256 FP32 matrices and runs a real 2D FFT.
-The graph contains one step. The repeated test replays it 1,024 times.
-Each cell shows **direct calls / graph replay** in microseconds per step. Lower is faster.
+One step multiplies two 256 × 256 FP32 matrices, adds the result to an accumulator, and runs a real 2D FFT.
+Each run has 1,024 steps. **Graph × 8** puts eight steps in each replay.
+Times are medians in **µs per step** with data on the GPU. Lower is faster.
 
-| GPU             | Measurement                |           Blood | Rust (`cudarc`) |        CUDA C++ |
-| --------------- | -------------------------- | --------------: | --------------: | --------------: |
-| RTX 3080 Laptop | 1,024 steps on the GPU     |   16.39 / 15.19 |   16.40 / 15.17 |   16.39 / 15.18 |
-| RTX 5070 Ti     | 1,024 steps on the GPU     |    9.44 / 10.40 |    9.45 / 10.40 |    9.44 / 10.39 |
-| RTX 3080 Laptop | One request with transfers | 354.59 / 354.06 | 352.16 / 354.60 | 351.57 / 354.32 |
-| RTX 5070 Ti     | One request with transfers |   64.64 / 63.30 |   65.03 / 63.56 |   61.93 / 63.31 |
+| RTX GPU     | Submission | Blood | Rust (cudarc) | CUDA C++ |
+| ----------- | ---------- | ----: | ------------: | -------: |
+| 3080 Laptop | Direct     | 16.50 |         16.50 |    16.50 |
+| 3080 Laptop | Graph × 1  | 15.20 |         15.20 |    15.21 |
+| 3080 Laptop | Graph × 8  | 14.49 |         14.48 |    14.48 |
+| 3080 Laptop | Graph × 32 | 14.41 |         14.41 |    14.41 |
+| 5070 Ti     | Direct     |  9.48 |          9.48 |     9.48 |
+| 5070 Ti     | Graph × 1  | 10.41 |         10.41 |    10.41 |
+| 5070 Ti     | Graph × 8  |  9.22 |          9.22 |     9.22 |
+| 5070 Ti     | Graph × 32 |  8.96 |          8.96 |     8.96 |
 
-[See the ranges, 64 × 64 results, and instructions to run the comparison](bench/README.md).
+On the 5070 Ti, a one-step graph took longer than direct calls. Grouping eight steps made replay faster.
+[Compare batches of FFTs](bench/README.md#independent-ffts) or
+[include host transfers](bench/README.md#one-request-with-transfers).
+The [benchmark guide](bench/README.md) gives the ranges, hardware, and run command.
 
 ## Tests
 
