@@ -1,0 +1,297 @@
+/// Verify cuFFT extent calculations, overflow guards, and negative execution rejections.
+namespace interop
+
+@derive(Copy)
+priv enum ExecOp { Forward, Inverse, ForwardOut, R2c, C2r }
+
+@derive(Copy)
+priv struct Pair {
+    a: cuda.Buffer
+    b: cuda.Buffer
+}
+
+priv fn expect_invalid_extents(spec: cufft.Spec, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    let rejected = (try cufft.extents(spec)) is .Err(.InvalidLayout)
+    expect(rejected, label)?
+}
+
+/// # Safety
+/// Pass a live plan on the current stream and buffers from its context that stay exclusive until execution finishes.
+/// # Errors
+/// Fails if buffer checks, layout validation, or the selected cuFFT execution returns an error.
+priv fn run_op(plan: cufft.Plan, op: ExecOp, pair: Pair)
+    needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
+    match op {
+        .Forward => cufft.forward(plan, pair.a)?,
+        .Inverse => cufft.inverse(plan, pair.a)?,
+        .ForwardOut => cufft.forward_out(plan, pair.a, pair.b)?,
+        .R2c => cufft.real_to_complex(plan, pair.a, pair.b)?,
+        .C2r => {
+            let scratch = pair.a
+            cufft.complex_to_real(plan, mut scratch, pair.b)?
+        }
+    }
+}
+
+/// # Safety
+/// Pass a live plan on the current stream and buffers from its context that stay exclusive until the call returns.
+/// # Errors
+/// Fails if the operation succeeds, or if it returns an error other than InvalidLayout.
+priv fn expect_invalid_op(plan: cufft.Plan, op: ExecOp, pair: Pair, label: str)
+    needs { cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
+    let rejected = try {
+        run_op(plan, op, pair)?
+        false
+    } catch { cufft.Error.InvalidLayout => true, _ => ? }
+    expect(rejected, label)?
+}
+
+/// # Safety
+/// Pass a live plan on the current stream and buffers from its context that stay exclusive until the call returns.
+/// # Errors
+/// Fails if the operation succeeds, or if it returns an error other than Bounds.
+priv fn expect_bounds_op(plan: cufft.Plan, op: ExecOp, pair: Pair, label: str)
+    needs { cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
+    let rejected = try {
+        run_op(plan, op, pair)?
+        false
+    } catch { cuda.Error.Bounds => true, _ => ? }
+    expect(rejected, label)?
+}
+
+/// # Safety
+/// Pass a live execution target on the current thread and callbacks that hold trusted device code.
+/// # Errors
+/// Fails if plan creation succeeds, or if it returns an error other than InvalidLayout.
+priv fn expect_invalid_plan(target: cuda.Execution, spec: cufft.Spec,
+    callbacks: [cufft.Callback], label: str)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let rejected = try {
+        cufft.with_plan(target, spec, callbacks) { _ => }?
+        false
+    } catch { cufft.Error.InvalidLayout => true, _ => ? }
+    expect(rejected, label)?
+}
+
+priv fn check_packed_extents() needs { std.sys.Stdio } fails { cufft.Error, Failure } {
+    let r1_even = cufft.extents(cufft.Spec { shape: .D1(8), transform: .RealToComplex })?
+    expect(r1_even.input_elements == 8 && r1_even.output_elements == 5, "1D even R2C packed length")?
+    expect(r1_even.input_bytes == 32 && r1_even.output_bytes == 40, "1D even R2C byte counts")?
+
+    let r1_odd = cufft.extents(cufft.Spec {
+        shape: .D1(7), transform: .RealToComplex, precision: .Double
+    })?
+    expect(r1_odd.input_elements == 7 && r1_odd.output_elements == 4, "1D odd D2Z packed length")?
+    expect(r1_odd.input_bytes == 56 && r1_odd.output_bytes == 64, "1D odd D2Z byte counts")?
+
+    let c2 = cufft.extents(cufft.Spec {
+        shape: .D2(4, 5), transform: .ComplexToReal, batch: 3
+    })?
+    expect(c2.input_elements == 36 && c2.output_elements == 60, "2D batched odd C2R counts")?
+
+    let r3 = cufft.extents(cufft.Spec {
+        shape: .D3(2, 3, 6), transform: .RealToComplex, precision: .Double, batch: 2
+    })?
+    expect(r3.input_elements == 72 && r3.output_elements == 48, "3D batched even D2Z counts")?
+}
+
+priv fn check_strided_extents() needs { std.sys.Stdio } fails { cufft.Error, Failure } {
+    let single = cufft.extents(cufft.Spec {
+        shape: .D1(2), output: .Strided(cufft.Strides { stride: 1073741824 })
+    })?
+    expect(single.output_elements == 1073741825, "One batch needs no trailing pitch")?
+
+    let padded = cufft.extents(cufft.Spec {
+        shape: .D2(4, 6), transform: .RealToComplex, batch: 2,
+        input: .Strided(cufft.Strides { embed: .Some(.D2(4, 8)) }),
+        output: .Strided(cufft.Strides { stride: 2, embed: .Some(.D2(4, 5)) })
+    })?
+    expect(padded.input_elements == 62 && padded.output_elements == 77,
+        "2D embedded strided R2C exact element spans")?
+
+    let sliding = cufft.extents(cufft.Spec {
+        shape: .D1(8), transform: .RealToComplex, batch: 3,
+        input: .Strided(cufft.Strides { stride: 1, distance: .Some(4) }),
+        output: .Contiguous
+    })?
+    expect(sliding.input_elements == 16 && sliding.output_elements == 15,
+        "Sliding-window read-only R2C input extents")?
+}
+
+priv fn check_rejected_specs() needs { std.sys.Stdio } fails { Failure } {
+    expect_invalid_extents(cufft.Spec {
+        shape: .D2(2, 2), batch: 3,
+        output: .Strided(cufft.Strides { distance: .Some(2), embed: .Some(.D2(2, 4)) })
+    }, "A third batch that overwrites row 1 of batch 0 must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D1(0) }, "Zero 1D length must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D2(4, -1) }, "Negative 2D axis must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D3(2, 3, 0) }, "Zero 3D axis must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D1(4), batch: 0 }, "Zero batch must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D2(50000, 50000) }, "2D i32 overflow must fail")?
+    expect_invalid_extents(cufft.Spec { shape: .D3(2000, 2000, 2000) }, "3D i32 overflow must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(1000000), output: .Strided(cufft.Strides { stride: 3000 })
+    }, "Stride overflow must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D2(4, 6), transform: .RealToComplex,
+        output: .Strided(cufft.Strides { embed: .Some(.D2(4, 3)) })
+    }, "Embed smaller than packed inner length must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D2(4, 6), input: .Strided(cufft.Strides { embed: .Some(.D1(24)) })
+    }, "Embed rank mismatch must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(8), batch: 2, output: .Strided(cufft.Strides { stride: 1, distance: .Some(4) })
+    }, "Overlapping contiguous output batches must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(8), batch: 3, output: .Strided(cufft.Strides { stride: 2, distance: .Some(1) })
+    }, "Interleaved stride smaller than batch must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(8), transform: .ComplexToReal, batch: 2,
+        input: .Strided(cufft.Strides { stride: 1, distance: .Some(2) })
+    }, "Overlapping C2R input batches must fail because C2R overwrites input")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(8), output: .Strided(cufft.Strides { stride: 0 })
+    }, "Zero stride must fail")?
+    expect_invalid_extents(cufft.Spec {
+        shape: .D1(8), output: .Strided(cufft.Strides { distance: .Some(0) })
+    }, "Zero explicit distance must fail")?
+}
+
+/// # Safety
+/// Pass a live execution target on the current thread and two separate 8-byte-aligned buffers of at least 80 bytes in its context.
+/// # Errors
+/// Fails if R2C plan creation, a buffer slice, or any R2C rejection check fails.
+priv fn check_r2c_rejections(target: cuda.Execution, pair: Pair)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let spec = cufft.Spec { shape: .D1(8), transform: .RealToComplex, precision: .Single }
+    cufft.with_plan(target, spec, []) { plan =>
+        expect_invalid_op(plan, .Forward, pair, "R2C plan must reject in-place forward")?
+        expect_invalid_op(plan, .Inverse, pair, "R2C plan must reject in-place inverse")?
+        expect_invalid_op(plan, .ForwardOut, pair, "R2C plan must reject forward_out")?
+        expect_invalid_op(plan, .C2r, pair, "R2C plan must reject C2R")?
+        expect_invalid_op(plan, .R2c, Pair { a: pair.a, b: pair.a }, "R2C must reject identical buffers")?
+        let overlap = cuda.slice(pair.a, 16, 64)?
+        expect_invalid_op(plan, .R2c, Pair { a: pair.a, b: overlap }, "R2C must reject partial overlap")?
+        let short_in = cuda.slice(pair.a, 0, plan.extents().input_bytes - 1)?
+        let short_out = cuda.slice(pair.b, 0, plan.extents().output_bytes - 1)?
+        expect_bounds_op(plan, .R2c, Pair { a: short_in, b: pair.b }, "R2C must reject short input")?
+        expect_bounds_op(plan, .R2c, Pair { a: pair.a, b: short_out }, "R2C must reject short output")?
+        let bad_in = cuda.slice(pair.a, 4, 64)?
+        let bad_out = cuda.slice(pair.b, 4, 64)?
+        expect_invalid_op(plan, .R2c, Pair { a: bad_in, b: pair.b }, "R2C f32 input needs 8-byte alignment")?
+        expect_invalid_op(plan, .R2c, Pair { a: pair.a, b: bad_out }, "R2C complex output needs 8-byte alignment")?
+    }?
+}
+
+/// # Safety
+/// Pass a live execution target on the current thread and two separate 16-byte-aligned buffers of at least 136 bytes in its context.
+/// # Errors
+/// Fails if Z2D or asymmetric plan creation, a buffer slice, or any rejection check fails.
+priv fn check_c2r_and_asym_rejections(target: cuda.Execution, pair: Pair)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let c2r_spec = cufft.Spec { shape: .D1(8), transform: .ComplexToReal, precision: .Double }
+    cufft.with_plan(target, c2r_spec, []) { plan =>
+        expect_invalid_op(plan, .Inverse, pair, "Z2D plan must reject in-place inverse")?
+        expect_invalid_op(plan, .R2c, pair, "Z2D plan must reject R2C")?
+        expect_invalid_op(plan, .C2r, Pair { a: pair.a, b: pair.a }, "Z2D must reject identical buffers")?
+        let bad_in = cuda.slice(pair.a, 8, 128)?
+        let bad_out = cuda.slice(pair.b, 8, 128)?
+        expect_invalid_op(plan, .C2r, Pair { a: bad_in, b: pair.b }, "Z2D complex input needs 16-byte alignment")?
+        expect_invalid_op(plan, .C2r, Pair { a: pair.a, b: bad_out }, "Z2D real output needs 16-byte alignment")?
+    }?
+
+    let asym_spec = cufft.Spec {
+        shape: .D1(8), transform: .Complex, batch: 2,
+        input: .Interleaved, output: .Contiguous
+    }
+    cufft.with_plan(target, asym_spec, []) { plan =>
+        expect_invalid_op(plan, .Forward, pair, "Asymmetric complex plan must reject in-place forward")?
+        expect_invalid_op(plan, .Inverse, pair, "Asymmetric complex plan must reject in-place inverse")?
+        expect_invalid_op(plan, .ForwardOut, Pair { a: pair.a, b: pair.a }, "Out-of-place complex must reject overlap")?
+    }?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread with a live stream from it, and provide scale.fatbin in the working directory.
+/// # Errors
+/// Fails if CUDA allocation, the scale.fatbin file read, or workspace and callback rejection checks fail.
+priv fn check_callback_and_work_rejections(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, cufft.Error, std.sys.IoError, Failure } {
+    let buf = cuda.allocate(mut ctx, 512)?
+    defer cuda.free(mut ctx, buf)?
+    let target = cuda.on(ctx, queue)
+    let bad_work = cuda.slice(buf, 4, 256)?
+    expect_invalid_plan(target, cufft.Spec { shape: .D1(8), workspace: .Some(bad_work) },
+        [], "Misaligned workspace must fail")?
+
+    let code = std.sys.Fs.read("scale.fatbin")?
+    let dup = [
+        cufft.Callback { name: c"scale", kind: .Load, code: code.view_of() },
+        cufft.Callback { name: c"scale", kind: .Load, code: code.view_of() }
+    ]
+    expect_invalid_plan(target, cufft.Spec { shape: .D1(8) }, dup,
+        "Duplicate load callbacks must fail")?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA allocation, single-precision plan creation, or an f64 view mismatch rejection fails.
+priv fn check_typed_mismatches(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let a = cuda.allocate_typed<f64>(mut ctx, 32)?
+    let b = cuda.allocate_typed<f64>(mut ctx, 32)?
+    defer cuda.free(mut ctx, a.raw())?
+    defer cuda.free(mut ctx, b.raw())?
+    let target = cuda.on(ctx, queue)
+    cufft.with_plan(target, cufft.Spec { shape: .D1(8), transform: .RealToComplex }, []) { plan =>
+        let bad = try {
+            cufft.real_to_complex(plan, a, b)?
+            false
+        } catch { cufft.Error.InvalidLayout => true, _ => ? }
+        expect(bad, "Single R2C must reject f64 views")?
+    }?
+    cufft.with_plan(target, cufft.Spec { shape: .D1(8), transform: .ComplexToReal }, []) { plan =>
+        let bad = try {
+            let scratch = a
+            cufft.complex_to_real(plan, mut scratch, b)?
+            false
+        } catch { cufft.Error.InvalidLayout => true, _ => ? }
+        expect(bad, "Single C2R must reject f64 views")?
+    }?
+    cufft.with_plan(target, cufft.Spec { shape: .D1(8), transform: .Complex }, []) { plan =>
+        let bad = try {
+            cufft.forward_out(plan, a, b)?
+            false
+        } catch { cufft.Error.InvalidLayout => true, _ => ? }
+        expect(bad, "Single C2C must reject f64 views")?
+    }?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread with a live stream from it, and provide scale.fatbin in the working directory.
+/// # Errors
+/// Fails if CUDA allocation, the scale.fatbin file read, or any extent or rejection check fails.
+priv fn check_fft_layout(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, cufft.Error, std.sys.IoError, Failure } {
+    check_packed_extents()?
+    check_strided_extents()?
+    check_rejected_specs()?
+    let buf_a = cuda.allocate(mut ctx, 512)?
+    let buf_b = cuda.allocate(mut ctx, 512)?
+    defer cuda.free(mut ctx, buf_a)?
+    defer cuda.free(mut ctx, buf_b)?
+    let target = cuda.on(ctx, queue)
+    let pair = Pair { a: buf_a, b: buf_b }
+    check_r2c_rejections(target, pair)?
+    check_c2r_and_asym_rejections(target, pair)?
+    check_callback_and_work_rejections(mut ctx, queue)?
+    check_typed_mismatches(mut ctx, queue)?
+}

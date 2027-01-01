@@ -1,0 +1,153 @@
+/// Execute checked in-place and out-of-place complex and real cuFFT transforms.
+namespace cufft
+
+@derive(Copy)
+priv struct Region { ptr: u64, range: cuda.Buffer }
+
+@derive(Copy)
+priv struct Pointers { src: u64, dst: u64 }
+
+/// # Safety
+/// The plan and storage must belong to the same live stream context.
+/// # Errors
+/// Reject expired, short, misaligned, or overlapping storage.
+priv fn prepare<T: Storage>(plan: Plan, data: T, bytes: u64)
+    -> Region needs { std.Unsafe } fails { cuda.Error, Error } {
+    let StorageInfo { raw, precision } = T.storage(data)
+    if precision != .None && precision != .Some(plan.precision) { fail .InvalidLayout }
+    let ptr = plan.stream.device(raw, bytes)?
+    if ptr % complex_width(plan.precision) != 0 { fail .InvalidLayout }
+    let range = cuda.slice(raw, 0, bytes)?
+    if plan.workspace is .Some(work) {
+        if cuda.overlaps(range, work) { fail .InvalidLayout }
+    }
+    reject_overlap(range, plan.callbacks)?
+    Region { ptr, range }
+}
+
+/// # Safety
+/// Supply separate input and output storage for the plan.
+/// # Errors
+/// Invalid storage or overlap between input and output prevents execution.
+priv fn separate<T: Storage>(plan: Plan, input: T, output: T)
+    -> Pointers needs { std.Unsafe } fails { cuda.Error, Error } {
+    let a = prepare(plan, input, plan.sizes.input_bytes)?
+    let b = prepare(plan, output, plan.sizes.output_bytes)?
+    if cuda.overlaps(a.range, b.range) { fail .InvalidLayout }
+    Pointers { src: a.ptr, dst: b.ptr }
+}
+
+priv fn exec_complex(plan: Plan, in_ptr: u64, out_ptr: u64, direction: i32)
+    needs { Library } fails { Error } {
+    if plan.precision is .Double {
+        check(Library.z2z(plan.handle, in_ptr, out_ptr, direction))?
+    } else {
+        check(Library.c2c(plan.handle, in_ptr, out_ptr, direction))?
+    }
+}
+
+/// # Safety
+/// Keep the data available to this stream until the operation completes.
+/// # Errors
+/// The plan does not permit in-place execution or the transform failed.
+priv fn exec_in_place<T: Storage>(plan: Plan, data: T, direction: i32)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !plan.in_place_safe { fail .InvalidLayout }
+    let ptr = prepare(plan, data, plan.sizes.input_bytes)?.ptr
+    exec_complex(plan, ptr, ptr, direction)?
+}
+
+/// # Safety
+/// Reserve both buffers for this stream until the operation completes.
+/// # Errors
+/// The plan or storage is incompatible or the transform failed.
+priv fn exec_complex_out<T: Storage>(plan: Plan, input: T, output: T, direction: i32)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if !(plan.transform is .Complex) { fail .InvalidLayout }
+    let Pointers { src, dst } = separate(plan, input, output)?
+    exec_complex(plan, src, dst, direction)?
+}
+
+/// Queue an in-place forward complex transform.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep the buffer exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-complex or asymmetric plan, invalid range, alignment error, overlap, or cuFFT failure stops the transform.
+pub fn forward<T: Storage>(plan: Plan, data: T) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_in_place(plan, data, -1)?
+}
+
+/// Queue an in-place inverse complex transform. cuFFT does not divide by the transform size.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep the buffer exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-complex or asymmetric plan, invalid range, alignment error, overlap, or cuFFT failure stops the transform.
+pub fn inverse<T: Storage>(plan: Plan, data: T) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_in_place(plan, data, 1)?
+}
+
+/// Queue an out-of-place forward complex transform. Input is not modified.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep both buffers exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-complex plan, invalid range, alignment error, buffer overlap, or cuFFT failure stops the transform.
+pub fn forward_out<T: Storage>(plan: Plan, input: T, output: T)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_complex_out(plan, input, output, -1)?
+}
+
+/// Queue an out-of-place inverse complex transform. Input is not modified. cuFFT does not divide by the transform size.
+/// # Safety
+/// Supply complex values in plan order and precision, real part first.
+/// Keep both buffers exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-complex plan, invalid range, alignment error, buffer overlap, or cuFFT failure stops the transform.
+pub fn inverse_out<T: Storage>(plan: Plan, input: T, output: T)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_complex_out(plan, input, output, 1)?
+}
+
+/// # Safety
+/// Reserve the buffers for the stream. A complex-to-real transform can overwrite the input.
+/// # Errors
+/// The transform does not match the plan, the buffers are invalid, or cuFFT failed.
+priv fn exec_real<T: Storage>(plan: Plan, input: T, output: T, transform: Transform)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if plan.transform != transform { fail .InvalidLayout }
+    let Pointers { src, dst } = separate(plan, input, output)?
+    let status = match (transform, plan.precision) {
+        (.RealToComplex, .Single) => Library.r2c(plan.handle, src, dst),
+        (.RealToComplex, .Double) => Library.d2z(plan.handle, src, dst),
+        (.ComplexToReal, .Single) => Library.c2r(plan.handle, src, dst),
+        (.ComplexToReal, .Double) => Library.z2d(plan.handle, src, dst),
+        (.Complex, _) => fail .InvalidLayout
+    }
+    check(status)?
+}
+
+/// Queue an out-of-place real-to-complex forward transform. Input is not modified.
+/// Output stores the non-redundant complex half-spectrum of inner length n_last / 2 + 1.
+/// # Safety
+/// Supply real values in plan order and precision.
+/// Keep both buffers exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-R2C plan, invalid range, alignment error, buffer overlap, or cuFFT failure stops the transform.
+pub fn real_to_complex<T: Storage>(plan: Plan, input: T, output: T)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_real(plan, input, output, .RealToComplex)?
+}
+
+/// Queue an out-of-place complex-to-real inverse transform. cuFFT overwrites input and does not divide by the transform size.
+/// # Safety
+/// Supply a non-redundant Hermitian half-spectrum of inner length n_last / 2 + 1 in plan order and precision.
+/// Treat input as scratch storage: copy or refill it before reuse or CUDA graph replay.
+/// Keep both buffers exclusive to the stream until the transform finishes.
+/// # Errors
+/// A non-C2R plan, invalid range, alignment error, buffer overlap, or cuFFT failure stops the transform.
+pub fn complex_to_real<T: Storage>(plan: Plan, mut input: T, output: T)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    exec_real(plan, input, output, .ComplexToReal)?
+}

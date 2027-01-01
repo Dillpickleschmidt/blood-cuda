@@ -1,0 +1,24 @@
+/// Accept raw buffers and floating-point views for cuFFT transforms.
+namespace cufft
+
+@derive(Copy)
+priv struct StorageInfo {
+    raw: cuda.Buffer
+    precision: Option<Precision>
+}
+
+pub trait Storage {
+    priv fn storage(data: Self) -> StorageInfo
+}
+
+impl Storage for cuda.Buffer {
+    fn storage(data: Self) -> StorageInfo { StorageInfo { raw: data, precision: .None } }
+}
+
+impl Storage for cuda.DeviceView<f32> {
+    fn storage(data: Self) -> StorageInfo { StorageInfo { raw: data.raw(), precision: .Some(.Single) } }
+}
+
+impl Storage for cuda.DeviceView<f64> {
+    fn storage(data: Self) -> StorageInfo { StorageInfo { raw: data.raw(), precision: .Some(.Double) } }
+}

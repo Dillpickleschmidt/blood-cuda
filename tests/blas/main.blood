@@ -1,31 +1,25 @@
-/// Verify typed complex cuBLAS operations, error paths, and stream cleanup on the GPU.
+/// Verify typed real and complex cuBLAS operations, error paths, and stream cleanup on the GPU.
 namespace blas
 
 @derive(Copy, Eq)
 priv enum Failure { Mismatch, Aborted }
 
-priv struct Owned<T> {
+priv struct OwnedMatrix<R, S> {
     root: cuda.Buffer
-    matrix: cuda.ComplexMatrix<T>
+    matrix: cuda.Matrix<R, S>
 }
 
-priv trait Precision {
-    fn view_matrix(ctx: cuda.Context, buf: cuda.Buffer, rows: i32, cols: i32)
-        -> cuda.ComplexMatrix<Self> fails { cuda.Error };
+priv struct OwnedVector<R, S> {
+    root: cuda.Buffer
+    vector: cuda.Vector<R, S>
 }
 
-impl Precision for f32 {
-    fn view_matrix(ctx: cuda.Context, buf: cuda.Buffer, rows: i32, cols: i32)
-        -> cuda.ComplexMatrix<f32> fails { cuda.Error } {
-        cuda.complex_matrix_f32(ctx, cuda.device_view<f32>(ctx, buf)?, rows, cols)?
-    }
+priv fn r<T: cublas.Scalar>(v: f64) -> T {
+    T.from_complex(cuda.Complex<f64> { re: v, im: 0.0 })
 }
 
-impl Precision for f64 {
-    fn view_matrix(ctx: cuda.Context, buf: cuda.Buffer, rows: i32, cols: i32)
-        -> cuda.ComplexMatrix<f64> fails { cuda.Error } {
-        cuda.complex_matrix_f64(ctx, cuda.device_view<f64>(ctx, buf)?, rows, cols)?
-    }
+priv fn z<T: cublas.Scalar>(re: f64, im: f64) -> cuda.Complex<T> {
+    cuda.Complex<T> { re: r<T>(re), im: r<T>(im) }
 }
 
 priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
@@ -35,11 +29,7 @@ priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure }
     }
 }
 
-priv fn filled(count: u64, value: f64) -> Vec<f64> {
-    Vec.filled(count, value)
-}
-
-priv fn upload<T: Precision>(mut ctx: cuda.Context, values: [f64], rows: i32, cols: i32) -> Owned<T>
+priv fn upload_raw<T>(mut ctx: cuda.Context, values: [f64]) -> cuda.Buffer
     needs { cuda.Driver } fails { cuda.Error } {
     let root = cuda.allocate(mut ctx, values.len() * std.mem.size_of<T>())?
     errdefer { let _ = try cuda.free(mut ctx, root) }
@@ -50,52 +40,108 @@ priv fn upload<T: Precision>(mut ctx: cuda.Context, values: [f64], rows: i32, co
     } else {
         cuda.upload_f64(ctx, root, 0, values)?
     }
-    Owned<T> { root, matrix: T.view_matrix(ctx, root, rows, cols)? }
+    root
 }
 
-priv fn download_values<T>(ctx: cuda.Context, matrix: cuda.ComplexMatrix<T>, count: u64) -> Vec<f64>
+priv fn upload_real<T: cuda.Real + std.Storable + std.Copy>(mut ctx: cuda.Context, values: [f64], shape: cuda.Shape)
+    -> OwnedMatrix<T, T> needs { cuda.Driver } fails { cuda.Error } {
+    let root = upload_raw<T>(mut ctx, values)?
+    errdefer { let _ = try cuda.free(mut ctx, root) }
+    OwnedMatrix<T, T> { root, matrix: cuda.real_matrix(ctx, cuda.device_view<T>(ctx, root)?, shape)? }
+}
+
+priv fn upload_complex<T: cuda.Real + std.Storable + std.Copy>(mut ctx: cuda.Context, values: [f64], shape: cuda.Shape)
+    -> OwnedMatrix<T, cuda.Complex<T>> needs { cuda.Driver } fails { cuda.Error } {
+    let root = upload_raw<T>(mut ctx, values)?
+    errdefer { let _ = try cuda.free(mut ctx, root) }
+    OwnedMatrix<T, cuda.Complex<T>> { root, matrix: cuda.complex_matrix(ctx, cuda.device_view<T>(ctx, root)?, shape)? }
+}
+
+priv fn upload_rvec<T: cuda.Real + std.Storable + std.Copy>(mut ctx: cuda.Context, values: [f64], count: i32, inc: i32 = 1)
+    -> OwnedVector<T, T> needs { cuda.Driver } fails { cuda.Error } {
+    let root = upload_raw<T>(mut ctx, values)?
+    errdefer { let _ = try cuda.free(mut ctx, root) }
+    OwnedVector<T, T> { root, vector: cuda.real_vector(ctx, cuda.device_view<T>(ctx, root)?, count, inc)? }
+}
+
+priv fn upload_cvec<T: cuda.Real + std.Storable + std.Copy>(mut ctx: cuda.Context, values: [f64], count: i32, inc: i32 = 1)
+    -> OwnedVector<T, cuda.Complex<T>> needs { cuda.Driver } fails { cuda.Error } {
+    let root = upload_raw<T>(mut ctx, values)?
+    errdefer { let _ = try cuda.free(mut ctx, root) }
+    OwnedVector<T, cuda.Complex<T>> { root, vector: cuda.complex_vector(ctx, cuda.device_view<T>(ctx, root)?, count, inc)? }
+}
+
+priv fn download_raw<T>(ctx: cuda.Context, buf: cuda.Buffer, count: u64) -> Vec<f64>
     needs { cuda.Driver } fails { cuda.Error } {
     if std.mem.size_of<T>() == 4 {
         let raw: Vec<f32> = Vec.filled(count, 0.0f32)
         let dst = raw.view_of_mut()
-        cuda.download_f32(ctx, matrix.raw(), 0, mut dst)?
+        cuda.download_f32(ctx, buf, 0, mut dst)?
         let out: Vec<f64> = Vec.with_capacity(count)
         for x in raw { out.push(x.to_f64()) }
         return out
     }
     let out: Vec<f64> = Vec.filled(count, 0.0f64)
     let dst = out.view_of_mut()
-    cuda.download_f64(ctx, matrix.raw(), 0, mut dst)?
+    cuda.download_f64(ctx, buf, 0, mut dst)?
     out
 }
 
-priv fn check_matrix<T>(ctx: cuda.Context, matrix: cuda.ComplexMatrix<T>,
-    expected: [f64], label: str)
+priv fn check_raw<T: cuda.Real + std.Storable + std.Copy>(ctx: cuda.Context, buf: cuda.Buffer, expected: [f64], label: str)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
-    let actual = download_values(ctx, matrix, expected.len())?
+    let actual = download_raw<T>(ctx, buf, expected.len())?
     let tol = if std.mem.size_of<T>() == 4 { 1e-4 } else { 1e-12 }
     for i in 0u64..expected.len() {
-        expect((actual[i] - expected[i]).abs() < tol, "$label mismatch at index $i")?
+        expect(close(actual[i], expected[i], tol), "$label mismatch at index $i")?
     }
 }
 
-priv fn free_all(mut ctx: cuda.Context, buffers: [cuda.Buffer]) needs { cuda.Driver } fails { cuda.Error } {
+priv fn check_scalar<T: cublas.Scalar>(actual: T, expected: f64, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    let tol = if std.mem.size_of<T>() == 4 { 1e-4 } else { 1e-12 }
+    expect(close(T.to_complex(actual).re, expected, tol), "$label scalar mismatch")?
+}
+
+priv fn check_pair<T: cublas.Scalar>(actual: cuda.Complex<T>, expected: cuda.Complex<f64>, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    let tol = if std.mem.size_of<T>() == 4 { 1e-4 } else { 1e-12 }
+    expect(close(T.to_complex(actual.re).re, expected.re, tol), "$label real mismatch")?
+    expect(close(T.to_complex(actual.im).re, expected.im, tol), "$label imag mismatch")?
+}
+
+priv fn free_all(mut ctx: cuda.Context, buffers: [cuda.Buffer])
+    needs { cuda.Driver } fails { cuda.Error } {
     for buf in buffers { cuda.free(mut ctx, buf)? }
 }
 
+/// # Safety
+/// Keep the context current on this thread and keep queue live until all precision checks finish.
+/// # Errors
+/// Fails with Mismatch if any Level-1, Level-2, or Level-3 BLAS check diverges, or propagates CUDA and cuBLAS errors.
+priv fn run_precision<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    check_gemm<T>(mut ctx, queue, tag)?
+    check_real_gemm<T>(mut ctx, queue, tag)?
+    check_batched_gemm<T>(mut ctx, queue, tag)?
+    check_vectors<T>(mut ctx, queue)?
+    check_level12<T>(mut ctx, queue, tag)?
+    check_herk<T>(mut ctx, queue, tag)?
+    check_syrk<T>(mut ctx, queue, tag)?
+    check_trsm<T>(mut ctx, queue, tag)?
+}
+
+/// # Errors
+/// Propagates CUDA, cuBLAS, or Mismatch failures from any precision or error-path check.
 pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cublas.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver, cublas.Library } {
             cuda.with_context(0) { mut ctx =>
                 cuda.with_stream(mut ctx) { mut ctx, queue =>
-                    check_gemm<f32>(mut ctx, queue, "f32")?
-                    check_gemm<f64>(mut ctx, queue, "f64")?
-                    check_vectors<f32>(mut ctx, queue)?
-                    check_vectors<f64>(mut ctx, queue)?
-                    check_herk<f32>(mut ctx, queue, "f32")?
-                    check_herk<f64>(mut ctx, queue, "f64")?
-                    check_trsm<f32>(mut ctx, queue, "f32")?
-                    check_trsm<f64>(mut ctx, queue, "f64")?
+                    run_precision<f32>(mut ctx, queue, "f32")?
+                    run_precision<f64>(mut ctx, queue, "f64")?
+                    check_concrete_results(mut ctx, queue)?
                     check_errors(mut ctx, queue)?
                 }?
             }?

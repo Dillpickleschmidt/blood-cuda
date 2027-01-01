@@ -5,7 +5,8 @@ Package {
     deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
     ffi: Ffi {
         symbols: ["cufftCreate", "cufftDestroy", "cufftSetStream", "cufftSetAutoAllocation",
-            "cufftXtSetJITCallback", "cufftSetPlanPropertyInt64", "cufftMakePlanMany", "cufftSetWorkArea", "cufftExecC2C", "cufftExecZ2Z"]
+            "cufftXtSetJITCallback", "cufftSetPlanPropertyInt64", "cufftMakePlanMany", "cufftGetSize", "cufftSetWorkArea",
+            "cufftExecC2C", "cufftExecZ2Z", "cufftExecR2C", "cufftExecC2R", "cufftExecD2Z", "cufftExecZ2D"]
         linux: Link { libs: ["cufft"] }
     }
 }

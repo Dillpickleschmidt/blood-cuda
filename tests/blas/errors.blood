@@ -1,8 +1,16 @@
-/// Verify shape checks, aliasing rejection, buffer liveness, and callback cleanup.
+/// Verify shape checks, batch rejection, op restrictions, aliasing, liveness, NaN checks, and cleanup.
 namespace blas
 
-priv fn gemm_invalid(blas: cublas.Blas, a: cublas.Operand<f32>,
-    b: cublas.Operand<f32>, c: cuda.ComplexMatrix<f32>) -> bool
+priv fn close(actual: f64, expected: f64, tol: f64) -> bool {
+    (actual - expected).abs() < tol
+}
+
+/// # Safety
+/// Reserve A, B, and C for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if GEMM fails unexpectedly.
+priv fn gemm_bad<R, S>(blas: cublas.Blas, a: cublas.Operand<R, S>,
+    b: cublas.Operand<R, S>, c: cuda.Matrix<R, S>) -> bool
     needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
     try {
         cublas.gemm(blas, a, b, c)?
@@ -10,105 +18,292 @@ priv fn gemm_invalid(blas: cublas.Blas, a: cublas.Operand<f32>,
     } catch { cublas.Error.InvalidLayout => true, _ => ? }
 }
 
-priv fn herk_invalid(blas: cublas.Blas, a: cublas.Operand<f32>, c: cuda.ComplexMatrix<f32>) -> bool
+/// # Safety
+/// Reserve A, x, and y for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if GEMV fails unexpectedly.
+priv fn gemv_bad<R, S>(blas: cublas.Blas, a: cublas.Operand<R, S>,
+    x: cuda.Vector<R, S>, y: cuda.Vector<R, S>) -> bool
     needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
     try {
-        cublas.herk(blas, a, cublas.Scale {}, c)?
+        cublas.gemv(blas, a, x, y)?
         false
     } catch { cublas.Error.InvalidLayout => true, _ => ? }
 }
 
-priv fn trsm_invalid(blas: cublas.Blas, factor: cublas.Operand<f32>,
-    rhs: cuda.ComplexMatrix<f32>) -> bool
+/// # Safety
+/// Reserve A and C for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if HERK fails unexpectedly.
+priv fn herk_bad<R: cublas.Scalar>(blas: cublas.Blas, a: cublas.Operand<R, cuda.Complex<R>>,
+    c: cuda.Matrix<R, cuda.Complex<R>>) -> bool
     needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
     try {
-        cublas.trsm(blas, factor, rhs)?
+        cublas.herk(blas, a, c)?
         false
     } catch { cublas.Error.InvalidLayout => true, _ => ? }
 }
 
-priv fn check_shapes(blas: cublas.Blas, m23: cuda.ComplexMatrix<f32>,
-    m32: cuda.ComplexMatrix<f32>, m22: cuda.ComplexMatrix<f32>)
+/// # Safety
+/// Reserve A and C for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if SYRK fails unexpectedly.
+priv fn syrk_bad<R, S: cublas.Scalar>(blas: cublas.Blas, a: cublas.Operand<R, S>,
+    c: cuda.Matrix<R, S>) -> bool
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    try {
+        cublas.syrk(blas, a, c)?
+        false
+    } catch { cublas.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Reserve factor and rhs for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if TRSM fails unexpectedly.
+priv fn trsm_bad<R, S: cublas.Scalar>(blas: cublas.Blas, factor: cublas.Operand<R, S>,
+    rhs: cuda.Matrix<R, S>, opts: cublas.Trsm<S> = cublas.unit_trsm<S>()) -> bool
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    try {
+        cublas.trsm(blas, factor, rhs, opts)?
+        false
+    } catch { cublas.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Reserve x and y for the active cuBLAS stream until completion.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if AXPY fails unexpectedly.
+priv fn axpy_bad<R, S: cublas.Scalar>(blas: cublas.Blas, alpha: S,
+    x: cuda.Vector<R, S>, y: cuda.Vector<R, S>) -> bool
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    try {
+        cublas.axpy(blas, alpha, x, y)?
+        false
+    } catch { cublas.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Reserve x and y for the active cuBLAS stream until the call returns.
+/// # Errors
+/// Returns a CUDA error or a non-layout cuBLAS error if DOT fails unexpectedly.
+priv fn dot_bad<R, S: cublas.Scalar>(blas: cublas.Blas,
+    x: cuda.Vector<R, S>, y: cuda.Vector<R, S>) -> bool
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    try {
+        let _ = cublas.dot(blas, x, y)?
+        false
+    } catch { cublas.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep m23, m32, and m22 live and exclusive to the active cuBLAS stream until completion.
+/// # Errors
+/// Fails with Mismatch if GEMM, HERK, SYRK, or TRSM accepts an invalid shape or op, or propagates CUDA and cuBLAS errors.
+priv fn check_shapes(blas: cublas.Blas, m23: cuda.Matrix<f32, cuda.Complex<f32>>,
+    m32: cuda.Matrix<f32, cuda.Complex<f32>>, m22: cuda.Matrix<f32, cuda.Complex<f32>>)
     needs { cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    expect(gemm_invalid(blas, cublas.Operand { matrix: m22 },
-        cublas.Operand { matrix: m22 }, m32)?,
+    expect(gemm_bad(blas, cublas.Operand { matrix: m22 }, cublas.Operand { matrix: m22 }, m32)?,
         "gemm must reject output row mismatch")?
-    expect(gemm_invalid(blas, cublas.Operand { matrix: m22 },
-        cublas.Operand { matrix: m22 }, m23)?,
+    expect(gemm_bad(blas, cublas.Operand { matrix: m22 }, cublas.Operand { matrix: m22 }, m23)?,
         "gemm must reject output column mismatch")?
-    expect(herk_invalid(blas, cublas.Operand { matrix: m22 }, m23)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: m22 }, m23)?,
         "herk must reject non-square output")?
-    expect(herk_invalid(blas, cublas.Operand { matrix: m32 }, m22)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: m32 }, m22)?,
         "herk must reject mismatched output order")?
-    expect(herk_invalid(blas, cublas.Operand { matrix: m23, op: .Adjoint }, m22)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: m23, op: .Adjoint }, m22)?,
         "herk adjoint must reject mismatched output order")?
-    expect(trsm_invalid(blas, cublas.Operand { matrix: m23 }, m22)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: m32, op: .Transpose }, m22)?,
+        "herk must reject Transpose op")?
+    expect(syrk_bad(blas, cublas.Operand { matrix: m32, op: .Adjoint }, m22)?,
+        "complex syrk must reject Adjoint op")?
+    expect(syrk_bad(blas, cublas.Operand { matrix: m32 }, m22)?,
+        "syrk must reject mismatched output order")?
+    expect(trsm_bad(blas, cublas.Operand { matrix: m23 }, m22)?,
         "trsm must reject non-square factor")?
-    expect(trsm_invalid(blas, cublas.Operand { matrix: m22 }, m32)?,
-        "trsm must reject rhs row mismatch")?
+    expect(trsm_bad(blas, cublas.Operand { matrix: m22 }, m32)?,
+        "trsm must reject left rhs row mismatch")?
+    let right = cublas.Trsm { alpha: cuda.Complex<f32> { re: 1.0f32, im: 0.0f32 }, side: .Right }
+    expect(trsm_bad(blas, cublas.Operand { matrix: m22 }, m23, right)?,
+        "trsm must reject right rhs column mismatch")?
 }
 
+/// # Safety
+/// Keep shared live and exclusive to the active cuBLAS stream until completion.
+/// # Errors
+/// Fails with Mismatch if batched or vector length checks accept invalid layouts, or propagates CUDA and cuBLAS errors.
+priv fn check_vector_and_batch_errors(ctx: cuda.Context, blas: cublas.Blas,
+    shared: cuda.DeviceView<f32>)
+    needs { cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let m23 = cuda.real_matrix(ctx, shared.slice(0, 6)?, cuda.Shape { rows: 2, columns: 3 })?
+    let batch2 = cuda.real_matrix(ctx, shared.slice(0, 8)?,
+        cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    let single2 = cuda.real_matrix(ctx, shared.slice(8, 4)?,
+        cuda.Shape { rows: 2, columns: 2 })?
+    let other_batch = cuda.real_matrix(ctx, shared.slice(12, 8)?,
+        cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    let v2 = cuda.real_vector(ctx, shared.slice(12, 2)?, 2)?
+    let y2 = cuda.real_vector(ctx, shared.slice(20, 2)?, 2)?
+    let y3 = cuda.real_vector(ctx, shared.slice(20, 3)?, 3)?
+    let v3 = cuda.real_vector(ctx, shared.slice(16, 3)?, 3)?
+    expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
+        cublas.Operand { matrix: single2 }, other_batch)?,
+        "gemm must reject mismatched batch counts")?
+    expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
+        cublas.Operand { matrix: other_batch }, single2)?,
+        "gemm must reject single output with batched inputs")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: batch2 }, v2, y2)?,
+        "gemv must reject batched matrix")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v2, y2)?,
+        "gemv must reject wrong x length")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v3, y3)?,
+        "gemv must reject wrong y length")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: m23, op: .Transpose }, v3, v2)?,
+        "gemv transpose must reject wrong vector lengths")?
+    expect(axpy_bad(blas, 1.0f32, v2, v3)?, "axpy must reject length mismatch")?
+    expect(dot_bad(blas, v2, v3)?, "dot must reject length mismatch")?
+    expect(syrk_bad(blas, cublas.Operand { matrix: batch2 }, single2)?,
+        "syrk must reject batched input")?
+    expect(syrk_bad(blas, cublas.Operand { matrix: single2 }, batch2)?,
+        "syrk must reject batched output")?
+    expect(trsm_bad(blas, cublas.Operand { matrix: batch2 }, single2)?,
+        "trsm must reject batched factor")?
+    expect(trsm_bad(blas, cublas.Operand { matrix: single2 }, batch2)?,
+        "trsm must reject batched rhs")?
+}
+
+/// # Safety
+/// Keep shared live and exclusive to the active cuBLAS stream until completion.
+/// # Errors
+/// Fails with Mismatch if GEMM, HERK, SYRK, TRSM, GEMV, or AXPY accepts overlapping output, or propagates CUDA and cuBLAS errors.
 priv fn check_aliasing(ctx: cuda.Context, blas: cublas.Blas, shared: cuda.DeviceView<f32>)
     needs { cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let a = cuda.complex_matrix_f32(ctx, shared.slice(0, 8)?, 2, 2)?
-    let b = cuda.complex_matrix_f32(ctx, shared.slice(16, 8)?, 2, 2)?
-    let overlap_a = cuda.complex_matrix_f32(ctx, shared.slice(4, 8)?, 2, 2)?
-    let overlap_b = cuda.complex_matrix_f32(ctx, shared.slice(12, 8)?, 2, 2)?
-    expect(gemm_invalid(blas, cublas.Operand { matrix: a },
-        cublas.Operand { matrix: b }, overlap_a)?,
+    let a = cuda.complex_matrix(ctx, shared.slice(0, 8)?, cuda.Shape { rows: 2, columns: 2 })?
+    let b = cuda.complex_matrix(ctx, shared.slice(16, 8)?, cuda.Shape { rows: 2, columns: 2 })?
+    let ov_a = cuda.complex_matrix(ctx, shared.slice(4, 8)?, cuda.Shape { rows: 2, columns: 2 })?
+    let ov_b = cuda.complex_matrix(ctx, shared.slice(12, 8)?, cuda.Shape { rows: 2, columns: 2 })?
+    let vx = cuda.complex_vector(ctx, shared.slice(0, 4)?, 2)?
+    let vy = cuda.complex_vector(ctx, shared.slice(2, 4)?, 2)?
+    let batch_c = cuda.complex_matrix(ctx, shared.slice(0, 16)?,
+        cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    expect(gemm_bad(blas, cublas.Operand { matrix: a }, cublas.Operand { matrix: b }, ov_a)?,
         "gemm must reject C overlapping A")?
-    expect(gemm_invalid(blas, cublas.Operand { matrix: a },
-        cublas.Operand { matrix: b }, overlap_b)?,
+    expect(gemm_bad(blas, cublas.Operand { matrix: a }, cublas.Operand { matrix: b }, ov_b)?,
         "gemm must reject C overlapping B")?
-    expect(herk_invalid(blas, cublas.Operand { matrix: a }, overlap_a)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: a }, ov_a)?,
         "herk must reject C overlapping A")?
-    expect(trsm_invalid(blas, cublas.Operand { matrix: a }, overlap_a)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: batch_c }, b)?,
+        "herk must reject batched matrix")?
+    expect(syrk_bad(blas, cublas.Operand { matrix: a }, ov_a)?,
+        "syrk must reject C overlapping A")?
+    expect(trsm_bad(blas, cublas.Operand { matrix: a }, ov_a)?,
         "trsm must reject rhs overlapping factor")?
+    let other = cuda.complex_vector(ctx, shared.slice(8, 4)?, 2)?
+    expect(gemv_bad(blas, cublas.Operand { matrix: a }, other, vy)?,
+        "gemv must reject y overlapping A")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: b }, vx, vy)?,
+        "gemv must reject y overlapping x")?
+    expect(axpy_bad(blas, cuda.Complex<f32> { re: 1.0f32, im: 0.0f32 }, vx, vy)?,
+        "axpy must reject y overlapping x")?
 }
 
+priv struct StaleFixture {
+    gone: cuda.Matrix<f64, cuda.Complex<f64>>
+    live: cuda.Matrix<f64, cuda.Complex<f64>>
+    dst: cuda.Matrix<f64, cuda.Complex<f64>>
+    vgone: cuda.Vector<f64, cuda.Complex<f64>>
+    vlive: cuda.Vector<f64, cuda.Complex<f64>>
+    vdst: cuda.Vector<f64, cuda.Complex<f64>>
+}
+
+@derive(Copy, Eq)
+priv enum StaleMatrix { Gemm, Herk, Syrk, Trsm }
+
+@derive(Copy, Eq)
+priv enum StaleVector { Gemv, Axpy, Scal, ScalReal, Dot, Nrm2 }
+
+/// # Safety
+/// Keep live and dst exclusive to the active cuBLAS stream until completion.
+/// # Errors
+/// Returns InvalidBuffer when it resolves the freed matrix view, or propagates cuBLAS errors.
+priv fn run_stale_matrix(blas: cublas.Blas, f: StaleFixture, op: StaleMatrix)
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    match op {
+        .Gemm => cublas.gemm(blas, cublas.Operand { matrix: f.gone },
+            cublas.Operand { matrix: f.live }, f.dst)?
+        .Herk => cublas.herk(blas, cublas.Operand { matrix: f.gone }, f.dst)?
+        .Syrk => cublas.syrk(blas, cublas.Operand { matrix: f.gone }, f.dst)?
+        .Trsm => cublas.trsm(blas, cublas.Operand { matrix: f.gone }, f.dst)?
+    }
+}
+
+/// # Safety
+/// Keep vlive and vdst exclusive to the active cuBLAS stream until completion.
+/// # Errors
+/// Returns InvalidBuffer when it resolves the freed vector view, or propagates cuBLAS errors.
+priv fn run_stale_vector(blas: cublas.Blas, f: StaleFixture, op: StaleVector)
+    needs { cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
+    match op {
+        .Gemv => cublas.gemv(blas, cublas.Operand { matrix: f.gone }, f.vlive, f.vdst)?
+        .Axpy => cublas.axpy(blas, cuda.Complex<f64> { re: 1.0, im: 0.0 }, f.vgone, f.vdst)?
+        .Scal => cublas.scal(blas, cuda.Complex<f64> { re: 2.0, im: 0.0 }, f.vgone)?
+        .ScalReal => cublas.scal_real(blas, 2.0, f.vgone)?
+        .Dot => { let _ = cublas.dot(blas, f.vgone, f.vlive)? }
+        .Nrm2 => { let _ = cublas.nrm2(blas, f.vgone)? }
+    }
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the scope exits.
+/// # Errors
+/// Fails with Mismatch if any matrix or vector operation accepts a freed buffer, or propagates CUDA and cuBLAS errors.
 priv fn check_stale(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let live = upload<f64>(mut ctx, filled(8, 1.0), 2, 2)?
-    let dst = upload<f64>(mut ctx, filled(8, 0.0), 2, 2)?
+    let live = upload_complex<f64>(mut ctx, [1.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
+    let dst = upload_complex<f64>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
+    let vlive = upload_cvec<f64>(mut ctx, [1.0f64; 4], 2)?
+    let vdst = upload_cvec<f64>(mut ctx, [0.0f64; 4], 2)?
     let owner = cuda.allocate_owned<f64>(mut ctx, 8, [queue])?
-    let view = try cuda.complex_matrix_f64(ctx, owner.get_view(), 2, 2)
+    let mview = try cuda.complex_matrix(ctx, owner.get_view(), cuda.Shape { rows: 2, columns: 2 })
+    let vview = try cuda.complex_vector(ctx, owner.get_view(), 2)
     cuda.release_owned(mut ctx, move owner)?
-    let gone = view?
-    let freed_gemm = try {
-        cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-            cublas.gemm(blas, cublas.Operand { matrix: gone },
-                cublas.Operand { matrix: live.matrix }, dst.matrix)?
-        }?
-        false
-    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
-    expect(freed_gemm, "gemm must reject a freed matrix buffer")?
-    let freed_herk = try {
-        cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-            cublas.herk(blas, cublas.Operand { matrix: gone },
-                cublas.Scale {}, dst.matrix)?
-        }?
-        false
-    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
-    expect(freed_herk, "herk must reject a freed matrix buffer")?
-    let freed_trsm = try {
-        cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-            cublas.trsm(blas, cublas.Operand { matrix: gone }, dst.matrix)?
-        }?
-        false
-    } catch { cuda.Error.InvalidBuffer => true, _ => ? }
-    expect(freed_trsm, "trsm must reject a freed factor buffer")?
-    free_all(mut ctx, [live.root, dst.root])?
+    let f = StaleFixture {
+        gone: mview?, live: live.matrix, dst: dst.matrix,
+        vgone: vview?, vlive: vlive.vector, vdst: vdst.vector
+    }
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        for op in [StaleMatrix.Gemm, .Herk, .Syrk, .Trsm] {
+            let rejected = try {
+                run_stale_matrix(blas, f, op)?
+                false
+            } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+            expect(rejected, "matrix op must reject freed buffer")?
+        }
+        for op in [StaleVector.Gemv, .Axpy, .Scal, .ScalReal, .Dot, .Nrm2] {
+            let rejected = try {
+                run_stale_vector(blas, f, op)?
+                false
+            } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+            expect(rejected, "vector op must reject freed buffer")?
+        }
+    }?
+    free_all(mut ctx, [live.root, dst.root, vlive.root, vdst.root])?
 }
 
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if callback failure skips stream drain or breaks later work, or propagates CUDA and cuBLAS errors.
 priv fn check_callback_cleanup(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let a = upload<f32>(mut ctx, data_a32(), 3, 2)?
-    let out = upload<f32>(mut ctx, filled(8, 0.0), 2, 2)?
-    let next = upload<f32>(mut ctx, filled(8, 0.0), 2, 2)?
+    let a = upload_complex<f32>(mut ctx, data_a32(), cuda.Shape { rows: 3, columns: 2 })?
+    let out = upload_complex<f32>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
+    let next = upload_complex<f32>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
     cuda.sync(ctx)?
     let failed = try {
         cublas.with_blas(cuda.on(ctx, queue)) { blas =>
@@ -119,15 +314,19 @@ priv fn check_callback_cleanup(mut ctx: cuda.Context, queue: cuda.Stream)
         false
     } catch { Failure.Aborted => true, _ => ? }
     expect(failed, "with_blas must propagate callback failure")?
-    check_matrix(ctx, out.matrix, expected_self(), "callback cleanup must drain queued work")?
+    check_raw<f32>(ctx, out.root, expected_self(), "callback cleanup must drain queued work")?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
         cublas.gemm(blas, cublas.Operand { matrix: a.matrix, op: .Adjoint },
             cublas.Operand { matrix: a.matrix }, next.matrix)?
     }?
-    check_matrix(ctx, next.matrix, expected_self(), "stream must remain usable after callback error")?
+    check_raw<f32>(ctx, next.root, expected_self(), "stream must remain usable after callback error")?
     free_all(mut ctx, [a.root, out.root, next.root])?
 }
 
+/// # Safety
+/// Keep the context current on this thread until the check returns.
+/// # Errors
+/// Fails with Mismatch if with_blas accepts an ended scoped stream, or propagates CUDA and cuBLAS errors.
 priv fn check_invalid_stream(mut ctx: cuda.Context)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
@@ -148,38 +347,61 @@ priv fn check_ranges(mut ctx: cuda.Context)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
     let data = cuda.allocate_typed<f64>(mut ctx, 14)?
     let singles = cuda.device_view<f32>(ctx, data.raw())?
-    let odd_f32 = try cuda.complex_matrix_f32(ctx, singles.slice(1, 12)?, 2, 3)
+    let odd_f32 = try cuda.complex_matrix(ctx, singles.slice(1, 12)?,
+        cuda.Shape { rows: 2, columns: 3 })
     expect(odd_f32 is .Err(.Bounds), "A four-byte shift must break complex f32 alignment")?
-    let negative = try cuda.complex_matrix_f32(ctx, singles, 1, -1)
+    let negative = try cuda.complex_matrix(ctx, singles, cuda.Shape { rows: 1, columns: -1 })
     expect(negative is .Err(.Bounds), "A matrix cannot have a negative column count")?
     let odd = data.slice(1, 12)?
-    let shifted = try cuda.complex_matrix_f64(ctx, odd, 2, 3)
+    let shifted = try cuda.complex_matrix(ctx, odd, cuda.Shape { rows: 2, columns: 3 })
     expect(shifted is .Err(.Bounds), "An offset must not split a complex pair")?
-    let huge = try cuda.complex_matrix_f64(ctx, data, 2147483647, 2147483647)
+    let huge = try cuda.complex_matrix(ctx, data,
+        cuda.Shape { rows: 2147483647, columns: 2147483647 })
     expect(huge is .Err(.Bounds), "The matrix must fit before conversion to bytes")?
-    let empty = try cuda.complex_matrix_f64(ctx, data, 0, 1)
+    let empty = try cuda.complex_matrix(ctx, data, cuda.Shape { rows: 0, columns: 1 })
     expect(empty is .Err(.Bounds), "A matrix needs at least one row")?
-    let matrix = cuda.complex_matrix_f64(ctx, data, 2, 3)?
+    let bad_ld = try cuda.real_matrix(ctx, data, cuda.Shape { rows: 3, columns: 2, leading: 2 })
+    expect(bad_ld is .Err(.Bounds), "Leading dimension must cover rows")?
+    let bad_stride = try cuda.real_matrix(ctx, data,
+        cuda.Shape { rows: 2, columns: 2, count: 2, stride: 3 })
+    expect(bad_stride is .Err(.Bounds), "Batch stride must prevent matrix overlap")?
+    let bad_inc = try cuda.real_vector(ctx, data, 3, 0)
+    expect(bad_inc is .Err(.Bounds), "Vector increment must be positive")?
+    let matrix = cuda.complex_matrix(ctx, data, cuda.Shape { rows: 2, columns: 3 })?
     let last = data.slice(12, 2)?
     expect(matrix.scalars().len() == 12, "A 2 by 3 matrix must contain 12 scalars")?
     expect(!cuda.overlaps(matrix.raw(), last.raw()), "Adjacent views must not overlap")?
     cuda.free(mut ctx, data.raw())?
 }
 
+priv fn check_nan_fails() needs { std.sys.Stdio } fails { Failure } {
+    let zero = 0.0
+    let nan = zero / zero
+    let inf = 1.0 / zero
+    expect(!close(nan, 0.0, 1.0), "NaN must fail tolerance comparison")?
+    expect(!close(inf, 0.0, 1.0), "Inf must fail tolerance comparison")?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until all error checks finish.
+/// # Errors
+/// Fails with Mismatch on any rejected layout, stale buffer, cleanup, or range check, or propagates CUDA and cuBLAS errors.
 priv fn check_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
+    check_nan_fails()?
     check_ranges(mut ctx)?
-    let m23 = upload<f32>(mut ctx, filled(12, 0.0), 2, 3)?
-    let m32 = upload<f32>(mut ctx, filled(12, 0.0), 3, 2)?
-    let m22 = upload<f32>(mut ctx, filled(8, 0.0), 2, 2)?
+    let m23 = upload_complex<f32>(mut ctx, [0.0f64; 12], cuda.Shape { rows: 2, columns: 3 })?
+    let m32 = upload_complex<f32>(mut ctx, [0.0f64; 12], cuda.Shape { rows: 3, columns: 2 })?
+    let m22 = upload_complex<f32>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
     let shared = cuda.allocate_typed<f32>(mut ctx, 24)?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
-        let out = cuda.complex_matrix_f32(ctx, shared, 2, 2)?
-        expect(gemm_invalid(blas, cublas.Operand { matrix: m23.matrix },
+        let out = cuda.complex_matrix(ctx, shared, cuda.Shape { rows: 2, columns: 2 })?
+        expect(gemm_bad(blas, cublas.Operand { matrix: m23.matrix },
             cublas.Operand { matrix: m22.matrix }, out)?,
             "gemm must reject inner dimension mismatch")?
         check_shapes(blas, m23.matrix, m32.matrix, m22.matrix)?
+        check_vector_and_batch_errors(ctx, blas, shared)?
         check_aliasing(ctx, blas, shared)?
     }?
     free_all(mut ctx, [m23.root, m32.root, m22.root, shared.raw()])?

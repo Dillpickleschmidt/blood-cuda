@@ -1,4 +1,4 @@
-/// Own a device allocation and wait for its streams before release.
+/// Manage owned and stream-ordered temporary device allocations.
 namespace cuda
 
 pub linear struct Allocation<T> {
@@ -47,4 +47,25 @@ pub fn with_allocation<T: std.Copy>(mut ctx: Context, count: u64, streams: [Stre
     let result = body(mut ctx, owner.get_view())
     release_owned(mut ctx, move owner)?
     result?
+}
+
+/// Queue a temporary allocation and its release on one stream without a host wait.
+/// # Safety
+/// Submit all access on the supplied stream inside the callback. Do not retain the address.
+/// # Errors
+/// Bounds indicates a zero size or overflow. The stream must be live and the GPU must support memory pools.
+/// A callback error can hide a failed release.
+pub fn with_scratch<T: std.Copy>(mut ctx: Context, queue: Stream, count: u64,
+    body: (Execution, DeviceView<T>) -> () fails E) needs { Driver, std.Unsafe } fails { Error, E } {
+    check_stream(ctx, queue)?
+    let bytes = allocation_bytes<T>(count)?
+    let release = resolve(ctx, ctx.api.mem_free_async)?
+    let ptr = 0u64
+    check(Driver.alloc_async(resolve(ctx, ctx.api.mem_alloc_async)?, mut ptr, bytes, queue.handle))?
+    defer check(Driver.free_async(release, ptr, queue.handle))?
+    let key = std.sync.next_unique_id()
+    ctx.buffers.insert(key, std.cell.Cell.new(ptr))
+    defer { let _ = ctx.buffers.remove(key) }
+    let data = device_view<T>(ctx, Buffer { key, capacity: bytes, borrowed: true })?
+    body(on(ctx, queue), data)?
 }

@@ -82,7 +82,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     return 77
                 },
                 cuda.Error.Cuda(status) => {
-                    std.sys.Stdio.eprintln("CUDA driver status $status")
+                    std.sys.Stdio.eprintln(cuda.describe_status(status))
                     return 1
                 },
                 _ => {

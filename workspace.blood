@@ -3,6 +3,7 @@ Workspace {
         "pkg/*",
         "examples/parity",
         "tests/layout",
+        "tests/nvrtc",
         "tests/pinned",
         "tests/interop",
         "tests/blas",

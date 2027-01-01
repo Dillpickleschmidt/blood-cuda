@@ -14,8 +14,15 @@ pub extern service Driver {
     @indirect priv fn write_pinned(fp: u64, ptr: std.ffi.MutPtr<u8>, bytes: u64, arg: u64) -> u64;
     @indirect priv fn register_host(fp: u64, ptr: u64, bytes: u64, flags: u32) -> i32;
     @indirect priv fn unregister_host(fp: u64, ptr: u64) -> i32;
+    @indirect priv fn error_name(fp: u64, status: i32, mut text: Option<std.ffi.CStr>) -> i32;
+    @indirect priv fn error_string(fp: u64, status: i32, mut text: Option<std.ffi.CStr>) -> i32;
+    @indirect priv fn device_count(fp: u64, mut count: i32) -> i32;
+    @indirect priv fn device_name(fp: u64, @ptr mut name: [u8], len: i32, id: i32) -> i32;
+    @indirect priv fn device_total_mem(fp: u64, mut bytes: u64, id: i32) -> i32;
+    @indirect priv fn device_attribute(fp: u64, mut value: i32, attrib: i32, id: i32) -> i32;
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
     @indirect priv fn stream_destroy(fp: u64, stream: u64) -> i32;
+    @indirect priv fn stream_query(fp: u64, stream: u64) -> i32;
     @indirect priv fn stream_sync(fp: u64, stream: u64) -> i32;
     @indirect priv fn begin_capture(fp: u64, stream: u64, mode: i32) -> i32;
     @indirect priv fn end_capture(fp: u64, stream: u64, mut graph: u64) -> i32;
@@ -32,6 +39,7 @@ pub extern service Driver {
     @indirect priv fn destroy(fp: u64, ctx: u64) -> i32;
     @indirect priv fn event_create(fp: u64, mut event: u64, flags: u32) -> i32;
     @indirect priv fn record(fp: u64, event: u64, stream: u64) -> i32;
+    @indirect priv fn event_query(fp: u64, event: u64) -> i32;
     @indirect priv fn event_sync(fp: u64, event: u64) -> i32;
     @indirect priv fn elapsed(fp: u64, mut ms: f32, start: u64, end: u64) -> i32;
     @indirect priv fn sync(fp: u64) -> i32;
@@ -39,6 +47,7 @@ pub extern service Driver {
     @indirect priv fn zero(fp: u64, dst: u64, value: u8, bytes: u64) -> i32;
     @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
     @indirect priv fn alloc(fp: u64, mut ptr: u64, bytes: u64) -> i32;
+    @indirect priv fn alloc_async(fp: u64, mut ptr: u64, bytes: u64, stream: u64) -> i32;
     @indirect priv fn free_async(fp: u64, ptr: u64, stream: u64) -> i32;
     @indirect priv fn free(fp: u64, ptr: u64) -> i32;
     @indirect priv fn upload(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32;
@@ -51,6 +60,7 @@ pub extern service Driver {
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;
     @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;
+    @indirect priv fn max_active_blocks(fp: u64, mut blocks: i32, kernel: u64, block_size: i32, shared_bytes: u64) -> i32;
     @indirect priv fn lookup(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32;
     @indirect priv fn global_data(fp: u64, mut ptr: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32;
     priv fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
@@ -67,6 +77,12 @@ priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Cuda(status) }
 }
 
+priv fn open_library() -> u64 needs { Driver } fails { Error } {
+    let lib = Driver.open(c"libcuda.so.1", 2)
+    if lib == 0 { fail .NoDriver }
+    lib
+}
+
 priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Error } {
     let fp = Driver.symbol(lib, name)
     if fp == 0 { fail .MissingSymbol }
@@ -77,6 +93,7 @@ priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Err
 priv struct Functions {
     priv stream_create: u64
     priv stream_destroy: u64
+    priv stream_query: u64
     priv stream_sync: u64
     priv begin_capture: u64
     priv end_capture: u64
@@ -95,12 +112,15 @@ priv struct Functions {
     priv ctx_synchronize: u64
     priv event_create: u64
     priv event_elapsed_time: u64
+    priv event_query: u64
     priv event_record: u64
     priv event_synchronize: u64
     priv param_count: u64
     priv param_info: u64
+    priv max_active_blocks: u64
     priv launch_kernel: u64
     priv mem_alloc_v2: u64
+    priv mem_alloc_async: u64
     priv mem_free_async: u64
     priv mem_free_v2: u64
     priv mem_get_info_v2: u64
@@ -117,6 +137,7 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
     Functions {
         stream_create: Driver.symbol(lib, c"cuStreamCreate"),
         stream_destroy: Driver.symbol(lib, c"cuStreamDestroy_v2"),
+        stream_query: Driver.symbol(lib, c"cuStreamQuery"),
         stream_sync: Driver.symbol(lib, c"cuStreamSynchronize"),
         begin_capture: Driver.symbol(lib, c"cuStreamBeginCapture_v2"),
         end_capture: Driver.symbol(lib, c"cuStreamEndCapture"),
@@ -135,12 +156,15 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         ctx_synchronize: Driver.symbol(lib, c"cuCtxSynchronize"),
         event_create: Driver.symbol(lib, c"cuEventCreate"),
         event_elapsed_time: Driver.symbol(lib, c"cuEventElapsedTime"),
+        event_query: Driver.symbol(lib, c"cuEventQuery"),
         event_record: Driver.symbol(lib, c"cuEventRecord"),
         event_synchronize: Driver.symbol(lib, c"cuEventSynchronize"),
         param_count: Driver.symbol(lib, c"cuFuncGetParamCount"),
         param_info: Driver.symbol(lib, c"cuFuncGetParamInfo"),
+        max_active_blocks: Driver.symbol(lib, c"cuOccupancyMaxActiveBlocksPerMultiprocessor"),
         launch_kernel: Driver.symbol(lib, c"cuLaunchKernel"),
         mem_alloc_v2: Driver.symbol(lib, c"cuMemAlloc_v2"),
+        mem_alloc_async: Driver.symbol(lib, c"cuMemAllocAsync"),
         mem_free_async: Driver.symbol(lib, c"cuMemFreeAsync"),
         mem_free_v2: Driver.symbol(lib, c"cuMemFree_v2"),
         mem_get_info_v2: Driver.symbol(lib, c"cuMemGetInfo_v2"),
@@ -165,11 +189,18 @@ pub linear struct Context {
     priv buffers: Map<u64, std.cell.Cell<u64>>
 }
 
-pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {
-    let lib = Driver.open(c"libcuda.so.1", 2)
-    if lib == 0 { fail .NoDriver }
+priv fn init_driver() -> u64 needs { Driver } fails { Error } {
+    let lib = open_library()?
     errdefer { let _ = Driver.close(lib) }
     check(Driver.init(symbol(lib, c"cuInit")?, 0))?
+    lib
+}
+
+/// # Errors
+/// The driver is unavailable or cannot create a context for this ordinal.
+pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {
+    let lib = init_driver()?
+    errdefer { let _ = Driver.close(lib) }
     let id: i32 = 0
     check(Driver.device(symbol(lib, c"cuDeviceGet")?, mut id, ordinal))?
     let destroy = symbol(lib, c"cuCtxDestroy_v2")?

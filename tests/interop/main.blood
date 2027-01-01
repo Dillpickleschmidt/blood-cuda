@@ -6,7 +6,6 @@ extern service Native {
     @c_symbol("interop_spectrum") fn spectrum() -> std.ffi.CFn<fn([u8], u64) -> u64>
     fn clear(ptr: u64, value: i32, bytes: u64) -> u64 = "memset";
     fn read(fd: i32, ptr: u64, bytes: u64) -> i64 = "read";
-    fn query(stream: u64) -> i32 = "cuStreamQuery";
     fn set(ptr: u64, value: u32, count: u64, stream: u64) -> i32 = "cuMemsetD32Async";
 }
 
@@ -57,6 +56,7 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     let bound = cuda.bind(ctx, entry, [.Device, .U32])?
     let streams = Streams { producer: queue, consumer: cuda.stream(ctx)? }
     check_owner(mut ctx, bound, streams)?
+    check_scratch(mut ctx, queue, bound)?
     check_graphs(mut ctx, queue, bound)?
     let exits: [Exit; 3] = [.Normal, .Early, .Failure]
     for mode in exits {
@@ -123,9 +123,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
                 check_callbacks(mut ctx, queue)?
                 check_workspace(mut ctx, queue)?
                 check_double_callbacks(mut ctx, queue)?
-                check_double(mut ctx, queue, double_batch(8192, .Interleaved), true)?
-                check_double(mut ctx, queue, double_batch(30000, .Contiguous), false)?
-                check_double(mut ctx, queue, double_batch(45000, .Contiguous), false)?
+                check_double(mut ctx, queue, DoubleBatch { length: 8192, layout: .Interleaved, inverse: true })?
+                check_double(mut ctx, queue, DoubleBatch { length: 30000, layout: .Contiguous })?
+                check_double(mut ctx, queue, DoubleBatch { length: 45000, layout: .Contiguous })?
+                check_fft_layout(mut ctx, queue)?
+                check_fft_complex(mut ctx, queue)?
+                check_fft_real(mut ctx, queue)?
             } catch {
                 cufft.Error.Status(code) => {
                     std.sys.Stdio.eprintln("cuFFT status $code")

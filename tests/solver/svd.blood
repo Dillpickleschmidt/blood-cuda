@@ -1,0 +1,261 @@
+/// Verify real and complex f32/f64 thin SVD singular values, residuals, and errors.
+namespace solver
+
+priv struct SvdHost {
+    m: u64
+    n: u64
+    s: Vec<f64>
+    u: Vec<f64>
+    vt: Vec<f64>
+    orig: Vec<f64>
+    tol: f64
+}
+
+priv struct SvdJob<R, S> {
+    input: cuda.Matrix<R, S>
+    out: cusolver.Svd<R, S>
+    orig: Vec<f64>
+}
+
+priv fn check_svd_recon_real(h: SvdHost) needs { std.sys.Stdio } fails { Failure } {
+    for c in 0u64..h.n {
+        for r in 0u64..h.m {
+            let sum = 0.0
+            for k in 0u64..h.n { sum += h.u[k * h.m + r] * h.s[k] * h.vt[c * h.n + k] }
+            expect(near(sum, h.orig[c * h.m + r], h.tol), "Real SVD reconstruction failed at ($r, $c)")?
+        }
+    }
+}
+
+priv fn check_svd_recon_complex(h: SvdHost) needs { std.sys.Stdio } fails { Failure } {
+    for c in 0u64..h.n {
+        for r in 0u64..h.m {
+            let re = 0.0
+            let im = 0.0
+            for k in 0u64..h.n {
+                let ui = 2 * (k * h.m + r)
+                let vi = 2 * (c * h.n + k)
+                let sk = h.s[k]
+                re += sk * (h.u[ui] * h.vt[vi] - h.u[ui + 1] * h.vt[vi + 1])
+                im += sk * (h.u[ui] * h.vt[vi + 1] + h.u[ui + 1] * h.vt[vi])
+            }
+            let ai = 2 * (c * h.m + r)
+            expect(near(re, h.orig[ai], h.tol) && near(im, h.orig[ai + 1], h.tol),
+                "Complex SVD reconstruction failed at ($r, $c)")?
+        }
+    }
+}
+
+priv fn check_singular_order(vals: [f64]) needs { std.sys.Stdio } fails { Failure } {
+    for i in 0u64..vals.len() {
+        expect(vals[i] >= 0.0, "Singular value at $i must be non-negative and not NaN")?
+        if i + 1 < vals.len() {
+            expect(vals[i] >= vals[i + 1], "Singular values must be descending at $i")?
+        }
+    }
+}
+
+/// # Safety
+/// Keep the target context current and the input and output buffers live on the stream.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if svd_workspace does not match the Workspace error size.
+priv fn query_svd<R, S>(target: cuda.Execution, input: cuda.Matrix<R, S>, out: cusolver.Svd<R, S>) -> u64
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let need = 0u64
+    let probed = 0u64
+    let empty = cuda.slice(input.raw(), 0, 0)?
+    cusolver.with_solver(target) { solver =>
+        need = cusolver.svd_workspace(solver, input)?
+        probed = try {
+            cusolver.svd(solver, input, out, empty)?
+            0u64
+        } catch { cusolver.Error.Workspace(req) => req, _ => ? }
+    }?
+    expect(need >= 4 && need == probed, "svd_workspace must match Workspace error")?
+    need
+}
+
+/// # Safety
+/// Keep the context current and the input and output buffers exclusive to the stream until completion.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if singular value order, padding, orthonormality, or SVD reconstruction mismatches.
+priv fn run_svd_case<R, S>(mut ctx: cuda.Context, queue: cuda.Stream, job: SvdJob<R, S>)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let tol = if std.mem.size_of<R>() == 4 { 1e-4 } else { 1e-11 }
+    let stride = std.mem.size_of<S>() / std.mem.size_of<R>()
+    let m = job.input.shape().rows.to_u64()
+    let n = job.input.shape().columns.to_u64()
+    let lay_a = Layout { rows: m, cols: n, ld: job.input.shape().leading.to_u64(), stride }
+    let lay_u = Layout { rows: m, cols: n, ld: job.out.u.shape().leading.to_u64(), stride }
+    let lay_vt = Layout { rows: n, cols: n, ld: job.out.vt.shape().leading.to_u64(), stride }
+    let z_u: Vec<f64> = Vec.filled(m * n * stride, 0.0)
+    let z_vt: Vec<f64> = Vec.filled(n * n * stride, 0.0)
+    upload_as<R>(ctx, job.input.raw(), pad_cols(job.orig, lay_a))?
+    upload_as<R>(ctx, job.out.u.raw(), pad_cols(z_u, lay_u))?
+    upload_as<R>(ctx, job.out.vt.raw(), pad_cols(z_vt, lay_vt))?
+    cuda.sync(ctx)?
+    let work = cuda.allocate(mut ctx, query_svd(cuda.on(ctx, queue), job.input, job.out)?)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        cusolver.svd(solver, job.input, job.out, work)?
+    }?
+    let s = download_as<R>(ctx, job.out.values.raw(), n)?
+    let u = unpad_cols(download_as<R>(ctx, job.out.u.raw(), job.out.u.scalars().len())?, lay_u)?
+    let vt = unpad_cols(download_as<R>(ctx, job.out.vt.raw(), job.out.vt.scalars().len())?, lay_vt)?
+    check_singular_order(s)?
+    check_orthonormal(u, lay_u, tol)?
+    check_orthonormal(vt, lay_vt, tol)?
+    if stride == 1 {
+        check_svd_recon_real(SvdHost { m, n, s, u, vt, orig: job.orig.clone(), tol })?
+    } else {
+        check_svd_recon_complex(SvdHost { m, n, s, u, vt, orig: job.orig.clone(), tol })?
+    }
+    cuda.free(mut ctx, work)?
+}
+
+/// # Safety
+/// Keep the context current and the stream open during the single-column SVD check.
+/// # Errors
+/// Fails on a CUDA or cuSOLVER error, or if the 3x1 complex SVD does not produce singular value 5.
+priv fn check_svd_single_col(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let orig: Vec<f64> = [3.0, 0.0, 0.0, 4.0, 0.0, 0.0]
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 6)?
+    let s_v = cuda.allocate_typed<f64>(mut ctx, 1)?
+    let u_v = cuda.allocate_typed<f64>(mut ctx, 6)?
+    let vt_v = cuda.allocate_typed<f64>(mut ctx, 2)?
+    let job = SvdJob {
+        input: cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 1 })?,
+        out: cusolver.Svd {
+            values: cuda.real_vector(ctx, s_v, 1)?,
+            u: cuda.complex_matrix(ctx, u_v, cuda.Shape { rows: 3, columns: 1 })?,
+            vt: cuda.complex_matrix(ctx, vt_v, cuda.Shape { rows: 1, columns: 1 })?
+        },
+        orig
+    }
+    run_svd_case(mut ctx, queue, job)?
+    check_close(download_as<f64>(ctx, s_v.raw(), 1)?, [5.0], 1e-12, "3x1 singular value")?
+    for buf in [vt_v.raw(), u_v.raw(), s_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+}
+
+/// # Safety
+/// Keep the input, outputs, and workspace exclusive to the solver stream.
+/// # Errors
+/// Fails if svd returns a driver or solver error other than InvalidLayout.
+priv fn svd_invalid<R, S>(solver: cusolver.Solver, input: cuda.Matrix<R, S>,
+    out: cusolver.Svd<R, S>, work: cuda.Buffer) -> bool
+    needs { cuda.Driver, cusolver.Library, std.Unsafe } fails { cuda.Error, cusolver.Error } {
+    try { cusolver.svd(solver, input, out, work)?; false }
+    catch { cusolver.Error.InvalidLayout => true, _ => ? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open during all negative SVD allocations and calls.
+/// # Errors
+/// Fails on an unexpected CUDA or cuSOLVER error, or if any negative SVD or workspace check returns the wrong result.
+priv fn check_svd_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let a_v = cuda.allocate_typed<f64>(mut ctx, 24)?
+    let s_v = cuda.allocate_typed<f64>(mut ctx, 6)?
+    let u_v = cuda.allocate_typed<f64>(mut ctx, 16)?
+    let vt_v = cuda.allocate_typed<f64>(mut ctx, 16)?
+    let tall = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
+    let wide = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 3 })?
+    let batch = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
+    let sv = cuda.real_vector(ctx, s_v, 2)?
+    let u = cuda.complex_matrix(ctx, u_v, cuda.Shape { rows: 3, columns: 2 })?
+    let vt = cuda.complex_matrix(ctx, vt_v, cuda.Shape { rows: 2, columns: 2 })?
+    let good = cusolver.Svd { values: sv, u, vt }
+    let need = query_svd(cuda.on(ctx, queue), tall, good)?
+    let scratch = cuda.allocate(mut ctx, need + 16)?
+    let work = cuda.slice(scratch, 0, need)?
+    cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
+        let wide_q = try { let _ = cusolver.svd_workspace(solver, wide)?; false }
+            catch { cusolver.Error.InvalidLayout => true, _ => ? }
+        expect(wide_q, "Wide matrix must fail svd_workspace")?
+        expect(svd_invalid(solver, wide, good, work)?, "Wide matrix must fail svd")?
+        expect(svd_invalid(solver, batch, good, work)?, "Batched input must fail svd")?
+        let bad_u = cusolver.Svd { values: sv, u: cuda.complex_matrix(ctx, u_v, cuda.Shape { rows: 2, columns: 2 })?, vt }
+        expect(svd_invalid(solver, tall, bad_u, work)?, "Wrong U rows must fail svd")?
+        let bad_s = cusolver.Svd { values: cuda.real_vector(ctx, s_v, 2, 2)?, u, vt }
+        expect(svd_invalid(solver, tall, bad_s, work)?, "Strided values must fail svd")?
+        expect(svd_invalid(solver, tall, cusolver.Svd { values: sv, u: tall, vt }, work)?,
+            "Aliased A/U must fail svd")?
+        expect(svd_invalid(solver, tall, good, u.raw())?, "Aliased U/work must fail svd")?
+        expect(svd_invalid(solver, tall, good, cuda.slice(scratch, 8, need)?)?,
+            "Misaligned work must fail svd")?
+        let short = try { cusolver.svd(solver, tall, good, cuda.slice(scratch, 0, need - 1)?)?; false }
+            catch { cusolver.Error.Workspace(req) => req == need, _ => ? }
+        expect(short, "Short SVD workspace must report exact byte count")?
+    }?
+    for buf in [scratch, vt_v.raw(), u_v.raw(), s_v.raw(), a_v.raw()] { cuda.free(mut ctx, buf)? }
+}
+
+/// # Safety
+/// Keep the context current and the stream open for the full SVD test suite.
+/// # Errors
+/// Fails if any thin SVD, single-column, or negative check returns an error.
+priv fn check_svd_suite(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cusolver.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cusolver.Error, Failure } {
+    let sha = cuda.Shape { rows: 4, columns: 3, leading: 6 }
+    let shu = cuda.Shape { rows: 4, columns: 3, leading: 5 }
+    let shvt = cuda.Shape { rows: 3, columns: 3, leading: 4 }
+    let r32a = cuda.allocate_typed<f32>(mut ctx, 18)?
+    let r32s = cuda.allocate_typed<f32>(mut ctx, 3)?
+    let r32u = cuda.allocate_typed<f32>(mut ctx, 15)?
+    let r32vt = cuda.allocate_typed<f32>(mut ctx, 12)?
+    run_svd_case(mut ctx, queue, SvdJob {
+        input: cuda.real_matrix(ctx, r32a, sha)?,
+        out: cusolver.Svd {
+            values: cuda.real_vector(ctx, r32s, 3)?,
+            u: cuda.real_matrix(ctx, r32u, shu)?,
+            vt: cuda.real_matrix(ctx, r32vt, shvt)?
+        }, orig: qr_real_4x3()
+    })?
+    for buf in [r32vt.raw(), r32u.raw(), r32s.raw(), r32a.raw()] { cuda.free(mut ctx, buf)? }
+    let r64a = cuda.allocate_typed<f64>(mut ctx, 18)?
+    let r64s = cuda.allocate_typed<f64>(mut ctx, 3)?
+    let r64u = cuda.allocate_typed<f64>(mut ctx, 15)?
+    let r64vt = cuda.allocate_typed<f64>(mut ctx, 12)?
+    run_svd_case(mut ctx, queue, SvdJob {
+        input: cuda.real_matrix(ctx, r64a, sha)?,
+        out: cusolver.Svd {
+            values: cuda.real_vector(ctx, r64s, 3)?,
+            u: cuda.real_matrix(ctx, r64u, shu)?,
+            vt: cuda.real_matrix(ctx, r64vt, shvt)?
+        }, orig: qr_real_4x3()
+    })?
+    for buf in [r64vt.raw(), r64u.raw(), r64s.raw(), r64a.raw()] { cuda.free(mut ctx, buf)? }
+    let c32a = cuda.allocate_typed<f32>(mut ctx, 36)?
+    let c32s = cuda.allocate_typed<f32>(mut ctx, 3)?
+    let c32u = cuda.allocate_typed<f32>(mut ctx, 30)?
+    let c32vt = cuda.allocate_typed<f32>(mut ctx, 24)?
+    run_svd_case(mut ctx, queue, SvdJob {
+        input: cuda.complex_matrix(ctx, c32a, sha)?,
+        out: cusolver.Svd {
+            values: cuda.real_vector(ctx, c32s, 3)?,
+            u: cuda.complex_matrix(ctx, c32u, shu)?,
+            vt: cuda.complex_matrix(ctx, c32vt, shvt)?
+        }, orig: qr_complex_4x3()
+    })?
+    for buf in [c32vt.raw(), c32u.raw(), c32s.raw(), c32a.raw()] { cuda.free(mut ctx, buf)? }
+    let c64a = cuda.allocate_typed<f64>(mut ctx, 36)?
+    let c64s = cuda.allocate_typed<f64>(mut ctx, 3)?
+    let c64u = cuda.allocate_typed<f64>(mut ctx, 30)?
+    let c64vt = cuda.allocate_typed<f64>(mut ctx, 24)?
+    run_svd_case(mut ctx, queue, SvdJob {
+        input: cuda.complex_matrix(ctx, c64a, sha)?,
+        out: cusolver.Svd {
+            values: cuda.real_vector(ctx, c64s, 3)?,
+            u: cuda.complex_matrix(ctx, c64u, shu)?,
+            vt: cuda.complex_matrix(ctx, c64vt, shvt)?
+        }, orig: qr_complex_4x3()
+    })?
+    for buf in [c64vt.raw(), c64u.raw(), c64s.raw(), c64a.raw()] { cuda.free(mut ctx, buf)? }
+    check_svd_single_col(mut ctx, queue)?
+    check_svd_errors(mut ctx, queue)?
+}

@@ -1,14 +1,14 @@
-/// Compute eigenvalues and optional eigenvectors of Hermitian complex matrices.
+/// Compute eigenvalues and optional eigenvectors of symmetric or Hermitian matrices.
 namespace cusolver
 
 /// Select eigenvalues only or eigenvalues with in-place eigenvectors.
 @derive(Copy, Eq)
 pub enum EigenMode { Values, Vectors }
 
-/// Output specification for Hermitian eigendecomposition.
+/// Output specification for symmetric or Hermitian eigendecomposition.
 @derive(Copy)
-pub struct Eigen<T> {
-    pub values: cuda.DeviceView<T>
+pub struct Eigen<R> {
+    pub values: cuda.Vector<R, R>
     pub mode: EigenMode
 }
 
@@ -16,72 +16,87 @@ priv const EIG_VALUES: i32 = 0
 priv const EIG_VECTORS: i32 = 1
 
 @derive(Copy)
-priv struct EigenCall {
+priv struct EigenSpec {
+    kind: cuda.Number
     mode: i32
-    n: i32
+    shape: cuda.Shape
     a: u64
     w: u64
-    single: bool
 }
 
 priv fn mode_flag(mode: EigenMode) -> i32 {
     if mode is .Vectors { EIG_VECTORS } else { EIG_VALUES }
 }
 
-priv fn heevd_size(handle: Handle, call: EigenCall) -> i32 needs { Library } fails { Error } {
+priv fn evd_size(handle: u64, spec: EigenSpec) -> i32 needs { Library } fails { Error } {
     let count = 0i32
-    if call.single {
-        check(Library.cheevd_size(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w, mut count))?
-    } else {
-        check(Library.zheevd_size(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w, mut count))?
+    let status = match spec.kind {
+        .Real32 => Library.ssyevd_size(handle, spec.mode, LOWER, spec.shape.rows, spec.a, spec.shape.leading, spec.w, mut count),
+        .Real64 => Library.dsyevd_size(handle, spec.mode, LOWER, spec.shape.rows, spec.a, spec.shape.leading, spec.w, mut count),
+        .Complex32 => Library.cheevd_size(handle, spec.mode, LOWER, spec.shape.rows, spec.a, spec.shape.leading, spec.w, mut count),
+        .Complex64 => Library.zheevd_size(handle, spec.mode, LOWER, spec.shape.rows, spec.a, spec.shape.leading, spec.w, mut count),
     }
+    check(status)?
     count
 }
 
-priv fn heevd(handle: Handle, call: EigenCall, work: WorkArea) needs { Library } fails { Error } {
-    if call.single {
-        check(Library.cheevd(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w,
-            work.ptr, work.count, work.info_ptr))?
-    } else {
-        check(Library.zheevd(handle.raw, call.mode, LOWER, call.n, call.a, call.n, call.w,
-            work.ptr, work.count, work.info_ptr))?
+priv fn evd_run(handle: u64, spec: EigenSpec, work: WorkArea) needs { Library } fails { Error } {
+    let EigenSpec { kind, mode, shape, a, w } = spec
+    let WorkArea { ptr, count, aux_ptr: _, info: _, info_ptr } = work
+    let status = match kind {
+        .Real32 => Library.ssyevd(handle, mode, LOWER, shape.rows, a, shape.leading, w, ptr, count, info_ptr),
+        .Real64 => Library.dsyevd(handle, mode, LOWER, shape.rows, a, shape.leading, w, ptr, count, info_ptr),
+        .Complex32 => Library.cheevd(handle, mode, LOWER, shape.rows, a, shape.leading, w, ptr, count, info_ptr),
+        .Complex64 => Library.zheevd(handle, mode, LOWER, shape.rows, a, shape.leading, w, ptr, count, info_ptr),
     }
+    check(status)?
 }
 
-priv fn check_eigen_overlap(matrix: cuda.Buffer, values: cuda.Buffer, workspace: cuda.Buffer)
-    fails { Error } {
-    if cuda.overlaps(matrix, values) { fail .InvalidLayout }
-    if cuda.overlaps(matrix, workspace) { fail .InvalidLayout }
-    if cuda.overlaps(values, workspace) { fail .InvalidLayout }
-}
-
-/// Compute ascending real eigenvalues from the lower triangle of a Hermitian matrix.
-/// In Vectors mode, input is overwritten in place with orthonormal eigenvectors.
-/// In Values mode, treat the input as scratch storage.
 /// # Safety
-/// Initialize the lower triangle of input. Keep input, output.values, and workspace
-/// exclusive to the target stream until GPU work finishes. Confirm completion after an error.
+/// Use the returned device addresses only on the solver stream and do not store them.
 /// # Errors
-/// A non-square input, short values view, buffer overlap, misaligned or small workspace,
-/// convergence failure, or driver/solver error stops the decomposition.
-pub fn eigh<T>(target: cuda.Execution, input: cuda.ComplexMatrix<T>,
-    output: Eigen<T>, workspace: cuda.Buffer)
+/// Fails if the input matrix is batched or non-square, the value vector length or increment is wrong, buffers overlap, or a buffer is invalid.
+priv fn eigen_spec<R, S>(solver: Solver, input: cuda.Matrix<R, S>, output: Eigen<R>) -> EigenSpec
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let shape = square_shape(input)?
+    unit_vector(output.values, shape.rows)?
+    check_disjoint([input.raw(), output.values.raw()])?
+    let a = input.device(solver.stream)?
+    let w = output.values.device(solver.stream)?
+    EigenSpec { kind: input.kind(), mode: mode_flag(output.mode), shape, a, w }
+}
+
+priv fn check_convergence_info(result: i32) fails { Error } {
+    if result > 0 { fail .NoConvergence(result) }
+    if result < 0 { fail .Info(result) }
+}
+
+/// Return the required device workspace size in bytes, including devInfo, for eigh.
+/// # Safety
+/// Use only live buffers from the solver context and do not release them during the query.
+/// # Errors
+/// Invalid layout, overlap, invalid buffers, or solver failure stops the query.
+pub fn eigh_workspace<R, S>(solver: Solver, input: cuda.Matrix<R, S>, output: Eigen<R>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let spec = eigen_spec(solver, input, output)?
+    let count = evd_size(solver.handle, spec)?
+    work_bytes(WorkNeed { count, kind: spec.kind })?
+}
+
+/// Compute ascending real eigenvalues from the lower triangle of a symmetric or Hermitian matrix.
+/// In Vectors mode, input is overwritten in place with orthonormal eigenvectors.
+/// In Values mode, treat input as scratch storage.
+/// # Safety
+/// Initialize the lower triangle of input and keep all buffers exclusive until stream completion.
+/// # Errors
+/// Invalid layout, overlap, bad alignment, short workspace, nonconvergence, or a native error stops the call.
+pub fn eigh<R, S>(solver: Solver, input: cuda.Matrix<R, S>,
+    output: Eigen<R>, workspace: cuda.Buffer)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
-    let n = input.rows()
-    if n != input.columns() { fail .InvalidLayout }
-    let values = output.values.slice(0, n.to_u64())?
-    let vals_buf = values.raw()
-    check_eigen_overlap(input.raw(), vals_buf, workspace)?
-    let single = is_single<T>()
-    let mode = mode_flag(output.mode)
-    with_handle(target) { stream, handle =>
-        let a = input.device(stream)?
-        let w = pointer(stream, vals_buf, scalar_bytes(single))?
-        let call = EigenCall { mode, n, a, w, single }
-        let count = heevd_size(handle, call)?
-        let work = prepare_work(target.ctx, workspace, count, complex_bytes(single))?
-        heevd(handle, call, work)?
-        let result = read_info(stream, work.info)?
-        if result != 0 { fail .Info(result) }
-    }?
+    let spec = eigen_spec(solver, input, output)?
+    check_disjoint([input.raw(), output.values.raw(), workspace])?
+    let count = evd_size(solver.handle, spec)?
+    let work = prepare_work(solver, workspace, WorkNeed { count, kind: spec.kind })?
+    evd_run(solver.handle, spec, work)?
+    check_convergence_info(read_info(solver.stream, work.info)?)?
 }

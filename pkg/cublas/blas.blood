@@ -1,180 +1,280 @@
-/// Run scoped complex cuBLAS matrix operations on a CUDA stream.
+/// Run typed real and complex Level-3 cuBLAS matrix operations on a scoped stream.
 namespace cublas
 
-pub extern service Library {
-    priv fn create(mut handle: u64) -> i32 = "cublasCreate_v2";
-    priv fn destroy(handle: u64) -> i32 = "cublasDestroy_v2";
-    priv fn stream(handle: u64, queue: u64) -> i32 = "cublasSetStream_v2";
-    priv fn pointer_mode(handle: u64, mode: i32) -> i32 = "cublasSetPointerMode_v2";
-    priv fn cgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
-        @ptr alpha: [f32], a: u64, lda: i32, b: u64, ldb: i32,
-        @ptr beta: [f32], c: u64, ldc: i32) -> i32 = "cublasCgemm_v2";
-    priv fn zgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
-        @ptr alpha: [f64], a: u64, lda: i32, b: u64, ldb: i32,
-        @ptr beta: [f64], c: u64, ldc: i32) -> i32 = "cublasZgemm_v2";
-    priv fn cherk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
-        @ptr alpha: [f32], a: u64, lda: i32,
-        @ptr beta: [f32], c: u64, ldc: i32) -> i32 = "cublasCherk_v2";
-    priv fn zherk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
-        @ptr alpha: [f64], a: u64, lda: i32,
-        @ptr beta: [f64], c: u64, ldc: i32) -> i32 = "cublasZherk_v2";
-    priv fn ctrsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
-        m: i32, n: i32, @ptr alpha: [f32], a: u64, lda: i32, b: u64, ldb: i32) -> i32 = "cublasCtrsm_v2";
-    priv fn ztrsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
-        m: i32, n: i32, @ptr alpha: [f64], a: u64, lda: i32, b: u64, ldb: i32) -> i32 = "cublasZtrsm_v2";
-}
-
-@derive(Copy, Eq)
-pub enum Error { Status(i32), InvalidLayout }
-
-@derive(Copy, Eq)
-pub enum Op { Normal, Adjoint }
-
-/// A typed complex matrix paired with an optional conjugate-transpose operation.
-@derive(Copy)
-pub struct Operand<T> {
-    pub matrix: cuda.ComplexMatrix<T>
-    pub op: Op = .Normal
-}
-
-/// Real scaling factors for Hermitian rank-k updates.
-@derive(Copy)
-pub struct Scale {
-    pub alpha: f64 = 1.0
-    pub beta: f64 = 0.0
+priv struct GemmCall {
+    handle: u64
+    op_a: i32
+    op_b: i32
+    m: i32
+    n: i32
+    k: i32
+    pa: u64
+    lda: i32
+    stride_a: i64
+    pb: u64
+    ldb: i32
+    stride_b: i64
+    pc: u64
+    ldc: i32
+    stride_c: i64
+    count: i32
 }
 
 @derive(Copy)
-pub struct Blas {
-    priv stream: view cuda.NativeStream
-    priv handle: u64
+priv struct RankCall {
+    handle: u64
+    fill: i32
+    op: i32
+    n: i32
+    k: i32
+    pa: u64
+    lda: i32
+    pc: u64
+    ldc: i32
 }
 
-priv const OP_NORMAL: i32 = 0
-priv const OP_ADJOINT: i32 = 2
-priv const LOWER: i32 = 0
-priv const LEFT: i32 = 0
-priv const NON_UNIT: i32 = 0
-priv const HOST_POINTERS: i32 = 0
-
-priv fn check(status: i32) fails { Error } {
-    if status != 0 { fail .Status(status) }
+@derive(Copy)
+priv struct TrsmCall {
+    handle: u64
+    side: i32
+    fill: i32
+    op: i32
+    diag: i32
+    m: i32
+    n: i32
+    pa: u64
+    lda: i32
+    pb: u64
+    ldb: i32
 }
 
-priv fn destroy(handle: u64) needs { Library } fails { Error } {
-    if handle != 0 { check(Library.destroy(handle))? }
+priv fn dispatch_gemm(kind: cuda.Number, g: GemmCall, s: PairScale) -> i32
+    needs { Library } {
+    match kind {
+        .Real32 => if g.count == 1 {
+            Library.sgemm(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha.re.to_f32()],
+                g.pa, g.lda, g.pb, g.ldb, [s.beta.re.to_f32()], g.pc, g.ldc)
+        } else {
+            Library.sgemm_batched(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha.re.to_f32()],
+                g.pa, g.lda, g.stride_a, g.pb, g.ldb, g.stride_b,
+                [s.beta.re.to_f32()], g.pc, g.ldc, g.stride_c, g.count)
+        }
+        .Real64 => if g.count == 1 {
+            Library.dgemm(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha.re],
+                g.pa, g.lda, g.pb, g.ldb, [s.beta.re], g.pc, g.ldc)
+        } else {
+            Library.dgemm_batched(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha.re],
+                g.pa, g.lda, g.stride_a, g.pb, g.ldb, g.stride_b,
+                [s.beta.re], g.pc, g.ldc, g.stride_c, g.count)
+        }
+        .Complex32 => if g.count == 1 {
+            Library.cgemm(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [to_single(s.alpha)],
+                g.pa, g.lda, g.pb, g.ldb, [to_single(s.beta)], g.pc, g.ldc)
+        } else {
+            Library.cgemm_batched(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [to_single(s.alpha)],
+                g.pa, g.lda, g.stride_a, g.pb, g.ldb, g.stride_b,
+                [to_single(s.beta)], g.pc, g.ldc, g.stride_c, g.count)
+        }
+        .Complex64 => if g.count == 1 {
+            Library.zgemm(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha],
+                g.pa, g.lda, g.pb, g.ldb, [s.beta], g.pc, g.ldc)
+        } else {
+            Library.zgemm_batched(g.handle, g.op_a, g.op_b, g.m, g.n, g.k, [s.alpha],
+                g.pa, g.lda, g.stride_a, g.pb, g.ldb, g.stride_b,
+                [s.beta], g.pc, g.ldc, g.stride_c, g.count)
+        }
+    }
 }
 
-priv fn op_code(op: Op) -> i32 {
-    if op is .Adjoint { OP_ADJOINT } else { OP_NORMAL }
-}
-
-priv fn effective_rows<T>(operand: Operand<T>) -> i32 {
-    if operand.op is .Adjoint { operand.matrix.columns() } else { operand.matrix.rows() }
-}
-
-priv fn effective_columns<T>(operand: Operand<T>) -> i32 {
-    if operand.op is .Adjoint { operand.matrix.rows() } else { operand.matrix.columns() }
-}
-
-/// Reuse one cuBLAS handle across operations on the target stream.
-/// # Safety
-/// Keep all matrices exclusive to this stream until the callback returns and GPU work finishes.
-/// After an error, confirm completion before reusing the buffers.
-/// # Errors
-/// A stream, driver, cuBLAS, callback, or cleanup failure stops the scope.
-pub fn with_blas(target: cuda.Execution, body: Blas -> () fails E)
-    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let handle = 0u64
-    defer destroy(handle)?
-    cuda.with_native_stream(target.ctx, target.queue) { stream =>
-        check(Library.create(mut handle))?
-        check(Library.stream(handle, stream.raw()))?
-        check(Library.pointer_mode(handle, HOST_POINTERS))?
-        body(Blas { stream, handle })?
-    }?
-}
-
-/// Compute C = op(A) * op(B) on the scoped stream.
-/// # Safety
-/// Reserve A, B, and C for this stream until completion.
-/// # Errors
-/// Incompatible shapes, output aliasing, invalid buffers, or cuBLAS failures stop the call.
-pub fn gemm<T>(blas: Blas, a: Operand<T>, b: Operand<T>, c: cuda.ComplexMatrix<T>)
-    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    let m = effective_rows(a)
-    let k = effective_columns(a)
-    let n = effective_columns(b)
-    if effective_rows(b) != k { fail .InvalidLayout }
-    if c.rows() != m || c.columns() != n { fail .InvalidLayout }
+priv fn check_gemm_shapes<R, S>(a: Operand<R, S>, b: Operand<R, S>, c: cuda.Matrix<R, S>)
+    fails { Error } {
+    let sa = a.matrix.shape()
+    let sb = b.matrix.shape()
+    let sc = c.shape()
+    if sa.count != sc.count || sb.count != sc.count { fail .InvalidLayout }
+    if effective_rows(b) != effective_columns(a) { fail .InvalidLayout }
+    if sc.rows != effective_rows(a) || sc.columns != effective_columns(b) { fail .InvalidLayout }
     if cuda.overlaps(a.matrix.raw(), c.raw()) || cuda.overlaps(b.matrix.raw(), c.raw()) {
         fail .InvalidLayout
     }
-    let pa = a.matrix.device(blas.stream)?
-    let pb = b.matrix.device(blas.stream)?
-    let pc = c.device(blas.stream)?
-    let op_a = op_code(a.op)
-    let op_b = op_code(b.op)
-    let status = if std.mem.size_of<T>() == 4 {
-        Library.cgemm(blas.handle, op_a, op_b, m, n, k,
-            [1.0f32, 0.0f32], pa, a.matrix.rows(), pb, b.matrix.rows(),
-            [0.0f32, 0.0f32], pc, c.rows())
-    } else {
-        Library.zgemm(blas.handle, op_a, op_b, m, n, k,
-            [1.0f64, 0.0f64], pa, a.matrix.rows(), pb, b.matrix.rows(),
-            [0.0f64, 0.0f64], pc, c.rows())
-    }
-    check(status)?
 }
 
-/// Update the lower triangle of C with alpha * op(A) * op(A)^H + beta * C.
 /// # Safety
-/// Initialize the lower triangle of C when beta is nonzero.
+/// Initialize C when beta is nonzero, and reserve A, B, and C for this stream until completion.
+/// # Errors
+/// Incompatible shapes, mismatched batch counts, output overlap, invalid buffers, or cuBLAS failures stop the call.
+priv fn run_gemm<R, S>(ctx: ScaledBlas, a: Operand<R, S>, b: Operand<R, S>, c: cuda.Matrix<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    check_gemm_shapes(a, b, c)?
+    let sa = a.matrix.shape()
+    let sb = b.matrix.shape()
+    let sc = c.shape()
+    let kind = c.kind()
+    let call = GemmCall {
+        handle: ctx.blas.handle,
+        op_a: op_code(a.op, kind),
+        op_b: op_code(b.op, kind),
+        m: sc.rows,
+        n: sc.columns,
+        k: effective_columns(a),
+        pa: a.matrix.device(ctx.blas.stream)?,
+        lda: sa.leading,
+        stride_a: sa.stride,
+        pb: b.matrix.device(ctx.blas.stream)?,
+        ldb: sb.leading,
+        stride_b: sb.stride,
+        pc: c.device(ctx.blas.stream)?,
+        ldc: sc.leading,
+        stride_c: sc.stride,
+        count: sc.count
+    }
+    check(dispatch_gemm(kind, call, ctx.scale))?
+}
+
+/// Compute C = op(A) * op(B) for single or strided batched matrices.
+/// # Safety
+/// Reserve A, B, and C for this stream until completion.
+/// # Errors
+/// Incompatible shapes, mismatched batch counts, output overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn gemm<R, S>(blas: Blas, a: Operand<R, S>, b: Operand<R, S>, c: cuda.Matrix<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    run_gemm(ScaledBlas { blas, scale: unit_pair_scale() }, a, b, c)?
+}
+
+/// Compute C = alpha * op(A) * op(B) + beta * C for single or strided batched matrices.
+/// # Safety
+/// Initialize C when beta is nonzero. Reserve A, B, and C for this stream until completion.
+/// # Errors
+/// Incompatible shapes, mismatched batch counts, output overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn Scaled.gemm<R, S: Scalar>(scaled: Scaled<S>, a: Operand<R, S>,
+    b: Operand<R, S>, c: cuda.Matrix<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let scale = PairScale { alpha: pack_double(scaled.alpha), beta: pack_double(scaled.beta) }
+    run_gemm(ScaledBlas { blas: scaled.blas, scale }, a, b, c)?
+}
+
+/// # Safety
+/// Use the returned device addresses only on the active cuBLAS stream and do not retain them.
+/// # Errors
+/// Batched views, non-square or mismatched output shapes, overlap with C, or invalid buffers stop the call.
+priv fn prepare_rank<R, S>(blas: Blas, a: Operand<R, S>, c: cuda.Matrix<R, S>, fill: Fill)
+    -> RankCall needs { std.Unsafe } fails { cuda.Error, Error } {
+    let sa = a.matrix.shape()
+    let sc = c.shape()
+    require_single(sa)?
+    require_single(sc)?
+    let n = effective_rows(a)
+    if sc.rows != n || sc.columns != n { fail .InvalidLayout }
+    if cuda.overlaps(a.matrix.raw(), c.raw()) { fail .InvalidLayout }
+    RankCall {
+        handle: blas.handle,
+        fill: fill_code(fill),
+        op: op_code(a.op, c.kind()),
+        n,
+        k: effective_columns(a),
+        pa: a.matrix.device(blas.stream)?,
+        lda: sa.leading,
+        pc: c.device(blas.stream)?,
+        ldc: sc.leading
+    }
+}
+
+/// Update one triangle of Hermitian C with alpha * op(A) * op(A)^H + beta * C.
+/// # Safety
+/// Initialize the target triangle of C when beta is nonzero.
 /// Reserve A and C for this stream until completion.
 /// # Errors
-/// Incompatible shapes, aliasing, invalid buffers, or cuBLAS failures stop the call.
-pub fn herk<T>(blas: Blas, a: Operand<T>, scale: Scale, c: cuda.ComplexMatrix<T>)
+/// Batches, transpose op, incompatible shapes, overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn herk<R: Scalar>(blas: Blas, a: Operand<R, cuda.Complex<R>>,
+    c: cuda.Matrix<R, cuda.Complex<R>>, options: Rank<R> = unit_rank<R>())
     needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    let n = effective_rows(a)
-    let k = effective_columns(a)
-    if c.rows() != n || c.columns() != n { fail .InvalidLayout }
-    if cuda.overlaps(a.matrix.raw(), c.raw()) { fail .InvalidLayout }
-    let pa = a.matrix.device(blas.stream)?
-    let pc = c.device(blas.stream)?
-    let op = op_code(a.op)
-    let status = if std.mem.size_of<T>() == 4 {
-        Library.cherk(blas.handle, LOWER, op, n, k,
-            [scale.alpha.to_f32()], pa, a.matrix.rows(),
-            [scale.beta.to_f32()], pc, c.rows())
-    } else {
-        Library.zherk(blas.handle, LOWER, op, n, k,
-            [scale.alpha], pa, a.matrix.rows(),
-            [scale.beta], pc, c.rows())
+    if a.op is .Transpose { fail .InvalidLayout }
+    let r = prepare_rank(blas, a, c, options.fill)?
+    let alpha = pack_double(options.alpha)
+    let beta = pack_double(options.beta)
+    let status = match c.kind() {
+        .Complex32 => Library.cherk(r.handle, r.fill, r.op, r.n, r.k,
+            [alpha.re.to_f32()], r.pa, r.lda, [beta.re.to_f32()], r.pc, r.ldc)
+        .Complex64 => Library.zherk(r.handle, r.fill, r.op, r.n, r.k,
+            [alpha.re], r.pa, r.lda, [beta.re], r.pc, r.ldc)
+        _ => fail .InvalidLayout
     }
     check(status)?
 }
 
-/// Overwrite rhs with inverse(op(L)) * rhs for a lower non-unit triangular matrix L.
-/// # Safety
-/// Provide a nonsingular lower triangle in L.
-/// Reserve L and rhs for this stream until completion.
-/// # Errors
-/// Incompatible shapes, aliasing, invalid buffers, or cuBLAS failures stop the call.
-pub fn trsm<T>(blas: Blas, factor: Operand<T>, rhs: cuda.ComplexMatrix<T>)
-    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    let m = rhs.rows()
-    let n = rhs.columns()
-    if factor.matrix.rows() != m || factor.matrix.columns() != m { fail .InvalidLayout }
-    if cuda.overlaps(factor.matrix.raw(), rhs.raw()) { fail .InvalidLayout }
-    let pl = factor.matrix.device(blas.stream)?
-    let pb = rhs.device(blas.stream)?
-    let op = op_code(factor.op)
-    let status = if std.mem.size_of<T>() == 4 {
-        Library.ctrsm(blas.handle, LEFT, LOWER, op, NON_UNIT, m, n,
-            [1.0f32, 0.0f32], pl, factor.matrix.rows(), pb, rhs.rows())
-    } else {
-        Library.ztrsm(blas.handle, LEFT, LOWER, op, NON_UNIT, m, n,
-            [1.0f64, 0.0f64], pl, factor.matrix.rows(), pb, rhs.rows())
+priv fn dispatch_syrk(kind: cuda.Number, r: RankCall, s: PairScale) -> i32
+    needs { Library } {
+    match kind {
+        .Real32 => Library.ssyrk(r.handle, r.fill, r.op, r.n, r.k,
+            [s.alpha.re.to_f32()], r.pa, r.lda, [s.beta.re.to_f32()], r.pc, r.ldc)
+        .Real64 => Library.dsyrk(r.handle, r.fill, r.op, r.n, r.k,
+            [s.alpha.re], r.pa, r.lda, [s.beta.re], r.pc, r.ldc)
+        .Complex32 => Library.csyrk(r.handle, r.fill, r.op, r.n, r.k,
+            [to_single(s.alpha)], r.pa, r.lda, [to_single(s.beta)], r.pc, r.ldc)
+        .Complex64 => Library.zsyrk(r.handle, r.fill, r.op, r.n, r.k,
+            [s.alpha], r.pa, r.lda, [s.beta], r.pc, r.ldc)
     }
-    check(status)?
+}
+
+/// Update one triangle of symmetric C with alpha * op(A) * op(A)^T + beta * C.
+/// # Safety
+/// Initialize the target triangle of C when beta is nonzero.
+/// Reserve A and C for this stream until completion.
+/// # Errors
+/// Batches, complex adjoint op, incompatible shapes, overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn syrk<R, S: Scalar>(blas: Blas, a: Operand<R, S>, c: cuda.Matrix<R, S>,
+    options: Rank<S> = unit_rank<S>())
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let kind = c.kind()
+    if is_complex(kind) && a.op is .Adjoint { fail .InvalidLayout }
+    let r = prepare_rank(blas, a, c, options.fill)?
+    let pair = PairScale { alpha: pack_double(options.alpha), beta: pack_double(options.beta) }
+    check(dispatch_syrk(kind, r, pair))?
+}
+
+priv fn dispatch_trsm(kind: cuda.Number, t: TrsmCall, alpha: DoublePair) -> i32
+    needs { Library } {
+    match kind {
+        .Real32 => Library.strsm(t.handle, t.side, t.fill, t.op, t.diag,
+            t.m, t.n, [alpha.re.to_f32()], t.pa, t.lda, t.pb, t.ldb)
+        .Real64 => Library.dtrsm(t.handle, t.side, t.fill, t.op, t.diag,
+            t.m, t.n, [alpha.re], t.pa, t.lda, t.pb, t.ldb)
+        .Complex32 => Library.ctrsm(t.handle, t.side, t.fill, t.op, t.diag,
+            t.m, t.n, [to_single(alpha)], t.pa, t.lda, t.pb, t.ldb)
+        .Complex64 => Library.ztrsm(t.handle, t.side, t.fill, t.op, t.diag,
+            t.m, t.n, [alpha], t.pa, t.lda, t.pb, t.ldb)
+    }
+}
+
+/// Solve op(A) * X = alpha * B (Left) or X * op(A) = alpha * B (Right) in place on rhs.
+/// # Safety
+/// Provide a nonsingular triangular matrix A.
+/// Reserve factor and rhs for this stream until completion.
+/// # Errors
+/// Batches, incompatible shapes, overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn trsm<R, S: Scalar>(blas: Blas, factor: Operand<R, S>, rhs: cuda.Matrix<R, S>,
+    options: Trsm<S> = unit_trsm<S>())
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let sf = factor.matrix.shape()
+    let sb = rhs.shape()
+    require_single(sf)?
+    require_single(sb)?
+    let order = if options.side is .Left { sb.rows } else { sb.columns }
+    if sf.rows != order || sf.columns != order { fail .InvalidLayout }
+    if cuda.overlaps(factor.matrix.raw(), rhs.raw()) { fail .InvalidLayout }
+    let kind = rhs.kind()
+    let call = TrsmCall {
+        handle: blas.handle,
+        side: if options.side is .Right { SIDE_RIGHT } else { SIDE_LEFT },
+        fill: fill_code(options.fill),
+        op: op_code(factor.op, kind),
+        diag: if options.diag is .Unit { DIAG_UNIT } else { DIAG_NON_UNIT },
+        m: sb.rows,
+        n: sb.columns,
+        pa: factor.matrix.device(blas.stream)?,
+        lda: sf.leading,
+        pb: rhs.device(blas.stream)?,
+        ldb: sb.leading
+    }
+    check(dispatch_trsm(kind, call, pack_double(options.alpha)))?
 }

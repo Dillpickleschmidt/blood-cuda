@@ -31,7 +31,7 @@ priv fn check_owner(mut ctx: cuda.Context, entry: cuda.BoundKernel, streams: Str
 }
 
 priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, streams: Streams, mode: Exit)
-    needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
     let Streams { producer, consumer } = streams
     let host = cuda.pin(mut ctx, consumer, 4)?
     defer cuda.unpin(mut ctx, host)?
@@ -51,9 +51,7 @@ priv fn check_release(mut ctx: cuda.Context, entry: cuda.BoundKernel, streams: S
     } else {
         result?
     }
-    cuda.with_native_stream(ctx, consumer) { stream =>
-        expect(Native.query(stream.raw()) == 0, "Release must wait for the consumer on every exit")?
-    }?
+    expect(cuda.stream_ready(ctx, consumer)?, "Release must wait for the consumer on every exit")?
     let .Some(raw) = saved else { fail .Mismatch }
     expect((try cuda.address(ctx, raw)) is .Err(.InvalidBuffer), "A raw copy must expire on every exit")?
 }

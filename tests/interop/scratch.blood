@@ -1,0 +1,35 @@
+/// Check bounds, stream order, and lifetime for a temporary device allocation.
+namespace interop
+
+/// # Safety
+/// Use a live stream and the test kernel that increments a single u32.
+/// # Errors
+/// Fail if the driver reports an error or the buffer outlives its scope.
+priv fn check_scratch(mut ctx: cuda.Context, queue: cuda.Stream, entry: cuda.BoundKernel)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let too_large = try cuda.with_scratch<u32>(mut ctx, queue, 1u64 << 62) { _, _ => }
+    expect(too_large is .Err(.Bounds), "The byte count must fit in a u64")?
+    let host = cuda.pin(mut ctx, queue, 4)?
+    defer cuda.unpin(mut ctx, host)?
+    let saved: Option<cuda.Buffer> = .None
+    for exit in [Exit.Normal, Exit.Failure] {
+        cuda.stage(ctx, host, [21, 0, 0, 0])?
+        let failed = try {
+            cuda.with_scratch<u32>(mut ctx, queue, 1) { target, data =>
+                saved = .Some(data.raw())
+                cuda.upload_async(target.ctx, data.raw(), host)?
+                let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+                entry.dispatch_on(target, shape, [.Device(data.raw()), .U32(3)])?
+                cuda.download_async(target.ctx, host, data.raw())?
+                if exit is .Failure { fail .Expected }
+            }?
+            false
+        } catch { Failure.Expected => true, _ => ? }
+        expect(failed == (exit is .Failure), "Scratch cleanup must preserve the callback result")?
+        let .Some(raw) = saved else { fail .Mismatch }
+        expect((try cuda.address(ctx, raw)) is .Err(.InvalidBuffer), "Scratch memory must expire on return")?
+        let result: [u8; 4] = [0; 4]
+        cuda.read_staged(ctx, host, mut result)?
+        expect(std.bytes.load_u32_le(result, 0) == 24, "The queued free must follow the download")?
+    }
+}

@@ -1,0 +1,111 @@
+/// Compute thin singular value decompositions for tall or square matrices (rows >= columns).
+namespace cusolver
+
+/// Thin SVD stores U, the singular values, and the transpose or adjoint of V.
+/// For complex matrices, VT is V^H.
+@derive(Copy)
+pub struct Svd<R, S> {
+    pub values: cuda.Vector<R, R>
+    pub u: cuda.Matrix<R, S>
+    pub vt: cuda.Matrix<R, S>
+}
+
+priv const JOB_THIN: i8 = 83
+
+@derive(Copy)
+priv struct SvdCall {
+    kind: cuda.Number
+    m: i32
+    n: i32
+    lda: i32
+    ldu: i32
+    ldvt: i32
+    a: u64
+    s: u64
+    u: u64
+    vt: u64
+}
+
+priv fn gesvd_size(handle: u64, kind: cuda.Number, shape: cuda.Shape) -> i32
+    needs { Library } fails { Error } {
+    let count = 0i32
+    let status = match kind {
+        .Real32 => Library.sgesvd_size(handle, shape.rows, shape.columns, mut count),
+        .Real64 => Library.dgesvd_size(handle, shape.rows, shape.columns, mut count),
+        .Complex32 => Library.cgesvd_size(handle, shape.rows, shape.columns, mut count),
+        .Complex64 => Library.zgesvd_size(handle, shape.rows, shape.columns, mut count),
+    }
+    check(status)?
+    count
+}
+
+priv fn gesvd_run(handle: u64, call: SvdCall, work: WorkArea) needs { Library } fails { Error } {
+    let status = match call.kind {
+        .Real32 => Library.sgesvd(handle, JOB_THIN, JOB_THIN, call.m, call.n, call.a, call.lda,
+            call.s, call.u, call.ldu, call.vt, call.ldvt, work.ptr, work.count, work.aux_ptr, work.info_ptr),
+        .Real64 => Library.dgesvd(handle, JOB_THIN, JOB_THIN, call.m, call.n, call.a, call.lda,
+            call.s, call.u, call.ldu, call.vt, call.ldvt, work.ptr, work.count, work.aux_ptr, work.info_ptr),
+        .Complex32 => Library.cgesvd(handle, JOB_THIN, JOB_THIN, call.m, call.n, call.a, call.lda,
+            call.s, call.u, call.ldu, call.vt, call.ldvt, work.ptr, work.count, work.aux_ptr, work.info_ptr),
+        .Complex64 => Library.zgesvd(handle, JOB_THIN, JOB_THIN, call.m, call.n, call.a, call.lda,
+            call.s, call.u, call.ldu, call.vt, call.ldvt, work.ptr, work.count, work.aux_ptr, work.info_ptr),
+    }
+    check(status)?
+}
+
+priv fn check_svd_shapes<R, S>(a_shape: cuda.Shape, output: Svd<R, S>)
+    fails { Error } {
+    let u_shape = single_shape(output.u)?
+    let vt_shape = single_shape(output.vt)?
+    if u_shape.rows != a_shape.rows || u_shape.columns != a_shape.columns { fail .InvalidLayout }
+    if vt_shape.rows != a_shape.columns || vt_shape.columns != a_shape.columns { fail .InvalidLayout }
+    unit_vector(output.values, a_shape.columns)?
+}
+
+priv fn svd_work(kind: cuda.Number, count: i32, columns: i32) -> WorkNeed {
+    WorkNeed { count, kind, aux_bytes: (columns - 1).to_u64() * real_bytes(kind) }
+}
+
+/// Return the required device workspace size in bytes, including rwork and devInfo, for thin SVD.
+/// Requires rows >= columns.
+/// # Safety
+/// Use only a live matrix from the solver context and do not release it during the query.
+/// # Errors
+/// Batched or wide layout, invalid buffer, or solver failure stops the query.
+pub fn svd_workspace<R, S>(solver: Solver, input: cuda.Matrix<R, S>) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let shape = tall_shape(input)?
+    let _ = input.device(solver.stream)?
+    let kind = input.kind()
+    let count = gesvd_size(solver.handle, kind, shape)?
+    work_bytes(svd_work(kind, count, shape.columns))?
+}
+
+/// Compute thin SVD of an m-by-n matrix with m >= n, overwriting input as scratch.
+/// Writes n descending singular values, m-by-n U, and n-by-n VT (V^H for complex).
+/// # Safety
+/// Keep input, outputs, and workspace exclusive to the solver stream until completion.
+/// # Errors
+/// Batched or mismatched shapes, m < n, overlap, bad alignment, short workspace,
+/// nonconvergence, or a native error stops the call.
+pub fn svd<R, S>(solver: Solver, input: cuda.Matrix<R, S>,
+    output: Svd<R, S>, workspace: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let a_shape = tall_shape(input)?
+    check_svd_shapes(a_shape, output)?
+    check_disjoint([input.raw(), output.values.raw(), output.u.raw(), output.vt.raw(), workspace])?
+    let a = input.device(solver.stream)?
+    let s = output.values.device(solver.stream)?
+    let u = output.u.device(solver.stream)?
+    let vt = output.vt.device(solver.stream)?
+    let kind = input.kind()
+    let count = gesvd_size(solver.handle, kind, a_shape)?
+    let work = prepare_work(solver, workspace, svd_work(kind, count, a_shape.columns))?
+    let call = SvdCall {
+        kind, m: a_shape.rows, n: a_shape.columns,
+        lda: a_shape.leading, ldu: output.u.shape().leading, ldvt: output.vt.shape().leading,
+        a, s, u, vt
+    }
+    gesvd_run(solver.handle, call, work)?
+    check_convergence_info(read_info(solver.stream, work.info)?)?
+}

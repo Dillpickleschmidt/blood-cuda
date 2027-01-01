@@ -75,6 +75,14 @@ buffer after the callback returns. Return `Result<(), cuda.Error>` from
 the callback. If both release and the callback fail, `with_allocation`
 returns the release error.
 
+## Use temporary memory on one stream
+
+[`cuda.with_scratch`](../tests/interop/scratch.blood) queues the allocation and
+release on the same stream without a host wait. It requires `cuda.Driver`,
+`std.Unsafe`, and [device memory pool support](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MALLOC__ASYNC.html).
+Submit all access on that stream inside the callback. Do not retain the address.
+Copied buffer handles expire when the callback returns.
+
 ## Replay a CUDA graph
 
 Use `cuda.with_graph` to submit a fixed sequence many times on one nonblocking stream.

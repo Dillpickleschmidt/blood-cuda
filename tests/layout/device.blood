@@ -1,0 +1,133 @@
+/// Check device properties, diagnostics, completion, and occupancy on a GPU.
+namespace layout
+
+priv fn require(ok: bool, reason: Failure) fails { Failure } {
+    if !ok { fail reason }
+}
+
+priv fn check_device_limits(limits: cuda.DeviceLimits) fails { Failure } {
+    require(limits.multiprocessor_count > 0, .Device)?
+    require(limits.warp_size == 32, .Device)?
+    require(limits.max_threads_per_block >= 512, .Device)?
+    require(limits.max_threads_per_multiprocessor >= limits.max_threads_per_block, .Device)?
+    require(limits.max_block_dim.x >= limits.max_threads_per_block, .Device)?
+    require(limits.max_block_dim.y > 0, .Device)?
+    require(limits.max_block_dim.z > 0, .Device)?
+    require(limits.max_grid_dim.x >= 65535, .Device)?
+    require(limits.max_grid_dim.y > 0, .Device)?
+    require(limits.max_grid_dim.z > 0, .Device)?
+    require(limits.max_shared_memory_per_block > 0, .Device)?
+    require(limits.max_shared_memory_per_multiprocessor >= limits.max_shared_memory_per_block, .Device)?
+    require(limits.max_registers_per_block > 0, .Device)?
+}
+
+priv fn check_status_entry(status: i32, expected_name: str) needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let diag = cuda.status_info(status)?
+    require(diag.status == status, .Status)?
+    require(diag.name == expected_name, .Status)?
+    require(diag.description != "", .Status)?
+    let name = diag.name
+    let description = diag.description
+    let expected = "$name ($status): $description"
+    require(cuda.describe_status(status) == expected, .Status)?
+}
+
+priv fn check_status_diagnostics(failed_status: i32) needs { cuda.Driver } fails { cuda.Error, Failure } {
+    require(failed_status == 101, .Status)?
+    check_status_entry(failed_status, "CUDA_ERROR_INVALID_DEVICE")?
+    check_status_entry(0, "CUDA_SUCCESS")?
+    check_status_entry(600, "CUDA_ERROR_NOT_READY")?
+    require((try cuda.status_info(999999)) is .Err(.Cuda(1)), .Status)?
+    require(cuda.describe_status(999999) == "CUDA driver status 999999", .Status)?
+}
+
+priv fn check_pre_context() -> cuda.DeviceInfo needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let count = cuda.device_count()?
+    require(count >= 1, .Device)?
+    let info = cuda.device_info(0)?
+    require(info.ordinal == 0, .Device)?
+    require(info.name != "", .Device)?
+    require(info.total_memory > 0, .Device)?
+    require(info.compute_capability.major >= 2, .Device)?
+    check_device_limits(info.limits)?
+    require((try cuda.device_info(-1)) is .Err(.Cuda(101)), .Device)?
+    require((try cuda.device_info(count)) is .Err(.Cuda(101)), .Device)?
+
+    let open_failed = try cuda.open(count)
+    match move open_failed {
+        .Ok(extra) => {
+            let _ = cuda.close(move extra)
+            fail .Status
+        },
+        .Err(.Cuda(status)) => check_status_diagnostics(status)?,
+        .Err(_) => fail .Status,
+    }
+    info
+}
+
+priv fn check_stream_event_ownership(mut ctx: cuda.Context, queue: cuda.Stream, marker: cuda.Event)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let leaked = cuda.default_stream(ctx)
+    cuda.with_stream(mut ctx) { current, scoped =>
+        require(cuda.stream_ready(current, scoped)?, .Ready)?
+        leaked = scoped
+    }?
+    require((try cuda.stream_ready(ctx, leaked)) is .Err(.InvalidStream), .Ready)?
+
+    let other_stream = cuda.default_stream(ctx)
+    let other_event = marker
+    cuda.with_context(0) { other =>
+        other_stream = cuda.stream(other)?
+        other_event = cuda.event(other)?
+        require((try cuda.stream_ready(ctx, queue)) is .Err(.WrongContext), .Ready)?
+        require((try cuda.event_ready(ctx, marker)) is .Err(.WrongContext), .Ready)?
+        require((try cuda.stream_ready(other, queue)) is .Err(.WrongContext), .Ready)?
+        require((try cuda.event_ready(other, marker)) is .Err(.WrongContext), .Ready)?
+    }?
+    require((try cuda.stream_ready(ctx, other_stream)) is .Err(.WrongContext), .Ready)?
+    require((try cuda.event_ready(ctx, other_event)) is .Err(.WrongContext), .Ready)?
+}
+
+priv fn check_occupancy_queries(ctx: cuda.Context, info: cuda.DeviceInfo, entry: cuda.Kernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let b128 = cuda.max_active_blocks_per_multiprocessor(ctx, entry, 128, 0)?
+    require(b128 > 0, .Occupancy)?
+    require(b128 * 128 <= info.limits.max_threads_per_multiprocessor, .Occupancy)?
+
+    let smem = info.limits.max_shared_memory_per_block
+    let b_smem = cuda.max_active_blocks_per_multiprocessor(ctx, entry, 128, smem)?
+    require(b_smem > 0, .Occupancy)?
+    require(b_smem <= b128, .Occupancy)?
+    require(b_smem.to_u64() * smem <= info.limits.max_shared_memory_per_multiprocessor, .Occupancy)?
+
+    require((try cuda.max_active_blocks_per_multiprocessor(ctx, entry, 0, 0)) is .Err(.BadLaunch), .Occupancy)?
+    let too_large = 2147483648u32
+    require((try cuda.max_active_blocks_per_multiprocessor(ctx, entry, too_large, 0)) is .Err(.BadLaunch),
+        .Occupancy)?
+
+    let other = cuda.open(0)?
+    let foreign = try cuda.max_active_blocks_per_multiprocessor(other, entry, 128, 0)
+    let wrong_ctx = try cuda.max_active_blocks_per_multiprocessor(ctx, entry, 128, 0)
+    let status = cuda.close(move other)
+    require(status == 0, .Context)?
+    require(foreign is .Err(.WrongContext), .Occupancy)?
+    require(wrong_ctx is .Err(.WrongContext), .Occupancy)?
+}
+
+priv fn check_device_queries(mut ctx: cuda.Context, info: cuda.DeviceInfo, entry: cuda.Kernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let marker = cuda.event(ctx)?
+    require(cuda.event_ready(ctx, marker)?, .Ready)?
+    check_stream_event_ownership(mut ctx, cuda.default_stream(ctx), marker)?
+    check_occupancy_queries(ctx, info, entry)?
+}
+
+priv fn check_completion(ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let done = cuda.event(ctx)?
+    cuda.record_on(ctx, queue, done)?
+    let _ = cuda.event_ready(ctx, done)?
+    let _ = cuda.stream_ready(ctx, queue)?
+    cuda.sync(ctx)?
+    if !cuda.event_ready(ctx, done)? || !cuda.stream_ready(ctx, queue)? { fail .Ready }
+}

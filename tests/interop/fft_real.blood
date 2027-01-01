@@ -1,0 +1,388 @@
+/// Verify 1D/2D/3D R2C, C2R, D2Z, and Z2D cuFFT plans, strides, and C2R input overwrite handling.
+namespace interop
+
+priv struct RealCase {
+    shape: cufft.Shape
+    real_grid: Grid
+    freq_grid: Grid
+    batch: u64
+    real_layout: cufft.Layout
+    freq_layout: cufft.Layout
+    real_map: SideMap
+    freq_map: SideMap
+    label: str
+}
+
+priv fn fill_real(cfg: RealCase, count: u64) -> Vec<f64> {
+    let buf: Vec<f64> = Vec.filled(count, 0.0)
+    let total = grid_size(cfg.real_grid)
+    for b in 0u64..cfg.batch {
+        for flat in 0u64..total {
+            let p = decode_point(cfg.real_grid, b, flat)
+            buf[map_index(cfg.real_map, p)] = sample_real(p)
+        }
+    }
+    buf
+}
+
+priv fn verify_half_spectrum(cfg: RealCase, got: [f64], tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    let freq_total = grid_size(cfg.freq_grid)
+    for b in 0u64..cfg.batch {
+        let src = build_batch(cfg.real_grid, b, true)
+        for flat in 0u64..freq_total {
+            let k = decode_point(cfg.freq_grid, b, flat)
+            let want = dft_bin(cfg.real_grid, src.view_of(), k, -1.0)
+            let at = map_index(cfg.freq_map, k) * 2
+            expect(close_f64(got[at], want.re, tol), "${cfg.label} forward real mismatch")?
+            expect(close_f64(got[at + 1], want.im, tol), "${cfg.label} forward imag mismatch")?
+        }
+    }
+}
+
+priv fn verify_real_inverse(cfg: RealCase, got: [f64], tol: f64)
+    needs { std.sys.Stdio } fails { Failure } {
+    let scale = grid_size(cfg.real_grid).to_f64()
+    let total = grid_size(cfg.real_grid)
+    for b in 0u64..cfg.batch {
+        for flat in 0u64..total {
+            let p = decode_point(cfg.real_grid, b, flat)
+            let want = sample_real(p) * scale
+            let at = map_index(cfg.real_map, p)
+            expect(close_f64(got[at], want, tol), "${cfg.label} inverse mismatch")?
+        }
+    }
+}
+
+priv fn upload_scalars(ctx: cuda.Context, dst: cuda.Buffer, src: [f64], precision: cufft.Precision)
+    needs { cuda.Driver } fails { cuda.Error } {
+    if precision is .Double {
+        cuda.upload_f64(ctx, dst, 0, src)?
+    } else {
+        let narrowed = to_f32_vec(src)
+        cuda.upload_f32(ctx, dst, 0, narrowed.view_of())?
+    }
+}
+
+priv fn download_scalars(ctx: cuda.Context, src: cuda.Buffer, count: u64, precision: cufft.Precision)
+    -> Vec<f64> needs { cuda.Driver } fails { cuda.Error } {
+    if precision is .Double {
+        let out: Vec<f64> = Vec.filled(count, 0.0)
+        let dst = out.view_of_mut()
+        cuda.download_f64(ctx, src, 0, mut dst)?
+        return out
+    }
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    let dst = out.view_of_mut()
+    cuda.download_f32(ctx, src, 0, mut dst)?
+    to_f64_vec(out.view_of())
+}
+
+priv struct RealCall {
+    input: cuda.Buffer
+    output: cuda.Buffer
+    precision: cufft.Precision
+    inverse: bool
+}
+
+/// # Safety
+/// Pass a live context and plan on the same stream, with separate buffers that stay exclusive until execution finishes.
+/// # Errors
+/// Fails if typed view creation or the real cuFFT transform returns an error.
+priv fn exec_real_typed(ctx: cuda.Context, plan: cufft.Plan, call: RealCall)
+    needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
+    if call.precision is .Double {
+        let iv = cuda.device_view<f64>(ctx, call.input)?
+        let ov = cuda.device_view<f64>(ctx, call.output)?
+        if call.inverse {
+            cufft.complex_to_real(plan, mut iv, ov)?
+        } else {
+            cufft.real_to_complex(plan, iv, ov)?
+        }
+    } else {
+        let iv = cuda.device_view<f32>(ctx, call.input)?
+        let ov = cuda.device_view<f32>(ctx, call.output)?
+        if call.inverse {
+            cufft.complex_to_real(plan, mut iv, ov)?
+        } else {
+            cufft.real_to_complex(plan, iv, ov)?
+        }
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread with a live stream from it, and match the case maps to its shape, batch, and layouts.
+/// # Errors
+/// Fails if CUDA memory calls, real forward or inverse execution, or spectrum, input, and inverse checks fail.
+priv fn run_real_roundtrip(mut ctx: cuda.Context, queue: cuda.Stream, cfg: RealCase,
+    precision: cufft.Precision) needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let fwd_spec = cufft.Spec {
+        shape: cfg.shape, transform: .RealToComplex, precision,
+        batch: cfg.batch.to_i32(), input: cfg.real_layout, output: cfg.freq_layout
+    }
+    let inv_spec = cufft.Spec {
+        shape: cfg.shape, transform: .ComplexToReal, precision,
+        batch: cfg.batch.to_i32(), input: cfg.freq_layout, output: cfg.real_layout
+    }
+    let ext = cufft.extents(fwd_spec)?
+    let host_in = fill_real(cfg, ext.input_elements)
+    let dev_in = cuda.allocate(mut ctx, ext.input_bytes)?
+    let dev_freq = cuda.allocate(mut ctx, ext.output_bytes)?
+    let dev_scratch = cuda.allocate(mut ctx, ext.output_bytes)?
+    let dev_out = cuda.allocate(mut ctx, ext.input_bytes)?
+    defer cuda.free(mut ctx, dev_in)?
+    defer cuda.free(mut ctx, dev_freq)?
+    defer cuda.free(mut ctx, dev_scratch)?
+    defer cuda.free(mut ctx, dev_out)?
+
+    upload_scalars(ctx, dev_in, host_in.view_of(), precision)?
+    cuda.sync(ctx)?
+    let target = cuda.on(ctx, queue)
+    cufft.with_plan(target, fwd_spec, []) { plan =>
+        exec_real_typed(ctx, plan, RealCall {
+            input: dev_in, output: dev_freq, precision, inverse: false
+        })?
+    }?
+    let tol = if precision is .Double { 1e-11 } else { 5e-4 }
+    let spectrum = download_scalars(ctx, dev_freq, ext.output_elements * 2, precision)?
+    verify_half_spectrum(cfg, spectrum.view_of(), tol)?
+
+    let in_check = download_scalars(ctx, dev_in, ext.input_elements, precision)?
+    let expected_in = if precision is .Double { host_in } else { to_f64_vec(to_f32_vec(host_in.view_of()).view_of()) }
+    assert_unchanged(in_check.view_of(), expected_in.view_of(), "${cfg.label} input")?
+
+    // Copy spectrum to scratch before C2R/Z2D because cuFFT overwrites input.
+    cuda.copy(ctx, dev_scratch, dev_freq)?
+    cufft.with_plan(target, inv_spec, []) { plan =>
+        exec_real_typed(ctx, plan, RealCall {
+            input: dev_scratch, output: dev_out, precision, inverse: true
+        })?
+    }?
+    let out_host = download_scalars(ctx, dev_out, ext.input_elements, precision)?
+    verify_real_inverse(cfg, out_host.view_of(), tol)?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA memory calls, strided D2Z execution, half-spectrum verification, or sentinel checks fail.
+priv fn check_strided_padded_d2z(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let shape = cufft.Shape.D2(3, 5)
+    let cfg = RealCase {
+        shape, real_grid: shape_grid(shape), freq_grid: packed_shape_grid(shape), batch: 2,
+        real_layout: .Strided(cufft.Strides { embed: .Some(.D2(3, 7)) }),
+        freq_layout: .Strided(cufft.Strides { stride: 2, embed: .Some(.D2(3, 4)) }),
+        real_map: SideMap { e1: 7, e2: 1, stride: 1, dist: 21 },
+        freq_map: SideMap { e1: 4, e2: 1, stride: 2, dist: 24 },
+        label: "2D padded strided D2Z"
+    }
+    let spec = cufft.Spec {
+        shape: cfg.shape, transform: .RealToComplex, precision: .Double, batch: 2,
+        input: cfg.real_layout, output: cfg.freq_layout
+    }
+    let ext = cufft.extents(spec)?
+    let host_in = fill_real(cfg, ext.input_elements)
+    let sentinel = 543.75f64
+    let host_out: Vec<f64> = Vec.filled(ext.output_elements * 2, sentinel)
+    let dev_in = cuda.allocate(mut ctx, ext.input_bytes)?
+    defer cuda.free(mut ctx, dev_in)?
+    let dev_out = cuda.allocate(mut ctx, ext.output_bytes)?
+    defer cuda.free(mut ctx, dev_out)?
+    cuda.upload_f64(ctx, dev_in, 0, host_in.view_of())?
+    cuda.upload_f64(ctx, dev_out, 0, host_out.view_of())?
+    cuda.sync(ctx)?
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        cufft.real_to_complex(plan, dev_in, dev_out)?
+    }?
+    let dst = host_out.view_of_mut()
+    cuda.download_f64(ctx, dev_out, 0, mut dst)?
+    verify_half_spectrum(cfg, host_out.view_of(), 1e-11)?
+    expect(host_out[2] == sentinel && host_out[3] == sentinel, "D2Z stride gap must stay untouched")?
+    expect(host_out[12] == sentinel && host_out[13] == sentinel, "D2Z row pad must stay untouched")?
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA memory calls, sliding-window D2Z execution, or per-window DFT verification fails.
+priv fn check_sliding_window_r2c(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let spec = cufft.Spec {
+        shape: .D1(8), transform: .RealToComplex, precision: .Double, batch: 3,
+        input: .Strided(cufft.Strides { stride: 1, distance: .Some(4) }),
+        output: .Contiguous
+    }
+    let ext = cufft.extents(spec)?
+    let signal: Vec<f64> = Vec.filled(ext.input_elements, 0.0)
+    for i in 0u64..signal.len() {
+        signal[i] = 0.25 * (i + 1).to_f64() - 0.1 * ((i * 5) % 7).to_f64()
+    }
+    let dev_in = cuda.allocate(mut ctx, ext.input_bytes)?
+    defer cuda.free(mut ctx, dev_in)?
+    let dev_out = cuda.allocate(mut ctx, ext.output_bytes)?
+    defer cuda.free(mut ctx, dev_out)?
+    cuda.upload_f64(ctx, dev_in, 0, signal.view_of())?
+    cuda.sync(ctx)?
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        cufft.real_to_complex(plan, dev_in, dev_out)?
+    }?
+    let got: Vec<f64> = Vec.filled(ext.output_elements * 2, 0.0)
+    let dst = got.view_of_mut()
+    cuda.download_f64(ctx, dev_out, 0, mut dst)?
+    let g = Grid { nx: 8, ny: 1, nz: 1 }
+    for b in 0u64..3u64 {
+        let win: Vec<Complex64> = Vec.filled(8, Complex64 { re: 0.0, im: 0.0 })
+        for j in 0u64..8u64 { win[j] = Complex64 { re: signal[b * 4 + j], im: 0.0 } }
+        for k in 0u64..5u64 {
+            let want = dft_bin(g, win.view_of(), SignalPoint { batch: b, x: k, y: 0, z: 0 }, -1.0)
+            let at = (b * 5 + k) * 2
+            expect(close_f64(got[at], want.re, 1e-11), "Sliding R2C real mismatch")?
+            expect(close_f64(got[at + 1], want.im, 1e-11), "Sliding R2C imag mismatch")?
+        }
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA allocation, pinned transfer, graph capture or replay, Z2D execution, or inverse checks fail.
+priv fn check_c2r_overwrite_and_graph(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let cfg = contiguous_real_case(.D2(4, 6), 1, "2D Z2D overwrite and graph replay")
+    let fwd_spec = cufft.Spec { shape: cfg.shape, transform: .RealToComplex, precision: .Double }
+    let inv_spec = cufft.Spec { shape: cfg.shape, transform: .ComplexToReal, precision: .Double }
+    let ext = cufft.extents(fwd_spec)?
+    let host_in = fill_real(cfg, ext.input_elements)
+    let dev_real = cuda.allocate(mut ctx, ext.input_bytes)?
+    let dev_saved = cuda.allocate(mut ctx, ext.output_bytes)?
+    let dev_scratch = cuda.allocate(mut ctx, ext.output_bytes)?
+    let dev_out = cuda.allocate(mut ctx, ext.input_bytes)?
+    let pinned_in = cuda.pin(mut ctx, queue, ext.output_bytes)?
+    defer cuda.free(mut ctx, dev_real)?
+    defer cuda.free(mut ctx, dev_saved)?
+    defer cuda.free(mut ctx, dev_scratch)?
+    defer cuda.free(mut ctx, dev_out)?
+    defer cuda.unpin(mut ctx, pinned_in)?
+
+    cuda.upload_f64(ctx, dev_real, 0, host_in.view_of())?
+    cuda.sync(ctx)?
+    let target = cuda.on(ctx, queue)
+    cufft.with_plan(target, fwd_spec, []) { plan =>
+        cufft.real_to_complex(plan, dev_real, dev_saved)?
+    }?
+    let saved_bytes: Vec<u8> = Vec.filled(ext.output_bytes, 0)
+    let bytes_dst = saved_bytes.view_of_mut()
+    cuda.download(ctx, dev_saved, 0, mut bytes_dst)?
+    cuda.stage(ctx, pinned_in, saved_bytes.view_of())?
+
+    // Refill scratch inside the graph before each Z2D launch because Z2D overwrites input.
+    cufft.with_plan(target, inv_spec, []) { plan =>
+        cuda.with_graph(target, { _ =>
+            cuda.upload_async(ctx, dev_scratch, pinned_in)?
+            let scratch = dev_scratch
+            cufft.complex_to_real(plan, mut scratch, dev_out)?
+        }) { graph =>
+            for _ in 0u64..2u64 {
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                let out_host = download_scalars(ctx, dev_out, ext.input_elements, .Double)?
+                verify_real_inverse(cfg, out_host.view_of(), 1e-11)?
+            }
+        }?
+    }?
+}
+
+priv fn contiguous_real_case(shape: cufft.Shape, batch: u64, label: str) -> RealCase {
+    let g = shape_grid(shape)
+    let fg = packed_shape_grid(shape)
+    RealCase {
+        shape, real_grid: g, freq_grid: fg, batch,
+        real_layout: .Contiguous, freq_layout: .Contiguous,
+        real_map: contiguous_map(g), freq_map: contiguous_map(fg), label: label.clone()
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if CUDA memory calls, the workspace query, overlap rejection, R2C execution, or impulse spectrum checks fail.
+priv fn check_r2c_workspace(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    let shape = cufft.Shape.D2(64, 65)
+    let base = cufft.Spec { shape, transform: .RealToComplex, precision: .Single }
+    let ext = cufft.extents(base)?
+    let dev_in = cuda.allocate(mut ctx, ext.input_bytes)?
+    defer cuda.free(mut ctx, dev_in)?
+    let dev_out = cuda.allocate(mut ctx, ext.output_bytes)?
+    defer cuda.free(mut ctx, dev_out)?
+    let required = cufft.workspace_bytes(ctx, base)?
+    let work_bytes = std.num.max(required, std.num.max(ext.input_bytes, ext.output_bytes))
+    let work = cuda.allocate(mut ctx, work_bytes)?
+    defer cuda.free(mut ctx, work)?
+
+    let host_in: Vec<f32> = Vec.filled(ext.input_elements, 0.0)
+    host_in[0] = 5.0
+    cuda.upload_f32(ctx, dev_in, 0, host_in.view_of())?
+    cuda.sync(ctx)?
+    let spec = cufft.Spec {
+        shape, transform: .RealToComplex, precision: .Single, workspace: .Some(work)
+    }
+    cufft.with_plan(cuda.on(ctx, queue), spec, []) { plan =>
+        expect(plan.work_bytes == required, "R2C plan reports consistent workspace bytes")?
+        expect_invalid_op(plan, .R2c, Pair { a: work, b: dev_out }, "R2C input must not overlap workspace")?
+        expect_invalid_op(plan, .R2c, Pair { a: dev_in, b: work }, "R2C output must not overlap workspace")?
+        cufft.real_to_complex(plan, dev_in, dev_out)?
+    }?
+    let got = download_scalars(ctx, dev_out, ext.output_elements * 2, .Single)?
+    for i in 0u64..ext.output_elements {
+        expect(close_f64(got[i * 2], 5.0, 1e-4) && close_f64(got[i * 2 + 1], 0.0, 1e-4),
+            "2D impulse R2C with workspace must be 5+0i at bin $i")?
+    }
+}
+
+/// # Safety
+/// Keep the CUDA context current on this thread and pass a live stream from that context.
+/// # Errors
+/// Fails if any real-to-complex or complex-to-real CUDA call, cuFFT transform, or assertion fails.
+priv fn check_fft_real(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cufft.Error, Failure } {
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D1(1), 2, "1D length-1 R2C/C2R"), .Single)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D1(8), 2, "1D even R2C/C2R"), .Single)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D1(7), 2, "1D odd R2C/C2R"), .Single)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D1(8), 2, "1D even D2Z/Z2D"), .Double)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D1(7), 2, "1D odd D2Z/Z2D"), .Double)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D2(4, 5), 2, "2D odd inner R2C/C2R"), .Single)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D2(3, 6), 2, "2D even inner D2Z/Z2D"), .Double)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D3(2, 3, 5), 2, "3D odd inner R2C/C2R"), .Single)?
+    run_real_roundtrip(mut ctx, queue, contiguous_real_case(.D3(2, 3, 4), 2, "3D even inner D2Z/Z2D"), .Double)?
+
+    let g_int = shape_grid(.D1(6))
+    let fg_int = packed_shape_grid(.D1(6))
+    run_real_roundtrip(mut ctx, queue, RealCase {
+        shape: .D1(6), real_grid: g_int, freq_grid: fg_int, batch: 3,
+        real_layout: .Interleaved, freq_layout: .Interleaved,
+        real_map: interleaved_map(g_int, 3), freq_map: interleaved_map(fg_int, 3),
+        label: "1D interleaved R2C/C2R"
+    }, .Single)?
+
+    let g2_int = shape_grid(.D2(3, 4))
+    let fg2_int = packed_shape_grid(.D2(3, 4))
+    run_real_roundtrip(mut ctx, queue, RealCase {
+        shape: .D2(3, 4), real_grid: g2_int, freq_grid: fg2_int, batch: 2,
+        real_layout: .Interleaved, freq_layout: .Interleaved,
+        real_map: interleaved_map(g2_int, 2), freq_map: interleaved_map(fg2_int, 2),
+        label: "2D interleaved D2Z/Z2D"
+    }, .Double)?
+
+    check_strided_padded_d2z(mut ctx, queue)?
+    check_sliding_window_r2c(mut ctx, queue)?
+    check_c2r_overwrite_and_graph(mut ctx, queue)?
+    check_r2c_workspace(mut ctx, queue)?
+}

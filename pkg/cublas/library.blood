@@ -1,0 +1,191 @@
+/// Bind cuBLAS FFI routines and manage scoped stream handles.
+namespace cublas
+
+/// Match cuComplex 8-byte host alignment required by cuBLAS.
+@derive(Copy)
+@align(8)
+@repr(C)
+priv struct SinglePair { re: f32, im: f32 }
+
+/// Match cuDoubleComplex 16-byte host alignment required by cuBLAS.
+@derive(Copy)
+@align(16)
+@repr(C)
+priv struct DoublePair { re: f64, im: f64 }
+
+pub extern service Library {
+    priv fn create(mut handle: u64) -> i32 = "cublasCreate_v2";
+    priv fn destroy(handle: u64) -> i32 = "cublasDestroy_v2";
+    priv fn stream(handle: u64, queue: u64) -> i32 = "cublasSetStream_v2";
+    priv fn pointer_mode(handle: u64, mode: i32) -> i32 = "cublasSetPointerMode_v2";
+
+    priv fn sgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [f32], a: u64, lda: i32, b: u64, ldb: i32,
+        @ptr beta: [f32], c: u64, ldc: i32) -> i32 = "cublasSgemm_v2";
+    priv fn dgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [f64], a: u64, lda: i32, b: u64, ldb: i32,
+        @ptr beta: [f64], c: u64, ldc: i32) -> i32 = "cublasDgemm_v2";
+    priv fn cgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [SinglePair], a: u64, lda: i32, b: u64, ldb: i32,
+        @ptr beta: [SinglePair], c: u64, ldc: i32) -> i32 = "cublasCgemm_v2";
+    priv fn zgemm(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [DoublePair], a: u64, lda: i32, b: u64, ldb: i32,
+        @ptr beta: [DoublePair], c: u64, ldc: i32) -> i32 = "cublasZgemm_v2";
+
+    priv fn sgemm_batched(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [f32], a: u64, lda: i32, stride_a: i64,
+        b: u64, ldb: i32, stride_b: i64,
+        @ptr beta: [f32], c: u64, ldc: i32, stride_c: i64,
+        count: i32) -> i32 = "cublasSgemmStridedBatched";
+    priv fn dgemm_batched(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [f64], a: u64, lda: i32, stride_a: i64,
+        b: u64, ldb: i32, stride_b: i64,
+        @ptr beta: [f64], c: u64, ldc: i32, stride_c: i64,
+        count: i32) -> i32 = "cublasDgemmStridedBatched";
+    priv fn cgemm_batched(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [SinglePair], a: u64, lda: i32, stride_a: i64,
+        b: u64, ldb: i32, stride_b: i64,
+        @ptr beta: [SinglePair], c: u64, ldc: i32, stride_c: i64,
+        count: i32) -> i32 = "cublasCgemmStridedBatched";
+    priv fn zgemm_batched(handle: u64, op_a: i32, op_b: i32, m: i32, n: i32, k: i32,
+        @ptr alpha: [DoublePair], a: u64, lda: i32, stride_a: i64,
+        b: u64, ldb: i32, stride_b: i64,
+        @ptr beta: [DoublePair], c: u64, ldc: i32, stride_c: i64,
+        count: i32) -> i32 = "cublasZgemmStridedBatched";
+
+    priv fn sgemv(handle: u64, op: i32, m: i32, n: i32,
+        @ptr alpha: [f32], a: u64, lda: i32, x: u64, incx: i32,
+        @ptr beta: [f32], y: u64, incy: i32) -> i32 = "cublasSgemv_v2";
+    priv fn dgemv(handle: u64, op: i32, m: i32, n: i32,
+        @ptr alpha: [f64], a: u64, lda: i32, x: u64, incx: i32,
+        @ptr beta: [f64], y: u64, incy: i32) -> i32 = "cublasDgemv_v2";
+    priv fn cgemv(handle: u64, op: i32, m: i32, n: i32,
+        @ptr alpha: [SinglePair], a: u64, lda: i32, x: u64, incx: i32,
+        @ptr beta: [SinglePair], y: u64, incy: i32) -> i32 = "cublasCgemv_v2";
+    priv fn zgemv(handle: u64, op: i32, m: i32, n: i32,
+        @ptr alpha: [DoublePair], a: u64, lda: i32, x: u64, incx: i32,
+        @ptr beta: [DoublePair], y: u64, incy: i32) -> i32 = "cublasZgemv_v2";
+
+    priv fn saxpy(handle: u64, n: i32, @ptr alpha: [f32],
+        x: u64, incx: i32, y: u64, incy: i32) -> i32 = "cublasSaxpy_v2";
+    priv fn daxpy(handle: u64, n: i32, @ptr alpha: [f64],
+        x: u64, incx: i32, y: u64, incy: i32) -> i32 = "cublasDaxpy_v2";
+    priv fn caxpy(handle: u64, n: i32, @ptr alpha: [SinglePair],
+        x: u64, incx: i32, y: u64, incy: i32) -> i32 = "cublasCaxpy_v2";
+    priv fn zaxpy(handle: u64, n: i32, @ptr alpha: [DoublePair],
+        x: u64, incx: i32, y: u64, incy: i32) -> i32 = "cublasZaxpy_v2";
+
+    priv fn sscal(handle: u64, n: i32, @ptr alpha: [f32],
+        x: u64, incx: i32) -> i32 = "cublasSscal_v2";
+    priv fn dscal(handle: u64, n: i32, @ptr alpha: [f64],
+        x: u64, incx: i32) -> i32 = "cublasDscal_v2";
+    priv fn cscal(handle: u64, n: i32, @ptr alpha: [SinglePair],
+        x: u64, incx: i32) -> i32 = "cublasCscal_v2";
+    priv fn zscal(handle: u64, n: i32, @ptr alpha: [DoublePair],
+        x: u64, incx: i32) -> i32 = "cublasZscal_v2";
+    priv fn csscal(handle: u64, n: i32, @ptr alpha: [f32],
+        x: u64, incx: i32) -> i32 = "cublasCsscal_v2";
+    priv fn zdscal(handle: u64, n: i32, @ptr alpha: [f64],
+        x: u64, incx: i32) -> i32 = "cublasZdscal_v2";
+
+    priv fn sdot(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [f32]) -> i32 = "cublasSdot_v2";
+    priv fn ddot(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [f64]) -> i32 = "cublasDdot_v2";
+    priv fn cdotu(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [SinglePair]) -> i32 = "cublasCdotu_v2";
+    priv fn cdotc(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [SinglePair]) -> i32 = "cublasCdotc_v2";
+    priv fn zdotu(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [DoublePair]) -> i32 = "cublasZdotu_v2";
+    priv fn zdotc(handle: u64, n: i32, x: u64, incx: i32,
+        y: u64, incy: i32, @ptr mut out: [DoublePair]) -> i32 = "cublasZdotc_v2";
+
+    priv fn snrm2(handle: u64, n: i32, x: u64, incx: i32,
+        @ptr mut out: [f32]) -> i32 = "cublasSnrm2_v2";
+    priv fn dnrm2(handle: u64, n: i32, x: u64, incx: i32,
+        @ptr mut out: [f64]) -> i32 = "cublasDnrm2_v2";
+    priv fn scnrm2(handle: u64, n: i32, x: u64, incx: i32,
+        @ptr mut out: [f32]) -> i32 = "cublasScnrm2_v2";
+    priv fn dznrm2(handle: u64, n: i32, x: u64, incx: i32,
+        @ptr mut out: [f64]) -> i32 = "cublasDznrm2_v2";
+
+    priv fn cherk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [f32], a: u64, lda: i32,
+        @ptr beta: [f32], c: u64, ldc: i32) -> i32 = "cublasCherk_v2";
+    priv fn zherk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [f64], a: u64, lda: i32,
+        @ptr beta: [f64], c: u64, ldc: i32) -> i32 = "cublasZherk_v2";
+
+    priv fn ssyrk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [f32], a: u64, lda: i32,
+        @ptr beta: [f32], c: u64, ldc: i32) -> i32 = "cublasSsyrk_v2";
+    priv fn dsyrk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [f64], a: u64, lda: i32,
+        @ptr beta: [f64], c: u64, ldc: i32) -> i32 = "cublasDsyrk_v2";
+    priv fn csyrk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [SinglePair], a: u64, lda: i32,
+        @ptr beta: [SinglePair], c: u64, ldc: i32) -> i32 = "cublasCsyrk_v2";
+    priv fn zsyrk(handle: u64, fill: i32, op: i32, n: i32, k: i32,
+        @ptr alpha: [DoublePair], a: u64, lda: i32,
+        @ptr beta: [DoublePair], c: u64, ldc: i32) -> i32 = "cublasZsyrk_v2";
+
+    priv fn strsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
+        m: i32, n: i32, @ptr alpha: [f32], a: u64, lda: i32,
+        b: u64, ldb: i32) -> i32 = "cublasStrsm_v2";
+    priv fn dtrsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
+        m: i32, n: i32, @ptr alpha: [f64], a: u64, lda: i32,
+        b: u64, ldb: i32) -> i32 = "cublasDtrsm_v2";
+    priv fn ctrsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
+        m: i32, n: i32, @ptr alpha: [SinglePair], a: u64, lda: i32,
+        b: u64, ldb: i32) -> i32 = "cublasCtrsm_v2";
+    priv fn ztrsm(handle: u64, side: i32, fill: i32, op: i32, diag: i32,
+        m: i32, n: i32, @ptr alpha: [DoublePair], a: u64, lda: i32,
+        b: u64, ldb: i32) -> i32 = "cublasZtrsm_v2";
+}
+
+@derive(Copy, Eq)
+pub enum Error { Status(i32), InvalidLayout }
+
+@derive(Copy)
+pub struct Blas {
+    priv stream: view cuda.NativeStream
+    priv handle: u64
+}
+
+priv const OP_NORMAL: i32 = 0
+priv const OP_TRANSPOSE: i32 = 1
+priv const OP_ADJOINT: i32 = 2
+priv const FILL_LOWER: i32 = 0
+priv const FILL_UPPER: i32 = 1
+priv const SIDE_LEFT: i32 = 0
+priv const SIDE_RIGHT: i32 = 1
+priv const DIAG_NON_UNIT: i32 = 0
+priv const DIAG_UNIT: i32 = 1
+priv const HOST_POINTERS: i32 = 0
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail .Status(status) }
+}
+
+priv fn destroy(handle: u64) needs { Library } fails { Error } {
+    if handle != 0 { check(Library.destroy(handle))? }
+}
+
+/// Reuse one cuBLAS handle across operations on the target stream.
+/// # Safety
+/// Keep all matrices and vectors exclusive to this stream until the callback returns and GPU work finishes.
+/// After an error, confirm completion before you reuse the buffers.
+/// # Errors
+/// A stream, driver, cuBLAS, callback, or cleanup failure stops the scope.
+pub fn with_blas(target: cuda.Execution, body: Blas -> () fails E)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let handle = 0u64
+    defer destroy(handle)?
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        check(Library.create(mut handle))?
+        check(Library.stream(handle, stream.raw()))?
+        check(Library.pointer_mode(handle, HOST_POINTERS))?
+        body(Blas { stream, handle })?
+    }?
+}

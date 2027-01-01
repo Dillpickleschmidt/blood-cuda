@@ -4,11 +4,41 @@ Package {
     caps: []
     deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["cusolverDnCreate", "cusolverDnDestroy", "cusolverDnSetStream",
-            "cusolverDnCpotrf_bufferSize", "cusolverDnCpotrf", "cusolverDnCpotrs",
-            "cusolverDnZpotrf_bufferSize", "cusolverDnZpotrf", "cusolverDnZpotrs",
-            "cusolverDnCheevd_bufferSize", "cusolverDnCheevd",
-            "cusolverDnZheevd_bufferSize", "cusolverDnZheevd"]
+        symbols: [
+            "cusolverDnCreate", "cusolverDnDestroy", "cusolverDnSetStream",
+            "cusolverDnSpotrf_bufferSize", "cusolverDnDpotrf_bufferSize",
+            "cusolverDnCpotrf_bufferSize", "cusolverDnZpotrf_bufferSize",
+            "cusolverDnSpotrf", "cusolverDnDpotrf",
+            "cusolverDnCpotrf", "cusolverDnZpotrf",
+            "cusolverDnSpotrs", "cusolverDnDpotrs",
+            "cusolverDnCpotrs", "cusolverDnZpotrs",
+            "cusolverDnSsyevd_bufferSize", "cusolverDnDsyevd_bufferSize",
+            "cusolverDnCheevd_bufferSize", "cusolverDnZheevd_bufferSize",
+            "cusolverDnSsyevd", "cusolverDnDsyevd",
+            "cusolverDnCheevd", "cusolverDnZheevd",
+            "cusolverDnSgetrf_bufferSize", "cusolverDnDgetrf_bufferSize",
+            "cusolverDnCgetrf_bufferSize", "cusolverDnZgetrf_bufferSize",
+            "cusolverDnSgetrf", "cusolverDnDgetrf",
+            "cusolverDnCgetrf", "cusolverDnZgetrf",
+            "cusolverDnSgetrs", "cusolverDnDgetrs",
+            "cusolverDnCgetrs", "cusolverDnZgetrs",
+            "cusolverDnSgeqrf_bufferSize", "cusolverDnDgeqrf_bufferSize",
+            "cusolverDnCgeqrf_bufferSize", "cusolverDnZgeqrf_bufferSize",
+            "cusolverDnSgeqrf", "cusolverDnDgeqrf",
+            "cusolverDnCgeqrf", "cusolverDnZgeqrf",
+            "cusolverDnSorgqr_bufferSize", "cusolverDnDorgqr_bufferSize",
+            "cusolverDnCungqr_bufferSize", "cusolverDnZungqr_bufferSize",
+            "cusolverDnSorgqr", "cusolverDnDorgqr",
+            "cusolverDnCungqr", "cusolverDnZungqr",
+            "cusolverDnSgesvd_bufferSize", "cusolverDnDgesvd_bufferSize",
+            "cusolverDnCgesvd_bufferSize", "cusolverDnZgesvd_bufferSize",
+            "cusolverDnSgesvd", "cusolverDnDgesvd",
+            "cusolverDnCgesvd", "cusolverDnZgesvd",
+            "cusolverDnSSgels_bufferSize", "cusolverDnDDgels_bufferSize",
+            "cusolverDnCCgels_bufferSize", "cusolverDnZZgels_bufferSize",
+            "cusolverDnSSgels", "cusolverDnDDgels",
+            "cusolverDnCCgels", "cusolverDnZZgels"
+        ]
         linux: Link { libs: ["cusolver"] }
     }
 }

@@ -1,4 +1,4 @@
-/// Verify non-square complex GEMM across all normal and adjoint combinations.
+/// Verify real and complex GEMM across ops, scaling, leading dimensions, and strided batches.
 namespace blas
 
 priv fn data_a23() -> Vec<f64> {
@@ -43,56 +43,204 @@ priv fn expected_self() -> Vec<f64> {
     [20.0, 0.0, -4.0, 7.0, -4.0, -7.0, 20.0, 0.0]
 }
 
-priv fn run_gemm<T>(target: cuda.Execution, a: cublas.Operand<T>,
-    b: cublas.Operand<T>, c: cuda.ComplexMatrix<T>)
+/// # Safety
+/// Keep the context current on this thread and reserve A, B, and C for the target stream until the scope exits.
+/// # Errors
+/// A stream, driver, cuBLAS, layout, or cleanup failure stops the call.
+priv fn run_gemm<R, S>(target: cuda.Execution, a: cublas.Operand<R, S>,
+    b: cublas.Operand<R, S>, c: cuda.Matrix<R, S>)
     needs { cuda.Driver, cublas.Library, std.Unsafe } fails { cuda.Error, cublas.Error } {
     cublas.with_blas(target) { blas =>
         cublas.gemm(blas, a, b, c)?
     }?
 }
 
-priv fn check_gemm<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream, tag: str)
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if complex transpose, adjoint, scaled GEMM, or leading-dimension padding diverges, or propagates CUDA and cuBLAS errors.
+priv fn check_complex_trans_scale<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let a23 = upload<T>(mut ctx, data_a23(), 2, 3)?
-    let b34 = upload<T>(mut ctx, data_b34(), 3, 4)?
-    let a32 = upload<T>(mut ctx, data_a32(), 3, 2)?
-    let b43 = upload<T>(mut ctx, data_b43(), 4, 3)?
-    let out = upload<T>(mut ctx, filled(16, 0.0), 2, 4)?
-    let sq = upload<T>(mut ctx, filled(8, 0.0), 2, 2)?
+    let ac = upload_complex<T>(mut ctx,
+        [1.0, 2.0, 3.0, -1.0, 91.0, 92.0, -1.0, 3.0, 2.0, 1.0, 93.0, 94.0],
+        cuda.Shape { rows: 2, columns: 2, leading: 3 })?
+    let bc = upload_complex<T>(mut ctx, [2.0, -1.0, -1.0, 2.0, 1.0, 1.0, 3.0, -2.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let ct = upload_complex<T>(mut ctx,
+        [0.0, 0.0, 0.0, 0.0, 77.0, 88.0, 0.0, 0.0, 0.0, 0.0, 66.0, 55.0],
+        cuda.Shape { rows: 2, columns: 2, leading: 3 })?
+    let ch = upload_complex<T>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
+    let cs = upload_complex<T>(mut ctx, [1.0, -1.0, -2.0, 1.0, 2.0, 3.0, 4.0, -2.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        cublas.gemm(blas, cublas.Operand { matrix: ac.matrix, op: .Transpose },
+            cublas.Operand { matrix: bc.matrix }, ct.matrix)?
+        cublas.gemm(blas, cublas.Operand { matrix: ac.matrix, op: .Adjoint },
+            cublas.Operand { matrix: bc.matrix }, ch.matrix)?
+        let alpha = z<T>(1.5, -0.5)
+        let beta = z<T>(-0.5, 1.0)
+        blas.with_scale(alpha, beta).gemm(cublas.Operand { matrix: ac.matrix, op: .Transpose },
+            cublas.Operand { matrix: bc.matrix }, cs.matrix)?
+    }?
+    check_raw<T>(ctx, ct.root,
+        [3.0, 10.0, -3.0, 10.0, 77.0, 88.0, 6.0, -6.0, 4.0, 1.0, 66.0, 55.0],
+        "gemm $tag complex T with ld padding")?
+    check_raw<T>(ctx, ch.root, [-5.0, 0.0, -5.0, 0.0, 14.0, -4.0, 6.0, -11.0],
+        "gemm $tag complex H")?
+    check_raw<T>(ctx, cs.root, [10.0, 15.0, 0.5, 14.0, 2.0, -11.5, 6.5, 4.5],
+        "gemm $tag complex scaled T")?
+    free_all(mut ctx, [ac.root, bc.root, ct.root, ch.root, cs.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if complex GEMM results diverge across operand combinations, or propagates CUDA and cuBLAS errors.
+priv fn check_gemm<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a23 = upload_complex<T>(mut ctx, data_a23(), cuda.Shape { rows: 2, columns: 3 })?
+    let b34 = upload_complex<T>(mut ctx, data_b34(), cuda.Shape { rows: 3, columns: 4 })?
+    let a32 = upload_complex<T>(mut ctx, data_a32(), cuda.Shape { rows: 3, columns: 2 })?
+    let b43 = upload_complex<T>(mut ctx, data_b43(), cuda.Shape { rows: 4, columns: 3 })?
+    let out = upload_complex<T>(mut ctx, [0.0f64; 16], cuda.Shape { rows: 2, columns: 4 })?
+    let sq = upload_complex<T>(mut ctx, [0.0f64; 8], cuda.Shape { rows: 2, columns: 2 })?
     cuda.sync(ctx)?
     run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a23.matrix },
         cublas.Operand { matrix: b34.matrix }, out.matrix)?
-    check_matrix(ctx, out.matrix, expected_nn(), "gemm $tag NN")?
+    check_raw<T>(ctx, out.root, expected_nn(), "gemm $tag NN")?
     run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a23.matrix },
         cublas.Operand { matrix: b43.matrix, op: .Adjoint }, out.matrix)?
-    check_matrix(ctx, out.matrix, expected_na(), "gemm $tag NA")?
+    check_raw<T>(ctx, out.root, expected_na(), "gemm $tag NA")?
     run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
         cublas.Operand { matrix: b34.matrix }, out.matrix)?
-    check_matrix(ctx, out.matrix, expected_an(), "gemm $tag AN")?
+    check_raw<T>(ctx, out.root, expected_an(), "gemm $tag AN")?
     run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
         cublas.Operand { matrix: b43.matrix, op: .Adjoint }, out.matrix)?
-    check_matrix(ctx, out.matrix, expected_aa(), "gemm $tag AA")?
+    check_raw<T>(ctx, out.root, expected_aa(), "gemm $tag AA")?
     run_gemm(cuda.on(ctx, queue), cublas.Operand { matrix: a32.matrix, op: .Adjoint },
         cublas.Operand { matrix: a32.matrix }, sq.matrix)?
-    check_matrix(ctx, sq.matrix, expected_self(), "gemm $tag self")?
+    check_raw<T>(ctx, sq.root, expected_self(), "gemm $tag self")?
     free_all(mut ctx, [a23.root, b34.root, a32.root, b43.root, out.root, sq.root])?
+    check_complex_trans_scale<T>(mut ctx, queue, tag)?
 }
 
-priv fn check_vectors<T: Precision>(mut ctx: cuda.Context, queue: cuda.Stream)
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if scaled real GEMM, transpose ops, or leading-dimension padding diverges, or propagates CUDA and cuBLAS errors.
+priv fn check_real_gemm<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
     needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cublas.Error, Failure } {
-    let a = upload<T>(mut ctx, [1.0, 1.0, 4.0, 4.0, 1.0, 0.0, 0.0, 1.0], 2, 2)?
-    let y = upload<T>(mut ctx, [1.0, 0.0, 0.0, 1.0], 2, 1)?
-    let x = upload<T>(mut ctx, filled(4, 0.0), 2, 1)?
-    let dot = upload<T>(mut ctx, filled(2, 0.0), 1, 1)?
+    let a = upload_real<T>(mut ctx, [1.0, 4.0, 99.0, -2.0, 5.0, 98.0, 3.0, -1.0, 97.0],
+        cuda.Shape { rows: 2, columns: 3, leading: 3 })?
+    let b = upload_real<T>(mut ctx, [2.0, -1.0, 0.5, 1.0, 3.0, -2.0],
+        cuda.Shape { rows: 3, columns: 2 })?
+    let at = upload_real<T>(mut ctx, [1.0, -2.0, 3.0, 4.0, 5.0, -1.0],
+        cuda.Shape { rows: 3, columns: 2 })?
+    let bt = upload_real<T>(mut ctx, [2.0, 1.0, -1.0, 3.0, 0.5, -2.0],
+        cuda.Shape { rows: 2, columns: 3 })?
+    let c = upload_real<T>(mut ctx, [10.0, 2.0, 77.0, -4.0, 6.0, 88.0],
+        cuda.Shape { rows: 2, columns: 2, leading: 3 })?
+    let c2 = upload_real<T>(mut ctx, [0.0f64; 4], cuda.Shape { rows: 2, columns: 2 })?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        blas.with_scale(r<T>(2.5), r<T>(-0.5)).gemm(
+            cublas.Operand { matrix: a.matrix }, cublas.Operand { matrix: b.matrix }, c.matrix)?
+        cublas.gemm(blas, cublas.Operand { matrix: at.matrix, op: .Adjoint },
+            cublas.Operand { matrix: bt.matrix, op: .Transpose }, c2.matrix)?
+    }?
+    check_raw<T>(ctx, c.root, [8.75, 5.25, 77.0, -25.5, 49.5, 88.0], "real gemm $tag scaled ld")?
+    check_raw<T>(ctx, c2.root, [5.5, 2.5, -11.0, 21.0], "real gemm $tag adj/trans")?
+    free_all(mut ctx, [a.root, b.root, at.root, bt.root, c.root, c2.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if strided batched real GEMM or batch gap sentinels diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_batched_real<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a_shape = cuda.Shape { rows: 2, columns: 3, leading: 3, count: 2, stride: 10 }
+    let b_shape = cuda.Shape { rows: 2, columns: 3, count: 2, stride: 7 }
+    let c_shape = cuda.Shape { rows: 2, columns: 2, leading: 3, count: 2 }
+    let a = upload_real<T>(mut ctx,
+        [1.0, 3.0, 91.0, 2.0, 4.0, 92.0, 2.0, 3.0, 93.0, 94.0,
+            2.0, 0.5, 95.0, -1.0, 3.0, 96.0, 1.0, -2.0], a_shape)?
+    let b = upload_real<T>(mut ctx,
+        [5.0, 1.0, -2.0, 3.0, 1.0, 2.0, 81.0,
+            -1.0, 2.0, 4.0, -3.0, 2.0, 1.0], b_shape)?
+    let c = upload_real<T>(mut ctx,
+        [1.0, 3.0, 71.0, 2.0, 4.0, 72.0,
+            -2.0, 0.5, 73.0, 1.0, -1.5, 74.0], c_shape)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        let rhs = cublas.Operand { matrix: b.matrix, op: .Transpose }
+        blas.with_scale(r<T>(2.0), r<T>(-1.0)).gemm(cublas.Operand { matrix: a.matrix }, rhs, c.matrix)?
+    }?
+    check_raw<T>(ctx, c.root,
+        [5.0, 17.0, 71.0, 20.0, 38.0, 72.0,
+            -6.0, 14.5, 73.0, 15.0, -18.5, 74.0], "batched real gemm $tag with three pitches")?
+    free_all(mut ctx, [a.root, b.root, c.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if strided batched real or complex GEMM or batch gap sentinels diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_batched_gemm<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    check_batched_real<T>(mut ctx, queue, tag)?
+    let shape = cuda.Shape { rows: 2, columns: 2, count: 2, stride: 5 }
+    let a = upload_complex<T>(mut ctx,
+        [1.0, 1.0, 0.0, 2.0, 2.0, -1.0, -1.0, 1.0, 99.0, 98.0,
+            2.0, -1.0, -1.0, -1.0, 1.0, 2.0, 3.0, 0.0, 97.0, 96.0], shape)?
+    let b = upload_complex<T>(mut ctx,
+        [1.0, -2.0, 2.0, 0.0, 3.0, 1.0, -1.0, 2.0, 89.0, 88.0,
+            0.0, 1.0, 1.0, 1.0, 2.0, -1.0, -2.0, 1.0, 87.0, 86.0], shape)?
+    let c = upload_complex<T>(mut ctx,
+        [1.0, 0.0, 2.0, -1.0, -1.0, 1.0, 0.0, 2.0, 79.0, 78.0,
+            -1.0, 2.0, 1.0, -1.0, 3.0, 0.0, 2.0, 1.0, 77.0, 76.0], shape)?
+    cuda.sync(ctx)?
+    cublas.with_blas(cuda.on(ctx, queue)) { blas =>
+        blas.with_scale(z<T>(0.5, 1.0), z<T>(1.0, -0.5)).gemm(
+            cublas.Operand { matrix: a.matrix }, cublas.Operand { matrix: b.matrix }, c.matrix)?
+    }?
+    check_raw<T>(ctx, c.root,
+        [7.5, 5.0, -1.5, 2.0, -8.5, 8.0, -3.5, 0.5, 79.0, 78.0,
+            -5.0, 5.0, 0.5, 3.5, 9.5, -6.0, -4.0, -8.0, 77.0, 76.0],
+        "batched complex gemm $tag")?
+    free_all(mut ctx, [a.root, b.root, c.root])?
+}
+
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
+/// # Errors
+/// Fails with Mismatch if single-column GEMM matrix-vector or conjugate dot results diverge, or propagates CUDA and cuBLAS errors.
+priv fn check_vectors<T: cuda.Real + std.Storable + std.Copy>(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let a = upload_complex<T>(mut ctx, [1.0, 1.0, 4.0, 4.0, 1.0, 0.0, 0.0, 1.0],
+        cuda.Shape { rows: 2, columns: 2 })?
+    let y = upload_complex<T>(mut ctx, [1.0, 0.0, 0.0, 1.0], cuda.Shape { rows: 2, columns: 1 })?
+    let x = upload_complex<T>(mut ctx, [0.0f64; 4], cuda.Shape { rows: 2, columns: 1 })?
+    let dot = upload_complex<T>(mut ctx, [0.0f64; 2], cuda.Shape { rows: 1, columns: 1 })?
     cuda.sync(ctx)?
     cublas.with_blas(cuda.on(ctx, queue)) { blas =>
         let vector = cublas.Operand { matrix: y.matrix }
         cublas.gemm(blas, cublas.Operand { matrix: a.matrix }, vector, x.matrix)?
         cublas.gemm(blas, cublas.Operand { matrix: x.matrix, op: .Adjoint }, vector, dot.matrix)?
     }?
-    check_matrix(ctx, x.matrix, [1.0, 2.0, 3.0, 4.0], "matrix-vector product")?
-    check_matrix(ctx, dot.matrix, [5.0, 1.0], "conjugate dot product")?
+    check_raw<T>(ctx, x.root, [1.0, 2.0, 3.0, 4.0], "matrix-vector product")?
+    check_raw<T>(ctx, dot.root, [5.0, 1.0], "conjugate dot product")?
     free_all(mut ctx, [a.root, y.root, x.root, dot.root])?
 }

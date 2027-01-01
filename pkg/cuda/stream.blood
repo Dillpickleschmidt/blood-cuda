@@ -214,8 +214,9 @@ pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stre
 /// The allocation is invalid or the requested range is empty or too large.
 pub fn NativeStream.device(stream: NativeStream, buffer: Buffer, bytes: u64) -> u64
     needs { std.Unsafe } fails { Error } {
+    let ptr = address(stream.ctx, buffer)?
     if bytes == 0 || bytes > buffer.capacity { fail .Bounds }
-    address(stream.ctx, buffer)?
+    ptr
 }
 
 /// Wait for native work before reading its result on the host.

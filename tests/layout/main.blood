@@ -1,8 +1,11 @@
-/// Check parameter layouts, GPU results, and heap use for small bound launches.
+/// Check kernel launches and driver queries on a GPU.
 namespace layout
 
 @derive(Copy)
-priv enum Failure { Count, Size, Offset, Kind, Context, Result, Lifetime, Allocation, WideResult }
+priv enum Failure {
+    Count, Size, Offset, Kind, Context, Result, Lifetime, Allocation, WideResult,
+    Device, Status, Ready, Occupancy
+}
 
 priv fn source() -> std.bytes.Bytes {
     let code = std.bytes.Bytes.new()
@@ -83,7 +86,7 @@ priv fn check_dispatch(mut ctx: cuda.Context, module: cuda.Module, entry: cuda.K
     add.dispatch(ctx, shape, [.U32(2), .Device(out), .F32(0.5)])?
     add.dispatch_on(cuda.on(ctx, queue), shape, [.U32(5), .Device(second), .F32(-1.5)])?
     if std.perf.heap_allocs() != before { fail .Allocation }
-    cuda.sync(ctx)?
+    check_completion(ctx, queue)?
     let result: Vec<f32> = Vec.filled(3, 0.0)
     let dst = result.view_of_mut()
     cuda.download_f32(ctx, out, 0, mut dst)?
@@ -113,6 +116,7 @@ priv fn check_wide(mut ctx: cuda.Context, module: cuda.Module)
 pub fn main() fails { cuda.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver } {
+            let info = check_pre_context()?
             let ctx = cuda.open(0)?
             defer { let _ = cuda.close(move ctx) }
             let code = source()
@@ -121,6 +125,7 @@ pub fn main() fails { cuda.Error, Failure } {
             check_layout(ctx, module, entry)?
             check_dispatch(mut ctx, module, entry)?
             check_wide(mut ctx, module)?
+            check_device_queries(mut ctx, info, entry)?
         }
     }
 }

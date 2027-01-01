@@ -1,0 +1,254 @@
+/// Run typed real and complex Level-1 and Level-2 cuBLAS vector operations on a scoped stream.
+namespace cublas
+
+@derive(Copy)
+priv struct GemvCall {
+    handle: u64
+    op: i32
+    m: i32
+    n: i32
+    pa: u64
+    lda: i32
+    px: u64
+    incx: i32
+    py: u64
+    incy: i32
+}
+
+@derive(Copy)
+priv struct DotCall {
+    handle: u64
+    n: i32
+    px: u64
+    incx: i32
+    py: u64
+    incy: i32
+    conj: bool
+}
+
+priv fn dispatch_gemv(kind: cuda.Number, g: GemvCall, s: PairScale) -> i32
+    needs { Library } {
+    match kind {
+        .Real32 => Library.sgemv(g.handle, g.op, g.m, g.n, [s.alpha.re.to_f32()],
+            g.pa, g.lda, g.px, g.incx, [s.beta.re.to_f32()], g.py, g.incy)
+        .Real64 => Library.dgemv(g.handle, g.op, g.m, g.n, [s.alpha.re],
+            g.pa, g.lda, g.px, g.incx, [s.beta.re], g.py, g.incy)
+        .Complex32 => Library.cgemv(g.handle, g.op, g.m, g.n, [to_single(s.alpha)],
+            g.pa, g.lda, g.px, g.incx, [to_single(s.beta)], g.py, g.incy)
+        .Complex64 => Library.zgemv(g.handle, g.op, g.m, g.n, [s.alpha],
+            g.pa, g.lda, g.px, g.incx, [s.beta], g.py, g.incy)
+    }
+}
+
+/// # Safety
+/// Initialize y when beta is nonzero, and reserve A, x, and y for this stream until completion.
+/// # Errors
+/// Batched A, mismatched vector lengths, output overlap, invalid buffers, or cuBLAS failures stop the call.
+priv fn run_gemv<R, S>(ctx: ScaledBlas, a: Operand<R, S>, x: cuda.Vector<R, S>,
+    y: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let sa = a.matrix.shape()
+    require_single(sa)?
+    if x.len() != effective_columns(a) || y.len() != effective_rows(a) { fail .InvalidLayout }
+    if cuda.overlaps(a.matrix.raw(), y.raw()) || cuda.overlaps(x.raw(), y.raw()) {
+        fail .InvalidLayout
+    }
+    let kind = y.kind()
+    let call = GemvCall {
+        handle: ctx.blas.handle,
+        op: op_code(a.op, kind),
+        m: sa.rows,
+        n: sa.columns,
+        pa: a.matrix.device(ctx.blas.stream)?,
+        lda: sa.leading,
+        px: x.device(ctx.blas.stream)?,
+        incx: x.increment(),
+        py: y.device(ctx.blas.stream)?,
+        incy: y.increment()
+    }
+    check(dispatch_gemv(kind, call, ctx.scale))?
+}
+
+/// Compute y = op(A) * x on the scoped stream.
+/// # Safety
+/// Reserve A, x, and y for this stream until completion.
+/// # Errors
+/// Batched A, incompatible shapes, output overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn gemv<R, S>(blas: Blas, a: Operand<R, S>, x: cuda.Vector<R, S>, y: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    run_gemv(ScaledBlas { blas, scale: unit_pair_scale() }, a, x, y)?
+}
+
+/// Compute y = alpha * op(A) * x + beta * y on the scoped stream.
+/// # Safety
+/// Initialize y when beta is nonzero. Reserve A, x, and y for this stream until completion.
+/// # Errors
+/// Batched A, incompatible shapes, output overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn Scaled.gemv<R, S: Scalar>(scaled: Scaled<S>, a: Operand<R, S>,
+    x: cuda.Vector<R, S>, y: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let scale = PairScale { alpha: pack_double(scaled.alpha), beta: pack_double(scaled.beta) }
+    run_gemv(ScaledBlas { blas: scaled.blas, scale }, a, x, y)?
+}
+
+/// Compute y = alpha * x + y on the scoped stream.
+/// # Safety
+/// Reserve x and y for this stream until completion.
+/// # Errors
+/// Length mismatch, overlap, invalid buffers, or cuBLAS failures stop the call.
+pub fn axpy<R, S: Scalar>(blas: Blas, alpha: S, x: cuda.Vector<R, S>, y: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let n = x.len()
+    if y.len() != n { fail .InvalidLayout }
+    if cuda.overlaps(x.raw(), y.raw()) { fail .InvalidLayout }
+    let px = x.device(blas.stream)?
+    let py = y.device(blas.stream)?
+    let a = pack_double(alpha)
+    let status = match y.kind() {
+        .Real32 => Library.saxpy(blas.handle, n, [a.re.to_f32()], px, x.increment(), py, y.increment())
+        .Real64 => Library.daxpy(blas.handle, n, [a.re], px, x.increment(), py, y.increment())
+        .Complex32 => Library.caxpy(blas.handle, n, [to_single(a)], px, x.increment(), py, y.increment())
+        .Complex64 => Library.zaxpy(blas.handle, n, [a], px, x.increment(), py, y.increment())
+    }
+    check(status)?
+}
+
+/// # Safety
+/// Reserve x for this stream until completion.
+/// # Errors
+/// Invalid buffers or cuBLAS failures stop the call.
+priv fn run_scal<R, S>(blas: Blas, x: cuda.Vector<R, S>, alpha: DoublePair, real_only: bool)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let px = x.device(blas.stream)?
+    let n = x.len()
+    let inc = x.increment()
+    let status = match x.kind() {
+        .Real32 => Library.sscal(blas.handle, n, [alpha.re.to_f32()], px, inc)
+        .Real64 => Library.dscal(blas.handle, n, [alpha.re], px, inc)
+        .Complex32 => if real_only {
+            Library.csscal(blas.handle, n, [alpha.re.to_f32()], px, inc)
+        } else {
+            Library.cscal(blas.handle, n, [to_single(alpha)], px, inc)
+        }
+        .Complex64 => if real_only {
+            Library.zdscal(blas.handle, n, [alpha.re], px, inc)
+        } else {
+            Library.zscal(blas.handle, n, [alpha], px, inc)
+        }
+    }
+    check(status)?
+}
+
+/// Scale x in place with x = alpha * x on the scoped stream.
+/// # Safety
+/// Reserve x for this stream until completion.
+/// # Errors
+/// Invalid buffers or cuBLAS failures stop the call.
+pub fn scal<R, S: Scalar>(blas: Blas, alpha: S, x: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    run_scal(blas, x, pack_double(alpha), false)?
+}
+
+/// Scale a real or complex vector in place by a real scalar alpha on the scoped stream.
+/// # Safety
+/// Reserve x for this stream until completion.
+/// # Errors
+/// Invalid buffers or cuBLAS failures stop the call.
+pub fn scal_real<R: Scalar, S>(blas: Blas, alpha: R, x: cuda.Vector<R, S>)
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    run_scal(blas, x, pack_double(alpha), true)?
+}
+
+priv fn dot_complex(d: DotCall, single: bool) -> DoublePair
+    needs { Library } fails { Error } {
+    if single {
+        let out: [SinglePair; 1] = [SinglePair { re: 0.0f32, im: 0.0f32 }]
+        let status = if d.conj {
+            Library.cdotc(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out)
+        } else {
+            Library.cdotu(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out)
+        }
+        check(status)?
+        return DoublePair { re: out[0].re.to_f64(), im: out[0].im.to_f64() }
+    }
+    let out: [DoublePair; 1] = [DoublePair { re: 0.0f64, im: 0.0f64 }]
+    let status = if d.conj {
+        Library.zdotc(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out)
+    } else {
+        Library.zdotu(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out)
+    }
+    check(status)?
+    out[0]
+}
+
+priv fn dot_real(d: DotCall, single: bool) -> DoublePair
+    needs { Library } fails { Error } {
+    if single {
+        let out: [f32; 1] = [0.0f32]
+        check(Library.sdot(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out))?
+        return DoublePair { re: out[0].to_f64(), im: 0.0 }
+    }
+    let out: [f64; 1] = [0.0f64]
+    check(Library.ddot(d.handle, d.n, d.px, d.incx, d.py, d.incy, mut out))?
+    DoublePair { re: out[0], im: 0.0 }
+}
+
+/// Wait for the stream and return the dot product of x and y to the host.
+/// For complex vectors, the default mode conjugates x.
+/// # Safety
+/// Reserve x and y for this stream until the call returns. Do not call during graph capture.
+/// # Errors
+/// Length mismatch, invalid buffers, or cuBLAS failures stop the call.
+pub fn dot<R, S: Scalar>(blas: Blas, x: cuda.Vector<R, S>, y: cuda.Vector<R, S>,
+    mode: DotMode = .ConjugateLeft) -> S from {}
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let n = x.len()
+    if y.len() != n { fail .InvalidLayout }
+    let call = DotCall {
+        handle: blas.handle,
+        n,
+        px: x.device(blas.stream)?,
+        incx: x.increment(),
+        py: y.device(blas.stream)?,
+        incy: y.increment(),
+        conj: mode is .ConjugateLeft
+    }
+    let result = match x.kind() {
+        .Real32 => dot_real(call, true)?
+        .Real64 => dot_real(call, false)?
+        .Complex32 => dot_complex(call, true)?
+        .Complex64 => dot_complex(call, false)?
+    }
+    S.from_complex(cuda.Complex<f64> { re: result.re, im: result.im })
+}
+
+/// Wait for the stream and return the real Euclidean norm of x to the host.
+/// # Safety
+/// Reserve x for this stream until the call returns. Do not call during graph capture.
+/// # Errors
+/// Invalid buffers or cuBLAS failures stop the call.
+pub fn nrm2<R: Scalar, S>(blas: Blas, x: cuda.Vector<R, S>) -> R from {}
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let px = x.device(blas.stream)?
+    let n = x.len()
+    let inc = x.increment()
+    let kind = x.kind()
+    if kind is .Real32 || kind is .Complex32 {
+        let out: [f32; 1] = [0.0f32]
+        let status = if kind is .Real32 {
+            Library.snrm2(blas.handle, n, px, inc, mut out)
+        } else {
+            Library.scnrm2(blas.handle, n, px, inc, mut out)
+        }
+        check(status)?
+        return R.from_complex(cuda.Complex<f64> { re: out[0].to_f64(), im: 0.0 })
+    }
+    let out: [f64; 1] = [0.0f64]
+    let status = if kind is .Real64 {
+        Library.dnrm2(blas.handle, n, px, inc, mut out)
+    } else {
+        Library.dznrm2(blas.handle, n, px, inc, mut out)
+    }
+    check(status)?
+    R.from_complex(cuda.Complex<f64> { re: out[0], im: 0.0 })
+}

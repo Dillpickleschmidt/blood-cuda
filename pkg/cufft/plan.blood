@@ -1,4 +1,4 @@
-/// Run in-place complex transforms on a CUDA stream.
+/// Query cuFFT workspace sizes and scope checked 1D, 2D, and 3D plans on a CUDA stream.
 namespace cufft
 
 pub extern service Library {
@@ -12,34 +12,17 @@ pub extern service Library {
     priv fn make(plan: i32, rank: i32, @ptr dims: [i32], @ptr input: [i32], istride: i32,
         idist: i32, @ptr output: [i32], ostride: i32, odist: i32, kind: i32,
         batch: i32, mut bytes: u64) -> i32 = "cufftMakePlanMany";
+    priv fn get_size(plan: i32, mut bytes: u64) -> i32 = "cufftGetSize";
     priv fn workspace(plan: i32, ptr: u64) -> i32 = "cufftSetWorkArea";
-    priv fn single(plan: i32, input: u64, output: u64, direction: i32) -> i32 = "cufftExecC2C";
-    priv fn double(plan: i32, input: u64, output: u64, direction: i32) -> i32 = "cufftExecZ2Z";
+    priv fn c2c(plan: i32, input: u64, output: u64, direction: i32) -> i32 = "cufftExecC2C";
+    priv fn z2z(plan: i32, input: u64, output: u64, direction: i32) -> i32 = "cufftExecZ2Z";
+    priv fn r2c(plan: i32, input: u64, output: u64) -> i32 = "cufftExecR2C";
+    priv fn c2r(plan: i32, input: u64, output: u64) -> i32 = "cufftExecC2R";
+    priv fn d2z(plan: i32, input: u64, output: u64) -> i32 = "cufftExecD2Z";
+    priv fn z2d(plan: i32, input: u64, output: u64) -> i32 = "cufftExecZ2D";
 }
 
 @derive(Copy, Eq)
-pub enum Error { Status(i32), InvalidLayout, Workspace(u64) }
-
-@derive(Copy)
-pub enum Layout { Contiguous, Interleaved }
-
-@derive(Copy)
-pub enum Precision { Single, Double }
-
-priv fn width(precision: Precision) -> u64 {
-    if precision is .Double { 16 } else { 8 }
-}
-
-@derive(Copy)
-pub struct Spec {
-    pub length: i32
-    pub batch: i32 = 1
-    pub layout: Layout = .Contiguous
-    pub precision: Precision = .Single
-    pub workspace: Option<cuda.Buffer> = .None
-}
-
-@derive(Copy)
 pub enum Kind { Load, Store }
 
 pub struct Callback {
@@ -53,92 +36,72 @@ pub struct Plan {
     priv stream: view cuda.NativeStream
     priv callbacks: [Callback]
     priv handle: i32
+    priv transform: Transform
     priv precision: Precision
-    priv bytes: u64
+    priv in_place_safe: bool
     priv workspace: Option<cuda.Buffer>
+    priv sizes: Extents
     pub work_bytes: u64
 }
+
+pub fn Plan.extents(plan: Plan) -> Extents { plan.sizes }
+
+priv const PATIENT_JIT: i32 = 1
 
 priv fn check(status: i32) fails { Error } {
     if status != 0 { fail .Status(status) }
 }
 
-/// # Safety
-/// Use a live plan and a trusted load or store callback that matches its precision.
-/// # Errors
-/// The callback image or data is invalid, or cuFFT rejects the callback.
-priv fn attach(stream: cuda.NativeStream, handle: i32, precision: Precision, cb: Callback)
-    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    cuda.validate_fatbin(cb.code)?
-    let info = 0u64
-    if cb.info is .Some(buffer) { info = stream.device(buffer, cuda.size(buffer))? }
-    // cufftXtCallbackType uses 0/1 for complex loads and 4/5 for stores.
-    let kind = if cb.kind is .Load { 0i32 } else { 4i32 }
-    if precision is .Double { kind += 1 }
-    check(Library.callback(handle, cb.name, cb.code, cb.code.len(), kind, [info]))?
+priv fn callback_type(transform: Transform, precision: Precision, kind: Kind) -> i32 {
+    // cufftXtCallbackType: 0..3 for loads (C/Z/R/D), 4..7 for stores (C/Z/R/D).
+    let real = (kind is .Load && transform is .RealToComplex) ||
+        (kind is .Store && transform is .ComplexToReal)
+    let code = if kind is .Load { 0i32 } else { 4i32 }
+    if real { code += 2 }
+    if precision is .Double { code += 1 }
+    code
 }
 
-priv const PATIENT_JIT: i32 = 1
-priv const C2C: i32 = 0x29
-priv const Z2Z: i32 = 0x69
-
-priv fn plan_many(handle: i32, spec: Spec) -> u64 needs { Library } fails { Error } {
-    let kind = if spec.precision is .Double { Z2Z } else { C2C }
-    let n = spec.length
-    let stride = if spec.layout is .Interleaved { spec.batch } else { 1i32 }
-    let distance = if spec.layout is .Interleaved { 1i32 } else { n }
-    let bytes = 0u64
-    check(Library.make(handle, 1, [n], [n], stride, distance,
-        [n], stride, distance, kind, spec.batch, mut bytes))?
-    bytes
+priv fn callback_info(ctx: cuda.Context, info: Option<cuda.Buffer>) -> u64 fails { cuda.Error } {
+    let .Some(buffer) = info else { return 0 }
+    let ptr = cuda.address(ctx, buffer)?
+    if cuda.size(buffer) == 0 { fail .Bounds }
+    ptr
 }
 
 /// # Safety
-/// Use a new plan. Keep its workspace and callback data valid for the full plan lifetime.
+/// Use a live plan and trusted load or store callbacks matching its transform and precision.
 /// # Errors
-/// The callback, layout, or workspace is invalid, or cuFFT cannot configure the plan.
-priv fn make(stream: cuda.NativeStream, handle: i32, spec: Spec, callbacks: [Callback]) -> u64
-    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if spec.workspace is .Some(_) { check(Library.auto_allocate(handle, 0))? }
-    if callbacks.is_empty() { check(Library.property(handle, PATIENT_JIT, 1))? }
-    for cb in callbacks { attach(stream, handle, spec.precision, cb)? }
-    let bytes = plan_many(handle, spec)?
-    if spec.workspace is .Some(work) {
-        if cuda.size(work) < bytes { fail .Workspace(bytes) }
-        reject_overlap(work, callbacks)?
-        let ptr = stream.device(work, cuda.size(work))?
-        if ptr % width(spec.precision) != 0 { fail .InvalidLayout }
-        check(Library.workspace(handle, ptr))?
+/// Duplicate callback kinds, invalid fatbin images, invalid data buffers, or cuFFT errors stop setup.
+priv fn attach_all(ctx: cuda.Context, handle: i32, resolved: Resolved,
+    callbacks: [Callback]) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let has_load = false
+    let has_store = false
+    for cb in callbacks {
+        if cb.kind is .Load {
+            if has_load { fail .InvalidLayout }
+            has_load = true
+        } else {
+            if has_store { fail .InvalidLayout }
+            has_store = true
+        }
+        cuda.validate_fatbin(cb.code)?
+        let info = callback_info(ctx, cb.info)?
+        let kind = callback_type(resolved.transform, resolved.precision, cb.kind)
+        check(Library.callback(handle, cb.name, cb.code, cb.code.len(), kind, [info]))?
     }
+}
+
+priv fn plan_many(handle: i32, r: Resolved) -> u64 needs { Library } fails { Error } {
+    let n = [r.dims.d0, r.dims.d1, r.dims.d2]
+    let in_emb = [r.input.embed.d0, r.input.embed.d1, r.input.embed.d2]
+    let out_emb = [r.output.embed.d0, r.output.embed.d1, r.output.embed.d2]
+    let kind = cufft_type(r.transform, r.precision)
+    let bytes = 0u64
+    check(Library.make(handle, r.dims.rank, n, in_emb, r.input.stride, r.input.distance,
+        out_emb, r.output.stride, r.output.distance, kind, r.batch, mut bytes))?
+    check(Library.get_size(handle, mut bytes))?
     bytes
-}
-
-priv fn destroy(handle: i32) needs { Library } fails { Error } {
-    if handle != -1 { check(Library.destroy(handle))? }
-}
-
-/// Reuse the plan inside the callback.
-/// # Safety
-/// Use trusted callbacks that match the plan precision and callback type.
-/// Reserve the workspace and callback data until the callback returns and GPU work finishes.
-/// # Errors
-/// Invalid dimensions, callbacks, or storage prevent setup. Workspace gives the required byte count.
-/// The callback, stream wait, or plan cleanup can also fail.
-pub fn with_plan(target: cuda.Execution, spec: Spec, callbacks: [Callback],
-    body: Plan -> () fails E) needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    if spec.length <= 0 || spec.batch <= 0 { fail .InvalidLayout }
-    let points = spec.length.to_u64() * spec.batch.to_u64()
-    if points > 2147483647 { fail .InvalidLayout }
-    let handle = -1i32
-    defer destroy(handle)?
-    cuda.with_native_stream(target.ctx, target.queue) { stream =>
-        check(Library.create(mut handle))?
-        let work_bytes = make(stream, handle, spec, callbacks)?
-        check(Library.stream(handle, stream.raw()))?
-        let plan = Plan { stream, callbacks, handle, precision: spec.precision,
-            bytes: points * width(spec.precision), workspace: spec.workspace, work_bytes }
-        body(plan)?
-    }?
 }
 
 priv fn reject_overlap(data: cuda.Buffer, callbacks: [Callback]) fails { Error } {
@@ -150,76 +113,68 @@ priv fn reject_overlap(data: cuda.Buffer, callbacks: [Callback]) fails { Error }
 }
 
 /// # Safety
-/// Use direction -1 or 1. Reserve the input for this stream until the transform finishes.
+/// Use a new plan in the current context and trusted callbacks that match the transform and precision.
 /// # Errors
-/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
-priv fn execute(plan: Plan, data: cuda.Buffer, direction: i32) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    let ptr = plan.stream.device(data, plan.bytes)?
-    if ptr % width(plan.precision) != 0 { fail .InvalidLayout }
-    let points = cuda.slice(data, 0, plan.bytes)?
-    if plan.workspace is .Some(work) {
-        if cuda.overlaps(points, work) { fail .InvalidLayout }
+/// Invalid callbacks or a cuFFT setup error prevent plan creation.
+priv fn make(ctx: cuda.Context, handle: i32, resolved: Resolved, callbacks: [Callback]) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    if callbacks.is_empty() { check(Library.property(handle, PATIENT_JIT, 1))? }
+    attach_all(ctx, handle, resolved, callbacks)?
+    plan_many(handle, resolved)?
+}
+
+priv fn destroy(handle: i32) needs { Library } fails { Error } {
+    if handle != -1 { check(Library.destroy(handle))? }
+}
+
+/// Return the required bytes for an external workspace. Ignore spec.workspace.
+/// # Safety
+/// Use the current context and trusted callbacks that match the transform and precision.
+/// # Errors
+/// Invalid layouts, invalid callbacks, or a cuFFT error prevent the query.
+pub fn workspace_bytes(ctx: cuda.Context, spec: Spec, callbacks: [Callback] = []) -> u64
+    needs { Library, std.Unsafe } fails { cuda.Error, Error } {
+    let resolved = resolve(spec)?
+    let handle = -1i32
+    defer destroy(handle)?
+    check(Library.create(mut handle))?
+    check(Library.auto_allocate(handle, 0))?
+    make(ctx, handle, resolved, callbacks)?
+}
+
+/// Reuse a 1D, 2D, or 3D complex or real plan inside the callback.
+/// # Safety
+/// Use trusted callbacks that match the plan transform, precision, and callback type.
+/// Reserve the workspace and callback data until the callback returns and GPU work finishes.
+/// # Errors
+/// Invalid dimensions, strides, overlapping write layouts, callbacks, or storage prevent setup.
+/// Workspace gives the required byte count. The callback, stream wait, or cleanup can also fail.
+pub fn with_plan(target: cuda.Execution, spec: Spec, callbacks: [Callback],
+    body: Plan -> () fails E) needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let resolved = resolve(spec)?
+    let ptr = if spec.workspace is .Some(work) { cuda.address(target.ctx, work)? } else { 0u64 }
+    let handle = -1i32
+    defer destroy(handle)?
+    check(Library.create(mut handle))?
+    if spec.workspace is .Some(_) { check(Library.auto_allocate(handle, 0))? }
+    let work_bytes = make(target.ctx, handle, resolved, callbacks)?
+    if spec.workspace is .Some(work) {
+        if cuda.size(work) < work_bytes { fail .Workspace(work_bytes) }
+        reject_overlap(work, callbacks)?
+        if cuda.size(work) > 0 && ptr % complex_width(spec.precision) != 0 { fail .InvalidLayout }
+        if work_bytes > 0 { check(Library.workspace(handle, ptr))? }
     }
-    reject_overlap(points, plan.callbacks)?
-    if plan.precision is .Double {
-        check(Library.double(plan.handle, ptr, ptr, direction))?
-    } else {
-        check(Library.single(plan.handle, ptr, ptr, direction))?
-    }
-}
-
-/// Queue an in-place forward transform.
-/// # Safety
-/// Supply complex values in plan order and precision, real part first.
-/// Keep the buffer exclusive to the stream until the transform finishes.
-/// # Errors
-/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
-pub fn forward(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    execute(plan, data, -1)?
-}
-
-/// Queue an in-place inverse transform. cuFFT does not divide by the length.
-/// # Safety
-/// Supply complex values in plan order and precision, real part first.
-/// Keep the buffer exclusive to the stream until the transform finishes.
-/// # Errors
-/// An invalid range, alignment error, storage overlap, or cuFFT failure stops the transform.
-pub fn inverse(plan: Plan, data: cuda.Buffer) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    execute(plan, data, 1)?
-}
-
-/// # Safety
-/// Follow the buffer and stream requirements of forward.
-/// # Errors
-/// A precision mismatch returns InvalidLayout. Other failures match forward.
-pub fn forward_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if !(plan.precision is .Single) { fail .InvalidLayout }
-    forward(plan, data.raw())?
-}
-
-/// # Safety
-/// Follow the buffer and stream requirements of inverse.
-/// # Errors
-/// A precision mismatch returns InvalidLayout. Other failures match inverse.
-pub fn inverse_f32(plan: Plan, data: cuda.DeviceView<f32>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if !(plan.precision is .Single) { fail .InvalidLayout }
-    inverse(plan, data.raw())?
-}
-
-/// # Safety
-/// Follow the buffer and stream requirements of forward.
-/// # Errors
-/// A precision mismatch returns InvalidLayout. Other failures match forward.
-pub fn forward_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if !(plan.precision is .Double) { fail .InvalidLayout }
-    forward(plan, data.raw())?
-}
-
-/// # Safety
-/// Follow the buffer and stream requirements of inverse.
-/// # Errors
-/// A precision mismatch returns InvalidLayout. Other failures match inverse.
-pub fn inverse_f64(plan: Plan, data: cuda.DeviceView<f64>) needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    if !(plan.precision is .Double) { fail .InvalidLayout }
-    inverse(plan, data.raw())?
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        check(Library.stream(handle, stream.raw()))?
+        let plan = Plan {
+            stream, callbacks, handle,
+            transform: resolved.transform,
+            precision: resolved.precision,
+            in_place_safe: resolved.in_place_safe,
+            sizes: sizes(resolved),
+            workspace: spec.workspace,
+            work_bytes
+        }
+        body(plan)?
+    }?
 }

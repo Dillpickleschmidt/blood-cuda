@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "cuda", caps: [], allow_ffi: true },
         Dep { name: "cublas", caps: [], allow_ffi: true },
+        Dep { name: "cufft", caps: [], allow_ffi: true },
         Dep { name: "cusolver", caps: [], allow_ffi: true }
     ]
 }

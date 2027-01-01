@@ -3,7 +3,7 @@ set -eu
 app=$1
 shift
 case "$app" in
-    blas|solver|joint|interop) ;;
+    blas|solver|joint|interop|rtc) ;;
     *) exit 2 ;;
 esac
 
