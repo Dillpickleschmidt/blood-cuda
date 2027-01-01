@@ -1,0 +1,14 @@
+Package {
+    name: "fft_bench"
+    src: "."
+    entry: "fft_bench.main"
+    caps: [.Stdio, .Env, .Clock, .Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "cufft", caps: [], allow_ffi: true },
+        Dep { name: "nvrtc", caps: [], allow_ffi: true },
+        Dep { name: "nvjitlink", caps: [], allow_ffi: true },
+        Dep { name: "cufftdx", caps: [], allow_ffi: true }
+    ]
+}

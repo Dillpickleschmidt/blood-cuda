@@ -1,0 +1,114 @@
+/// Time steady execution and transfers separately on one nonblocking stream.
+namespace fft_bench
+
+priv const REPETITIONS: u64 = 32
+
+@derive(Copy)
+priv struct Timer {
+    target: cuda.Execution
+    start: cuda.Event
+    end: cuda.Event
+}
+
+priv fn Timer.begin(timer: Timer) needs { cuda.Driver } fails { cuda.Error } {
+    cuda.record_on(timer.target.ctx, timer.target.queue, timer.start)?
+}
+
+priv fn Timer.end_ns(timer: Timer, count: u64) -> f64 needs { cuda.Driver } fails { cuda.Error } {
+    let ctx = timer.target.ctx
+    cuda.record_on(ctx, timer.target.queue, timer.end)?
+    cuda.elapsed_ms(ctx, timer.start, timer.end)?.to_f64() * 1000000.0 / count.to_f64()
+}
+
+priv fn save(target: cuda.Execution, output: cuda.Buffer, path: str)
+    needs { cuda.Driver, std.sys.Fs } fails { cuda.Error, std.sys.IoError } {
+    cuda.finish(target.ctx, target.queue)?
+    let bytes = Vec.filled(cuda.size(output), 0u8)
+    cuda.download(target.ctx, output, 0, mut bytes)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn transfers(timer: Timer, data: Buffers, op: Operation)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError, cufft.Error } {
+    let cuda.Execution { ctx, queue } = timer.target
+    let batch = data.batches[0]
+    for i in 0u64..12 {
+        timer.begin()?
+        for _ in 0u64..REPETITIONS { cuda.upload_async(ctx, batch.input, data.upload)? }
+        let upload = timer.end_ns(REPETITIONS)?
+        timer.begin()?
+        for _ in 0u64..REPETITIONS { cuda.download_async(ctx, data.download, batch.output)? }
+        let download = timer.end_ns(REPETITIONS)?
+        let start = std.sys.Clock.now()
+        cuda.upload_async(ctx, batch.input, data.upload)?
+        submit(timer.target, op, batch)?
+        cuda.download_async(ctx, data.download, batch.output)?
+        cuda.finish(ctx, queue)?
+        let elapsed = std.sys.Clock.now() - start
+        if i >= 2 {
+            std.sys.Stdio.eprintln("upload_ns $upload")
+            std.sys.Stdio.eprintln("download_ns $download")
+            std.sys.Stdio.eprintln("request_ns $elapsed")
+        }
+    }
+    let bytes = Vec.filled(cuda.size(batch.input) / 2, 0u8)
+    cuda.read_staged(ctx, data.download, mut bytes)?
+    std.sys.Fs.write("request.bin", bytes)?
+}
+
+priv fn direct(timer: Timer, data: Buffers, op: Operation) -> f64
+    needs { cuda.Driver, cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
+    timer.begin()?
+    for _ in 0u64..REPETITIONS {
+        for batch in data.batches { submit(timer.target, op, batch)? }
+    }
+    timer.end_ns(REPETITIONS * GROUPS)?
+}
+
+priv fn replay(timer: Timer, graph: cuda.Graph) -> f64
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    timer.begin()?
+    for _ in 0u64..REPETITIONS { graph.launch()? }
+    timer.end_ns(REPETITIONS * GROUPS)?
+}
+
+priv fn sample(timer: Timer, graph: cuda.Graph, data: Buffers, op: Operation)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Clock }
+    fails { cuda.Error, cufft.Error } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 100_000_000 {
+        let _ = direct(timer, data, op)?
+        let _ = replay(timer, graph)?
+    }
+    for i in 0u64..10 {
+        let (batch, captured) = if i % 2 == 0 {
+            (direct(timer, data, op)?, replay(timer, graph)?)
+        } else {
+            let first = replay(timer, graph)?
+            (direct(timer, data, op)?, first)
+        }
+        std.sys.Stdio.eprintln("direct_ns $batch")
+        std.sys.Stdio.eprintln("graph_ns $captured")
+    }
+}
+
+priv fn measure(target: cuda.Execution, data: Buffers, op: Operation)
+    needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { cuda.Error, std.sys.IoError, cufft.Error } {
+    let ctx = target.ctx
+    let timer = Timer { target, start: cuda.event(ctx)?, end: cuda.event(ctx)? }
+    for batch in data.batches { submit(timer.target, op, batch)? }
+    save(target, data.output, "direct.bin")?
+    cuda.zero(ctx, data.output)?
+    cuda.sync(ctx)?
+    let start = std.sys.Clock.now()
+    cuda.with_graph(target, { _ =>
+        for batch in data.batches { submit(timer.target, op, batch)? }
+    }) { graph =>
+        std.sys.Stdio.eprintln("capture_ns ${std.sys.Clock.now() - start}")
+        graph.launch()?
+        save(target, data.output, "graph.bin")?
+        sample(timer, graph, data, op)?
+    }?
+    transfers(timer, data, op)?
+}

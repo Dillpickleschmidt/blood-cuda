@@ -1,0 +1,99 @@
+/// Build and bind the kernels once per process.
+namespace fft_bench
+
+priv struct Kernel {
+    bound: cuda.BoundKernel
+    shape: cuda.Launch
+}
+
+priv fn bind(ctx: cuda.Context, entry: cuda.Kernel, shape: cuda.Launch) -> Kernel
+    needs { cuda.Driver } fails { cuda.Error } {
+    if shape.shared_bytes != 0 { cuda.set_max_dynamic_shared_bytes(ctx, entry, shape.shared_bytes)? }
+    Kernel { bound: cuda.bind(ctx, entry, [.Device, .Device])?, shape }
+}
+
+priv fn source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    std.bytes.Bytes.from_vec(move bytes).into_str()?
+}
+
+priv fn generated(ctx: cuda.Context, run: Run) -> Kernel
+    needs { cuda.Driver, std.Unsafe, cufftdx.Library, nvrtc.Library, nvjitlink.Library,
+        std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { cuda.Error, cufftdx.Error, nvrtc.Error, nvjitlink.Error, std.sys.IoError, std.Malformed } {
+    let target = run.target.capability
+    let spec = cufftdx.Spec { size: SIZE, target: run.target }
+    if run.route is .Tuned {
+        spec.elements_per_thread = .Some(8)
+        spec.ffts_per_block = .Some(1)
+    }
+    let caller = source("transform.cu")?
+    let power = source("power.cuh")?
+    let start = std.sys.Clock.now()
+    let code = cufftdx.generate(spec)?
+    let info = code.requirements()
+    let generated = std.sys.Clock.now()
+    let headers = [
+        nvrtc.Header { name: "fft.cuh", source: info.cuda_header()? },
+        nvrtc.Header { name: "power.cuh", source: power }
+    ]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let kernel = nvrtc.compile_lto(caller, "transform.cu", options, headers)?
+    let compiled = std.sys.Clock.now()
+    let inputs = [
+        nvjitlink.Input { name: "transform", ir: kernel.ir },
+        nvjitlink.Input { name: "fft", ir: code.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, .Cubin, ["-no-cache", "-optimize-unused-variables", "-kernels-used=transform"])?
+    let linked = std.sys.Clock.now()
+    let module = image.load(ctx)?
+    let loaded = std.sys.Clock.now()
+    let entry = cuda.kernel(ctx, module, c"transform")?
+    let result = bind(ctx, entry, info.launch(run.batch.to_u64())?)?
+    std.sys.Stdio.eprintln("generate_ns ${generated - start}")
+    std.sys.Stdio.eprintln("nvrtc_ns ${compiled - generated}")
+    std.sys.Stdio.eprintln("link_ns ${linked - compiled}")
+    std.sys.Stdio.eprintln("load_ns ${loaded - linked}")
+    std.sys.Stdio.eprintln("ir_bytes ${code.lto_ir().len() + kernel.ir.len()}")
+    std.sys.Stdio.eprintln("image_bytes ${image.bytes().len()}")
+    result
+}
+
+priv fn load(ctx: cuda.Context, file: str) -> cuda.Module
+    needs { std.sys.Fs, cuda.Driver, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, cuda.Error } {
+    let bytes = std.sys.Fs.read(file)?
+    let start = std.sys.Clock.now()
+    let module = cuda.load_cubin(ctx, bytes)?
+    std.sys.Stdio.eprintln("load_ns ${std.sys.Clock.now() - start}")
+    std.sys.Stdio.eprintln("image_bytes ${bytes.len()}")
+    module
+}
+
+priv fn template_fft(mut ctx: cuda.Context, run: Run) -> Kernel
+    needs { std.sys.Fs, cuda.Driver, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, cuda.Error } {
+    let module = load(ctx, "template.cubin")?
+    let query = cuda.kernel(ctx, module, c"describe")?
+    let metadata = cuda.allocate(mut ctx, 16)?
+    defer cuda.free(mut ctx, metadata)?
+    cuda.dispatch(ctx, query, cuda.Launch { grid_x: 1, block_x: 1 }, [.Device(metadata)])?
+    let traits = [0u8; 16]
+    cuda.download(ctx, metadata, 0, mut traits)?
+    let shape = cuda.Launch {
+        grid_x: run.batch,
+        block_x: std.bytes.load_u32_le(traits, 0),
+        block_y: std.bytes.load_u32_le(traits, 4),
+        block_z: std.bytes.load_u32_le(traits, 8),
+        shared_bytes: std.bytes.load_u32_le(traits, 12)
+    }
+    bind(ctx, cuda.kernel(ctx, module, c"transform")?, shape)?
+}
+
+priv fn magnitude(ctx: cuda.Context, run: Run) -> Kernel
+    needs { std.sys.Fs, cuda.Driver, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, cuda.Error } {
+    let module = load(ctx, "magnitude.cubin")?
+    let shape = cuda.Launch { grid_x: run.batch * SIZE / 256, block_x: 256 }
+    bind(ctx, cuda.kernel(ctx, module, c"magnitude")?, shape)?
+}

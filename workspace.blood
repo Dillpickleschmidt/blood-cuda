@@ -2,6 +2,7 @@ Workspace {
     members: [
         "pkg/*",
         "bench",
+        "bench/cufftdx",
         "examples/parity",
         "examples/device_fft",
         "examples/device_fft/kernel",
