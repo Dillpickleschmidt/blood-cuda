@@ -18,9 +18,10 @@ Run this command from the repository root with device 0 idle.
 python3 bench/run.py
 ```
 
-The [runner](run.py) builds optimized clients in a temporary directory and runs all six client orders twice.
-Each cell shows the **median of 12 process medians (minimum–maximum)**. Lower is faster.
-When ranges overlap, a small difference in medians can be run-to-run variation.
+The [runner](run.py) builds optimized clients and runs all six client orders twice.
+The tables show the median and range of 12 process medians. Lower is faster.
+The [heatmap](graph-replay.png) compares graph replay with direct calls in Blood.
+An asterisk marks overlapping ranges. Small differences can come from variation between runs.
 
 Each client alternates direct calls and graph replay. It enables [cuFFT patient JIT](https://docs.nvidia.com/cuda/cufft/index.html).
 The reported times exclude allocation, plan setup, capture, the first launch, and result checks.
@@ -37,6 +38,9 @@ This includes gaps between kernels and excludes transfers.
 At each graph depth, each mode has four warm-up trials and four measured trials.
 The direct row combines the 12 measured direct trials per process and size.
 Each graph row uses four measured trials per process and size.
+
+<details id="steps">
+<summary>Show Blood, Rust, and CUDA C++ times in µs per step</summary>
 
 | RTX GPU     | Matrix size | Mode       |               Blood |       Rust (cudarc) |            CUDA C++ |
 | ----------- | ----------- | ---------- | ------------------: | ------------------: | ------------------: |
@@ -57,6 +61,8 @@ Each graph row uses four measured trials per process and size.
 | 5070 Ti     | 256 × 256   | Graph × 8  |    9.22 (9.21–9.22) |    9.22 (9.21–9.22) |    9.22 (9.21–9.22) |
 | 5070 Ti     | 256 × 256   | Graph × 32 |    8.96 (8.96–8.96) |    8.96 (8.96–8.96) |    8.96 (8.96–8.96) |
 
+</details>
+
 ## Independent FFTs
 
 Times are **µs per 16 real 1,024-point FFTs**. Two independent groups each have eight inputs, a plan, and a graph.
@@ -68,6 +74,9 @@ The direct mode issues the same calls without capture.
 Each trial processes the pair of groups 512 times with the same buffers.
 With two streams, the second waits for the start event. The first waits for the second before it records the stop event.
 Each mode has four warm-up trials and four measured trials. Transfers are outside the events.
+
+<details id="ffts">
+<summary>Show Blood, Rust, and CUDA C++ times in µs per 16 FFTs</summary>
 
 | RTX GPU     | Streams and FFTs per call | Mode   |               Blood |       Rust (cudarc) |            CUDA C++ |
 | ----------- | ------------------------- | ------ | ------------------: | ------------------: | ------------------: |
@@ -88,6 +97,8 @@ Each mode has four warm-up trials and four measured trials. Transfers are outsid
 | 5070 Ti     | 2 streams, 8 per call     | Direct |    2.78 (2.76–2.87) |    2.76 (2.73–2.78) |    2.72 (2.70–2.75) |
 | 5070 Ti     | 2 streams, 8 per call     | Graph  |    2.35 (2.34–2.52) |    2.36 (2.34–2.40) |    2.43 (2.40–2.48) |
 
+</details>
+
 On one stream, batching cut the time more than graph replay on both GPUs.
 On the 5070 Ti, graph replay slowed the batched calls on one stream and sped them up on two.
 
@@ -96,6 +107,9 @@ On the 5070 Ti, graph replay slowed the batched calls on one stream and sped the
 Times are **µs per request**. A monotonic host clock measures three uploads from pinned memory, one matrix step,
 a download to pinned memory, and the stream wait. The graph contains only the matrix product and FFT.
 Each mode has two warm-up requests and 30 measured requests per size.
+
+<details id="requests">
+<summary>Show Blood, Rust, and CUDA C++ times in µs per request</summary>
 
 | RTX GPU     | Matrix size | Mode   |                  Blood |          Rust (cudarc) |               CUDA C++ |
 | ----------- | ----------- | ------ | ---------------------: | ---------------------: | ---------------------: |
@@ -108,6 +122,8 @@ Each mode has two warm-up requests and 30 measured requests per size.
 | 5070 Ti     | 256 × 256   | Direct |    63.09 (61.19–66.76) |    61.98 (61.03–66.42) |    64.15 (60.71–66.67) |
 | 5070 Ti     | 256 × 256   | Graph  |    63.23 (62.90–64.20) |    63.42 (63.23–64.19) |    63.44 (62.97–63.84) |
 
+</details>
+
 ## What the clients check
 
 Each client checks every real and imaginary component after each trial, including warm-ups.
@@ -115,6 +131,13 @@ For the matrix tests, A and B contain ones except for a 3 in the first cell.
 C starts at zero with a trial-specific bias in the first cell. This bias changes every output bin.
 For the independent FFTs, each frame has two impulses. Their amplitudes and positions give a known
 spectrum that varies by frame and trial.
+
+## Update the results
+
+On the RTX 3080 Laptop, run `python3 bench/run.py --save bench/results/rtx-3080-laptop.csv`.
+On the RTX 5070 Ti, use `bench/results/rtx-5070-ti.csv` instead.
+With both CSV files in [results](results), run `python3 bench/report.py` to update the tables and heatmap.
+Only [report.py](report.py) requires Pillow and the DejaVu Sans fonts.
 
 ## Test systems
 
