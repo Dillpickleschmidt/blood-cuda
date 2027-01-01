@@ -5,10 +5,11 @@ import os
 import shutil
 import subprocess
 from collections import defaultdict
-from itertools import permutations
+from itertools import permutations, product
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 
 def build(out):
@@ -31,28 +32,52 @@ def build(out):
     return {"Blood": out / "blood", "cudarc": out / "release/rust", "C++": out / "cpp"}
 
 
-def measurement(line, n, trial):
-    side, index, count, elapsed = line.split()
-    batch = 4096 if n == 64 else 1024
-    steps = batch if trial < 16 else 1
-    if (int(side), int(index), int(count)) != (n, trial, steps):
-        raise ValueError(f"Unexpected sample: {line}")
-    us = float(elapsed) / steps / 1000
+class Trial(NamedTuple):
+    work: str
+    size: int
+    group: int
+    index: int
+    steps: int
+
+    def label(self):
+        replay = self.index % 2 == 1
+        mode = "Graph" if replay else "Direct"
+        if self.work == "fft":
+            return "16 FFTs", f"{self.size} stream{'s' if self.size == 2 else ''}, {self.group} per call", mode
+        shape = f"{self.size} × {self.size}"
+        if self.steps == 1:
+            return "Request", shape, mode
+        return "Chain", shape, f"Graph × {self.group}" if replay else mode
+
+    def measured(self):
+        return 8 <= self.index < 16 or self.index >= 20
+
+
+def schedule():
+    for (side, steps), depth in product([(64, 4096), (256, 1024)], [1, 8, 32]):
+        for trial in range(80 if depth == 1 else 16):
+            yield Trial("chain", side, depth, trial, steps if trial < 16 else 1)
+    for streams, batch, trial in product([1, 2], [1, 8], range(16)):
+        yield Trial("fft", streams, batch, trial, 512)
+
+
+def measurement(line, expected):
+    *fields, elapsed = line.split()
+    if fields != list(map(str, expected)):
+        raise ValueError(f"Expected {expected}, got {line}")
+    us = float(elapsed) / expected.steps / 1000
     if not math.isfinite(us) or us <= 0:
         raise ValueError(f"Invalid time: {elapsed}")
-    window = "Batch" if steps > 1 else "Request"
-    mode = "Graph" if trial % 2 else "Direct"
-    return (window, n, mode), us
+    return us
 
 
 def sample(executable):
     lines = subprocess.check_output([executable], text=True).splitlines()
-    expected = [(n, trial) for n in (64, 256) for trial in range(80)]
     times = defaultdict(list)
-    for line, (n, trial) in zip(lines, expected, strict=True):
-        case, us = measurement(line, n, trial)
-        if 8 <= trial < 16 or trial >= 20:
-            times[case].append(us)
+    for line, case in zip(lines, schedule(), strict=True):
+        us = measurement(line, case)
+        if case.measured():
+            times[case.label()].append(us)
     return {key: median(values) for key, values in times.items()}
 
 
@@ -66,9 +91,10 @@ def compare(clients):
         for name in order:
             for case, us in sample(clients[name]).items():
                 results[case][name].append(us)
-    print("Microseconds per step. Median (range) of 12 process medians.")
-    print("Window | N | Mode | Blood | cudarc | C++")
-    for case, runs in sorted(results.items()):
+    print("Microseconds per step, request, or 16 FFTs. Median (range) of 12 process medians.")
+    print("Work | Shape | Mode | Blood | cudarc | C++")
+    print("--- | --- | --- | ---: | ---: | ---:")
+    for case, runs in results.items():
         print(*case, *(summary(runs[name]) for name in clients), sep=" | ")
 
 
