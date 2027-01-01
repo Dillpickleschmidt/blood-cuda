@@ -114,9 +114,9 @@ priv fn check_shapes(blas: cublas.Blas, m23: cuda.Matrix<f32, cuda.Complex<f32>>
         "herk must reject mismatched output order")?
     expect(herk_bad(blas, cublas.Operand { matrix: m23, op: .Adjoint }, m22)?,
         "herk adjoint must reject mismatched output order")?
-    expect(herk_bad(blas, cublas.Operand { matrix: m22, op: .Transpose }, m22)?,
+    expect(herk_bad(blas, cublas.Operand { matrix: m32, op: .Transpose }, m22)?,
         "herk must reject Transpose op")?
-    expect(syrk_bad(blas, cublas.Operand { matrix: m22, op: .Adjoint }, m22)?,
+    expect(syrk_bad(blas, cublas.Operand { matrix: m32, op: .Adjoint }, m22)?,
         "complex syrk must reject Adjoint op")?
     expect(syrk_bad(blas, cublas.Operand { matrix: m32 }, m22)?,
         "syrk must reject mismatched output order")?
@@ -145,6 +145,8 @@ priv fn check_vector_and_batch_errors(ctx: cuda.Context, blas: cublas.Blas,
     let other_batch = cuda.real_matrix(ctx, shared.slice(12, 8)?,
         cuda.Shape { rows: 2, columns: 2, count: 2 })?
     let v2 = cuda.real_vector(ctx, shared.slice(12, 2)?, 2)?
+    let y2 = cuda.real_vector(ctx, shared.slice(20, 2)?, 2)?
+    let y3 = cuda.real_vector(ctx, shared.slice(20, 3)?, 3)?
     let v3 = cuda.real_vector(ctx, shared.slice(16, 3)?, 3)?
     expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
         cublas.Operand { matrix: single2 }, other_batch)?,
@@ -152,11 +154,11 @@ priv fn check_vector_and_batch_errors(ctx: cuda.Context, blas: cublas.Blas,
     expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
         cublas.Operand { matrix: other_batch }, single2)?,
         "gemm must reject single output with batched inputs")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: batch2 }, v2, v2)?,
+    expect(gemv_bad(blas, cublas.Operand { matrix: batch2 }, v2, y2)?,
         "gemv must reject batched matrix")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v2, v2)?,
+    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v2, y2)?,
         "gemv must reject wrong x length")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v3, v3)?,
+    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v3, y3)?,
         "gemv must reject wrong y length")?
     expect(gemv_bad(blas, cublas.Operand { matrix: m23, op: .Transpose }, v3, v2)?,
         "gemv transpose must reject wrong vector lengths")?
@@ -199,8 +201,11 @@ priv fn check_aliasing(ctx: cuda.Context, blas: cublas.Blas, shared: cuda.Device
         "syrk must reject C overlapping A")?
     expect(trsm_bad(blas, cublas.Operand { matrix: a }, ov_a)?,
         "trsm must reject rhs overlapping factor")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: a }, vx, vy)?,
-        "gemv must reject y overlapping A or x")?
+    let other = cuda.complex_vector(ctx, shared.slice(8, 4)?, 2)?
+    expect(gemv_bad(blas, cublas.Operand { matrix: a }, other, vy)?,
+        "gemv must reject y overlapping A")?
+    expect(gemv_bad(blas, cublas.Operand { matrix: b }, vx, vy)?,
+        "gemv must reject y overlapping x")?
     expect(axpy_bad(blas, cuda.Complex<f32> { re: 1.0f32, im: 0.0f32 }, vx, vy)?,
         "axpy must reject y overlapping x")?
 }
