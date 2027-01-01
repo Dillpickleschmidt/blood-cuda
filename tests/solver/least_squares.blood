@@ -326,8 +326,8 @@ priv fn check_ls_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     let batch_a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
     let batch_b = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 2, count: 2 })?
     let batch_x = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 2, count: 2 })?
-    let bad_b_rows = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 2, columns: 2 })?
-    let bad_x_rows = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 3, columns: 2 })?
+    let two_row_rhs = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 2, columns: 2 })?
+    let three_row_solution = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 3, columns: 2 })?
     let bad_x_cols = cuda.complex_matrix(ctx, x_v, cuda.Shape { rows: 2, columns: 1 })?
     let alias_b = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 3, columns: 2 })?
     let alias_x_a = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2 })?
@@ -338,8 +338,9 @@ priv fn check_ls_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     let work = cuda.slice(scratch, 0, need)?
     cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
         for invalid in [
-            (wide, b, x), (batch_a, b, x), (a, batch_b, x), (a, b, batch_x),
-            (a, bad_b_rows, x), (a, b, bad_x_rows), (a, b, bad_x_cols),
+            (wide, two_row_rhs, three_row_solution),
+            (batch_a, b, x), (a, batch_b, x), (a, b, batch_x),
+            (a, two_row_rhs, x), (a, b, three_row_solution), (a, b, bad_x_cols),
             (a, alias_b, x), (a, b, alias_x_a), (a, b, alias_x_b)
         ] {
             let (bad_a, bad_b, bad_x) = invalid

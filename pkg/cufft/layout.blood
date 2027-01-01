@@ -135,14 +135,9 @@ priv fn pack_inner(dims: Dims) -> Dims {
     Dims { rank: 3, d0: dims.d0, d1: dims.d1, d2: dims.d2 / 2 + 1 }
 }
 
-priv fn mul_limit(a: u64, b: u64, limit: u64) -> u64 fails { Error } {
-    if b != 0 && a > limit / b { fail .InvalidLayout }
-    a * b
-}
-
-priv fn add_limit(a: u64, b: u64, limit: u64) -> u64 fails { Error } {
-    if a > limit - b { fail .InvalidLayout }
-    a + b
+priv fn checked_extent(count: u64) -> u64 fails { Error } {
+    if count > MAX_ELEMENTS { fail .InvalidLayout }
+    count
 }
 
 priv fn gcd(a: u64, b: u64) -> u64 {
@@ -157,15 +152,13 @@ priv fn gcd(a: u64, b: u64) -> u64 {
 }
 
 priv fn volume(dims: Dims) -> u64 fails { Error } {
-    let xy = mul_limit(dims.d0.to_u64(), dims.d1.to_u64(), MAX_ELEMENTS)?
-    mul_limit(xy, dims.d2.to_u64(), MAX_ELEMENTS)?
+    let xy = checked_extent(dims.d0.to_u64() * dims.d1.to_u64())?
+    checked_extent(xy * dims.d2.to_u64())?
 }
 
 priv fn max_coord(logical: Dims, embed: Dims) -> u64 {
     let x = (logical.d0 - 1).to_u64()
-    if logical.rank == 1 { return x }
     let xy = x * embed.d1.to_u64() + (logical.d1 - 1).to_u64()
-    if logical.rank == 2 { return xy }
     xy * embed.d2.to_u64() + (logical.d2 - 1).to_u64()
 }
 
@@ -179,31 +172,50 @@ priv fn resolve_embed(logical: Dims, custom: Option<Shape>) -> Dims fails { Erro
     embed
 }
 
-priv fn check_disjoint(query: SideQuery, span: StrideSpan, distance: i32, max_p: u64) fails { Error } {
+priv fn padding_gap(offset: u64, pitch: u64, last: u64) -> u64 {
+    let index = offset % pitch
+    if index <= 2 * last { 0 } else { pitch - index }
+}
+
+priv fn check_disjoint(query: SideQuery, span: StrideSpan, distance: i32, last_index: u64) fails { Error } {
     if !query.require_disjoint || query.batch <= 1 { return }
-    let s = span.stride.to_u64()
-    let d = distance.to_u64()
-    // The first common offset is s / gcd(d, s) batches and d / gcd(d, s) elements away.
-    let g = gcd(d, s)
-    if s / g < query.batch.to_u64() && d / g <= max_p { fail .InvalidLayout }
+    let stride = span.stride.to_u64()
+    let common = gcd(distance.to_u64(), stride)
+    let batch_step = stride / common
+    let element_step = distance.to_u64() / common
+    let steps = (query.batch - 1).to_u64() / batch_step
+    let limit = std.num.min(last_index, steps * element_step)
+    if element_step > limit { return }
+
+    let row_pitch = span.embed.d2.to_u64()
+    let plane_pitch = span.embed.d1.to_u64() * row_pitch
+    let delta = element_step
+    while delta <= limit {
+        let shifted_delta = delta + last_index
+        let plane_gap = padding_gap(shifted_delta, plane_pitch, last_index % plane_pitch)
+        let row_gap = padding_gap(shifted_delta, row_pitch, last_index % row_pitch)
+        let gap = std.num.max(plane_gap, row_gap)
+        if gap == 0 { fail .InvalidLayout }
+        delta += ((gap + element_step - 1) / element_step) * element_step
+    }
 }
 
 priv fn finish_side(query: SideQuery, span: StrideSpan) -> Side fails { Error } {
     if span.stride <= 0 { fail .InvalidLayout }
     let embed_vol = volume(span.embed)?
-    let max_p = max_coord(query.logical, span.embed)
-    let inner = mul_limit(max_p, span.stride.to_u64(), MAX_ELEMENTS - 1)?
+    let last_index = max_coord(query.logical, span.embed)
+    let inner = checked_extent(last_index * span.stride.to_u64() + 1)?
     let distance = if span.distance is .Some(d) {
         if d <= 0 { fail .InvalidLayout }
         d
     } else if query.batch == 1 {
-        (inner + 1).to_i32()
+        inner.to_i32()
     } else {
-        mul_limit(embed_vol, span.stride.to_u64(), MAX_ELEMENTS)?.to_i32()
+        checked_extent(embed_vol * span.stride.to_u64())?.to_i32()
     }
-    check_disjoint(query, span, distance, max_p)?
-    let outer = mul_limit((query.batch - 1).to_u64(), distance.to_u64(), MAX_ELEMENTS - 1)?
-    let elements = add_limit(outer, inner, MAX_ELEMENTS - 1)? + 1
+    let outer = (query.batch - 1).to_u64() * distance.to_u64()
+    let elements = checked_extent(outer + inner)?
+    check_disjoint(query, span, distance, last_index)?
     Side {
         embed: span.embed, stride: span.stride, distance,
         elements, bytes: elements * query.width

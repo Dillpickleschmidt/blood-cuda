@@ -232,6 +232,15 @@ priv fn check_fft_complex(mut ctx: cuda.Context, queue: cuda.Stream)
         label: "2D interleaved Z2Z round-trip"
     })?
 
+    let tiles = shape_grid(.D2(2, 2))
+    run_c2c_out(mut ctx, queue, ComplexCase {
+        shape: .D2(2, 2), grid: tiles, batch: 2,
+        in_layout: .Contiguous, in_map: contiguous_map(tiles),
+        out_layout: .Strided(cufft.Strides { distance: .Some(2), embed: .Some(.D2(2, 4)) }),
+        out_map: SideMap { e1: 4, e2: 1, stride: 1, dist: 2 },
+        label: "2D batched C2C in disjoint columns"
+    })?
+
     check_strided_padded_z2z(mut ctx, queue)?
     check_multid_inplace_and_workspace(mut ctx, queue)?
 }

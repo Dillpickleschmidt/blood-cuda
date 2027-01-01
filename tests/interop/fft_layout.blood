@@ -121,6 +121,10 @@ priv fn check_strided_extents() needs { std.sys.Stdio } fails { cufft.Error, Fai
 }
 
 priv fn check_rejected_specs() needs { std.sys.Stdio } fails { Failure } {
+    expect_invalid_extents(cufft.Spec {
+        shape: .D2(2, 2), batch: 3,
+        output: .Strided(cufft.Strides { distance: .Some(2), embed: .Some(.D2(2, 4)) })
+    }, "A third batch that overwrites row 1 of batch 0 must fail")?
     expect_invalid_extents(cufft.Spec { shape: .D1(0) }, "Zero 1D length must fail")?
     expect_invalid_extents(cufft.Spec { shape: .D2(4, -1) }, "Negative 2D axis must fail")?
     expect_invalid_extents(cufft.Spec { shape: .D3(2, 3, 0) }, "Zero 3D axis must fail")?

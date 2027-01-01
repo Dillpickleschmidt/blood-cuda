@@ -256,7 +256,7 @@ priv fn check_cholesky_complex_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     let a = cuda.complex_matrix(ctx, a_v, sh2)?
     let b = cuda.complex_matrix(ctx, b_v, sh2)?
     let rect = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 3, columns: 2 })?
-    let batch = cuda.complex_matrix(ctx, a_v, cuda.Shape { rows: 2, columns: 2, count: 2 })?
+    let batch = cuda.complex_matrix(ctx, b_v, cuda.Shape { rows: 2, columns: 2, count: 2 })?
     let bytes = query_cholesky(cuda.on(ctx, queue), a)?
     let scratch = cuda.allocate(mut ctx, std.num.max(bytes + 8, 32))?
     let work = cuda.slice(scratch, 0, bytes)?

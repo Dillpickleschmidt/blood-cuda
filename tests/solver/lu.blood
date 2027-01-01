@@ -172,12 +172,15 @@ priv fn check_lu_rect_real(mut ctx: cuda.Context, queue: cuda.Stream)
     a_v.upload_f64(ctx, orig)?
     cuda.sync(ctx)?
     let mat = cuda.real_matrix(ctx, a_v, cuda.Shape { rows: 4, columns: 2 })?
+    let rhs_data = cuda.allocate_typed<f64>(mut ctx, 4)?
+    defer cuda.free(mut ctx, rhs_data.raw())?
+    let rhs = cuda.real_matrix(ctx, rhs_data, cuda.Shape { rows: 4, columns: 1 })?
     let work = cuda.allocate(mut ctx, query_lu(cuda.on(ctx, queue), mat)?)?
     let pivots: Vec<i32> = []
     cusolver.with_solver(cuda.on(ctx, queue)) { solver =>
         cusolver.with_lu(solver, mat, work) { factor =>
             pivots = download_i32(ctx, cuda.device_view<i32>(ctx, factor.pivots())?)?
-            expect(lu_solve_invalid(factor, mat)?, "A rectangular factor cannot solve a system")?
+            expect(lu_solve_invalid(factor, rhs)?, "A rectangular factor cannot solve a system")?
         }?
     }?
     let lu = download_as<f64>(ctx, a_v.raw(), 8)?
