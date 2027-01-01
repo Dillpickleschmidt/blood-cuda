@@ -220,8 +220,10 @@ let a = cuda.real_matrix(ctx, data, shape)?
 let first_row = cuda.real_vector(ctx, data, 2, 3)?
 ```
 
-Both views borrow the same allocation. Keep it live until the last stream
-finishes. Use `a.scalars()` for typed transfers or cuFFT.
+Both views borrow `data`. Use `a.scalars()` for typed transfers or cuFFT.
+After the last stream finishes, free the original allocation. For example,
+if `allocate_typed` returned `data`, call `cuda.free(mut ctx, data.raw())?`.
+`cuda.free(mut ctx, a.raw())` returns `InvalidBuffer`.
 
 - `leading` is the distance between columns. It defaults to `rows` and must be at least that large.
 - `count` is the batch size. `stride` is the distance between matrices. Zero selects `leading * columns`. The matrices must occupy disjoint ranges.
@@ -313,6 +315,9 @@ sh tests/toolkit.sh rtc
 ```
 
 The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
+The [joint test](../tests/joint/main.blood) captures a matrix product and a real
+2D transform in one graph. Create the handle and plan before capture. Each
+replay uses the captured scale factors and the current device data.
 To check device memory, pass Compute Sanitizer to the test script.
 
 ```sh

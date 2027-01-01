@@ -1,4 +1,4 @@
-/// Pass the lower triangle from cuBLAS directly to cuSOLVER on a nondefault stream.
+/// Check cuBLAS results with cuSOLVER and replay a graph with cuBLAS and cuFFT on one stream.
 namespace joint
 
 @derive(Copy)
@@ -40,17 +40,59 @@ priv fn check_spectrum(mut ctx: cuda.Context, queue: cuda.Stream)
     }
 }
 
+/// # Safety
+/// Keep the context current on this thread and keep queue live until the check returns.
 /// # Errors
-/// Propagates CUDA, cuBLAS, cuSOLVER, or Mismatch failures from the joint spectrum check.
-pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cublas.Error, cusolver.Error, Failure } {
+/// Fails with Mismatch if the spectrum after two replays is wrong. Propagates CUDA, cuBLAS, and cuFFT errors.
+priv fn check_replay(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cublas.Library, cufft.Library, std.Unsafe }
+    fails { cuda.Error, cublas.Error, cufft.Error, Failure } {
+    let storage = cuda.allocate_owned<f32>(mut ctx, 20, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move storage)?
+    let data = storage.get_view()
+    let shape = cuda.Shape { rows: 2, columns: 2 }
+    let a = cuda.real_matrix(ctx, data, shape)?
+    let b = cuda.real_matrix(ctx, data.slice(4, 4)?, shape)?
+    let c = cuda.real_matrix(ctx, data.slice(8, 4)?, shape)?
+    let spectrum = data.slice(12, 8)?
+    a.scalars().upload_f32(ctx, [1.0, 3.0, 2.0, 4.0])?
+    b.scalars().upload_f32(ctx, [2.0, 0.0, 0.0, 3.0])?
+    c.scalars().upload_f32(ctx, [1.0, -1.0, 0.0, 2.0])?
+    cuda.sync(ctx)?
+    let target = cuda.on(ctx, queue)
+    let spec = cufft.Spec { shape: .D2(2, 2), transform: .RealToComplex }
+    cublas.with_blas(target) { blas =>
+        cufft.with_plan(target, spec, []) { plan =>
+            cuda.with_graph(target, { _ =>
+                blas.with_scale(2.0f32, 1.0f32).gemm(
+                    cublas.Operand { matrix: a }, cublas.Operand { matrix: b }, c)?
+                cufft.real_to_complex(plan, c.scalars(), spectrum)?
+            }) { graph =>
+                graph.launch()?
+                graph.launch()?
+            }?
+        }?
+    }?
+    let result: [f32; 8] = [0.0; 8]
+    spectrum.download_f32(ctx, mut result)?
+    let expected: [f32; 8] = [106.0, 0.0, -40.0, 0.0, -42.0, 0.0, 12.0, 0.0]
+    for i in 0u64..8 {
+        if result[i] != expected[i] { fail .Mismatch }
+    }
+}
+
+/// # Errors
+/// Propagates driver, library, and Mismatch errors from both GPU checks.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cublas.Error, cusolver.Error, cufft.Error, Failure } {
     provide { std.Unsafe } {
-        provide { cuda.Driver, cublas.Library, cusolver.Library } {
+        provide { cuda.Driver, cublas.Library, cusolver.Library, cufft.Library } {
             cuda.with_context(0) { mut ctx =>
                 cuda.with_stream(mut ctx) { mut inner, queue =>
                     check_spectrum(mut inner, queue)?
+                    check_replay(mut inner, queue)?
                 }?
             }?
-            std.sys.Stdio.eprintln("GPU cuBLAS to cuSOLVER checks passed")
+            std.sys.Stdio.eprintln("GPU cuBLAS, cuSOLVER, and cuFFT checks passed")
         }
     }
 }
