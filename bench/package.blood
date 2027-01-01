@@ -1,0 +1,12 @@
+Package {
+    name: "bench"
+    src: "."
+    entry: "bench.main"
+    caps: [.Clock, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "cublas", caps: [], allow_ffi: true },
+        Dep { name: "cufft", caps: [], allow_ffi: true }
+    ]
+}

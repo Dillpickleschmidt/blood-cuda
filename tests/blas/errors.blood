@@ -110,8 +110,8 @@ priv fn check_shapes(blas: cublas.Blas, m23: cuda.Matrix<f32, cuda.Complex<f32>>
         "gemm must reject output column mismatch")?
     expect(herk_bad(blas, cublas.Operand { matrix: m22 }, m23)?,
         "herk must reject non-square output")?
-    expect(herk_bad(blas, cublas.Operand { matrix: m32 }, m22)?,
-        "herk must reject mismatched output order")?
+    expect(herk_bad(blas, cublas.Operand { matrix: m22 }, m32)?,
+        "herk must reject a wrong row count when the column count matches")?
     expect(herk_bad(blas, cublas.Operand { matrix: m23, op: .Adjoint }, m22)?,
         "herk adjoint must reject mismatched output order")?
     expect(herk_bad(blas, cublas.Operand { matrix: m32, op: .Transpose }, m22)?,
@@ -148,20 +148,21 @@ priv fn check_vector_and_batch_errors(ctx: cuda.Context, blas: cublas.Blas,
     let y2 = cuda.real_vector(ctx, shared.slice(20, 2)?, 2)?
     let y3 = cuda.real_vector(ctx, shared.slice(20, 3)?, 3)?
     let v3 = cuda.real_vector(ctx, shared.slice(16, 3)?, 3)?
-    expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
-        cublas.Operand { matrix: single2 }, other_batch)?,
-        "gemm must reject mismatched batch counts")?
+    for pair in [(single2, batch2), (batch2, single2)] {
+        let (a, b) = pair
+        expect(gemm_bad(blas, cublas.Operand { matrix: a }, cublas.Operand { matrix: b }, other_batch)?,
+            "Each GEMM input must have one matrix per output")?
+    }
     expect(gemm_bad(blas, cublas.Operand { matrix: batch2 },
         cublas.Operand { matrix: other_batch }, single2)?,
-        "gemm must reject single output with batched inputs")?
+        "A single GEMM output cannot hold a batch")?
     expect(gemv_bad(blas, cublas.Operand { matrix: batch2 }, v2, y2)?,
         "gemv must reject batched matrix")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v2, y2)?,
-        "gemv must reject wrong x length")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: m23 }, v3, y3)?,
-        "gemv must reject wrong y length")?
-    expect(gemv_bad(blas, cublas.Operand { matrix: m23, op: .Transpose }, v3, v2)?,
-        "gemv transpose must reject wrong vector lengths")?
+    for example in [(cublas.Op.Normal, v2, y2), (.Normal, v3, y3), (.Transpose, v3, y3), (.Transpose, v2, y2)] {
+        let (op, x, y) = example
+        expect(gemv_bad(blas, cublas.Operand { matrix: m23, op }, x, y)?,
+            "Each GEMV vector must fit its axis after transpose")?
+    }
     expect(axpy_bad(blas, 1.0f32, v2, v3)?, "axpy must reject length mismatch")?
     expect(dot_bad(blas, v2, v3)?, "dot must reject length mismatch")?
     expect(syrk_bad(blas, cublas.Operand { matrix: batch2 }, single2)?,

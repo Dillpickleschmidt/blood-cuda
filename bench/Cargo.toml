@@ -1,0 +1,14 @@
+[package]
+name = "cuda-comparison"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[[bin]]
+name = "rust"
+path = "cudarc.rs"
+
+[dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = [
+    "std", "cublas", "cufft", "cuda-13040", "dynamic-loading",
+] }

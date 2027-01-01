@@ -4,6 +4,8 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R workspace.blood pkg examples tests "$dir/"
+mkdir "$dir/bench"
+cp bench/*.blood "$dir/bench/"
 cd "$dir"
 blood check
 

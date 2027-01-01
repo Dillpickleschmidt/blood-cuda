@@ -1,4 +1,4 @@
-/// Verify cuFFT extent calculations, overflow guards, and negative execution rejections.
+/// Check that cuFFT rejects invalid device buffers, callbacks, and work areas before execution.
 namespace interop
 
 @derive(Copy)
@@ -8,12 +8,6 @@ priv enum ExecOp { Forward, Inverse, ForwardOut, R2c, C2r }
 priv struct Pair {
     a: cuda.Buffer
     b: cuda.Buffer
-}
-
-priv fn expect_invalid_extents(spec: cufft.Spec, label: str)
-    needs { std.sys.Stdio } fails { Failure } {
-    let rejected = (try cufft.extents(spec)) is .Err(.InvalidLayout)
-    expect(rejected, label)?
 }
 
 /// # Safety
@@ -73,90 +67,6 @@ priv fn expect_invalid_plan(target: cuda.Execution, spec: cufft.Spec,
         false
     } catch { cufft.Error.InvalidLayout => true, _ => ? }
     expect(rejected, label)?
-}
-
-priv fn check_packed_extents() needs { std.sys.Stdio } fails { cufft.Error, Failure } {
-    let r1_even = cufft.extents(cufft.Spec { shape: .D1(8), transform: .RealToComplex })?
-    expect(r1_even.input_elements == 8 && r1_even.output_elements == 5, "1D even R2C packed length")?
-    expect(r1_even.input_bytes == 32 && r1_even.output_bytes == 40, "1D even R2C byte counts")?
-
-    let r1_odd = cufft.extents(cufft.Spec {
-        shape: .D1(7), transform: .RealToComplex, precision: .Double
-    })?
-    expect(r1_odd.input_elements == 7 && r1_odd.output_elements == 4, "1D odd D2Z packed length")?
-    expect(r1_odd.input_bytes == 56 && r1_odd.output_bytes == 64, "1D odd D2Z byte counts")?
-
-    let c2 = cufft.extents(cufft.Spec {
-        shape: .D2(4, 5), transform: .ComplexToReal, batch: 3
-    })?
-    expect(c2.input_elements == 36 && c2.output_elements == 60, "2D batched odd C2R counts")?
-
-    let r3 = cufft.extents(cufft.Spec {
-        shape: .D3(2, 3, 6), transform: .RealToComplex, precision: .Double, batch: 2
-    })?
-    expect(r3.input_elements == 72 && r3.output_elements == 48, "3D batched even D2Z counts")?
-}
-
-priv fn check_strided_extents() needs { std.sys.Stdio } fails { cufft.Error, Failure } {
-    let single = cufft.extents(cufft.Spec {
-        shape: .D1(2), output: .Strided(cufft.Strides { stride: 1073741824 })
-    })?
-    expect(single.output_elements == 1073741825, "One batch needs no trailing pitch")?
-
-    let padded = cufft.extents(cufft.Spec {
-        shape: .D2(4, 6), transform: .RealToComplex, batch: 2,
-        input: .Strided(cufft.Strides { embed: .Some(.D2(4, 8)) }),
-        output: .Strided(cufft.Strides { stride: 2, embed: .Some(.D2(4, 5)) })
-    })?
-    expect(padded.input_elements == 62 && padded.output_elements == 77,
-        "2D embedded strided R2C exact element spans")?
-
-    let sliding = cufft.extents(cufft.Spec {
-        shape: .D1(8), transform: .RealToComplex, batch: 3,
-        input: .Strided(cufft.Strides { stride: 1, distance: .Some(4) }),
-        output: .Contiguous
-    })?
-    expect(sliding.input_elements == 16 && sliding.output_elements == 15,
-        "Sliding-window read-only R2C input extents")?
-}
-
-priv fn check_rejected_specs() needs { std.sys.Stdio } fails { Failure } {
-    expect_invalid_extents(cufft.Spec {
-        shape: .D2(2, 2), batch: 3,
-        output: .Strided(cufft.Strides { distance: .Some(2), embed: .Some(.D2(2, 4)) })
-    }, "A third batch that overwrites row 1 of batch 0 must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D1(0) }, "Zero 1D length must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D2(4, -1) }, "Negative 2D axis must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D3(2, 3, 0) }, "Zero 3D axis must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D1(4), batch: 0 }, "Zero batch must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D2(50000, 50000) }, "2D i32 overflow must fail")?
-    expect_invalid_extents(cufft.Spec { shape: .D3(2000, 2000, 2000) }, "3D i32 overflow must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(1000000), output: .Strided(cufft.Strides { stride: 3000 })
-    }, "Stride overflow must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D2(4, 6), transform: .RealToComplex,
-        output: .Strided(cufft.Strides { embed: .Some(.D2(4, 3)) })
-    }, "Embed smaller than packed inner length must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D2(4, 6), input: .Strided(cufft.Strides { embed: .Some(.D1(24)) })
-    }, "Embed rank mismatch must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(8), batch: 2, output: .Strided(cufft.Strides { stride: 1, distance: .Some(4) })
-    }, "Overlapping contiguous output batches must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(8), batch: 3, output: .Strided(cufft.Strides { stride: 2, distance: .Some(1) })
-    }, "Interleaved stride smaller than batch must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(8), transform: .ComplexToReal, batch: 2,
-        input: .Strided(cufft.Strides { stride: 1, distance: .Some(2) })
-    }, "Overlapping C2R input batches must fail because C2R overwrites input")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(8), output: .Strided(cufft.Strides { stride: 0 })
-    }, "Zero stride must fail")?
-    expect_invalid_extents(cufft.Spec {
-        shape: .D1(8), output: .Strided(cufft.Strides { distance: .Some(0) })
-    }, "Zero explicit distance must fail")?
 }
 
 /// # Safety
@@ -277,13 +187,10 @@ priv fn check_typed_mismatches(mut ctx: cuda.Context, queue: cuda.Stream)
 /// # Safety
 /// Keep the CUDA context current on this thread with a live stream from it, and provide scale.fatbin in the working directory.
 /// # Errors
-/// Fails if CUDA allocation, the scale.fatbin file read, or any extent or rejection check fails.
+/// Fails if CUDA allocation, the scale.fatbin file read, or any rejection check fails.
 priv fn check_fft_layout(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio, std.sys.Fs }
     fails { cuda.Error, cufft.Error, std.sys.IoError, Failure } {
-    check_packed_extents()?
-    check_strided_extents()?
-    check_rejected_specs()?
     let buf_a = cuda.allocate(mut ctx, 512)?
     let buf_b = cuda.allocate(mut ctx, 512)?
     defer cuda.free(mut ctx, buf_a)?

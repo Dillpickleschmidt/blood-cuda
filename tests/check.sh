@@ -6,7 +6,9 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
 blood lint
-blood test
+# A seed range skips ordinary tests. The first run includes seeds 0 through 7.
+blood test --engine vm
+blood test --engine vm --seeds 8:248
 sh tests/reject.sh
 
 blood build parity.main -o "$dir/parity"
