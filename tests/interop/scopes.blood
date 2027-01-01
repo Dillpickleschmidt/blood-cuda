@@ -1,12 +1,18 @@
 /// Check element bounds, FFT precision, and resource cleanup on every scope exit.
 namespace interop
 
+/// # Safety
+/// Keep the CUDA context current and the stream open until both transforms finish.
+/// # Errors
+/// Stop if a CUDA call fails or a view violates its bounds, precision, or lifetime.
 priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cufft.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, cufft.Error, Failure } {
     let overflow = try cuda.allocate_typed<f64>(mut ctx, 1u64 << 61)
     expect(overflow is .Err(.Bounds), "An element count must not wrap the allocation size")?
     let data = cuda.allocate_typed<f32>(mut ctx, 8)?
     let raw = data.raw()
+    let alias = cuda.slice(raw, 0, cuda.size(raw))?
+    expect((try cuda.free(mut ctx, alias)) is .Err(.InvalidBuffer), "Only the owner may free the allocation")?
     let part = data.slice(2, 4)?
     expect(part.len() == 4 && cuda.size(part.raw()) == 16, "A typed slice counts elements")?
     expect((try data.slice(1, std.u64.MAX)) is .Err(.Bounds), "A slice must fit before conversion to bytes")?

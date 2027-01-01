@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "pkg/*",
+        "bench",
         "examples/parity",
         "tests/layout",
         "tests/nvrtc",

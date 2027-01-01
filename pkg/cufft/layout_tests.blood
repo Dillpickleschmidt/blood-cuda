@@ -1,0 +1,143 @@
+/// Check real transform sizes and batch overlap against explicit element addresses.
+namespace cufft
+
+test "a real transform stores only the distinct bins on its last axis" (seed: u64, mut t: std.Tape) {
+    let n = 1 + t.pick(32)
+    let x = 1 + t.pick(8)
+    let y = 1 + t.pick(8)
+    let batch = 1 + t.pick(8)
+    let (shape, rows) = match t.pick(3) {
+        0 => (Shape.D1(n.to_i32()), 1u64),
+        1 => (Shape.D2(x.to_i32(), n.to_i32()), x),
+        _ => (Shape.D3(x.to_i32(), y.to_i32(), n.to_i32()), x * y)
+    }
+    let (precision, width) = if t.pick(2) == 0 { (Precision.Single, 4u64) } else { (Precision.Double, 8u64) }
+    let samples = batch * rows * n
+    let bins = batch * rows * (1 + n / 2)
+    let real_bytes = samples * width
+    let complex_bytes = bins * 2 * width
+    let forward = extents(Spec { shape, batch: batch.to_i32(), precision, transform: .RealToComplex })?
+    let inverse = extents(Spec { shape, batch: batch.to_i32(), precision, transform: .ComplexToReal })?
+    std.test.assert_eq("The spectrum includes DC and the last independent bin", forward, Extents {
+        input_elements: samples, output_elements: bins, input_bytes: real_bytes, output_bytes: complex_bytes
+    })
+    std.test.assert_eq("An inverse transform needs all original samples in its output", inverse, Extents {
+        input_elements: bins, output_elements: samples, input_bytes: complex_bytes, output_bytes: real_bytes
+    })
+}
+
+test "strided batches may use padding but cannot write the same element twice" (seed: u64, mut t: std.Tape) {
+    let planes = 1 + t.pick(4)
+    let rows = 1 + t.pick(4)
+    let cols = 1 + t.pick(5)
+    let height = rows + t.pick(4)
+    let width = cols + t.pick(5)
+    let stride = 1 + t.pick(5)
+    let distance = 1 + t.pick(48)
+    let batch = 2 + t.pick(6)
+    let shape = Shape.D3(planes.to_i32(), rows.to_i32(), cols.to_i32())
+    let embed = Shape.D3(planes.to_i32(), height.to_i32(), width.to_i32())
+    let output = Layout.Strided(Strides {
+        stride: stride.to_i32(), distance: .Some(distance.to_i32()), embed: .Some(embed)
+    })
+    let seen = Vec.filled(batch * distance + planes * height * width * stride, false)
+    let duplicate = false
+    let extent = 0u64
+    for b in 0u64..batch {
+        for r in 0u64..(planes * rows) {
+            let start = b * distance + (r / rows * height + r % rows) * width * stride
+            for col in 0u64..cols {
+                let index = start + col * stride
+                duplicate = duplicate || seen[index]
+                seen[index] = true
+                extent = std.num.max(extent, index + 1)
+            }
+        }
+    }
+    let spec = Spec { shape, output, batch: batch.to_i32() }
+    if duplicate {
+        std.test.assert_eq("Two batches write the same address", (try extents(spec)) is .Err(.InvalidLayout), true)
+    } else {
+        let size = extents(spec)?
+        std.test.assert_eq("The last written address determines the buffer size", size.output_elements, extent)
+    }
+}
+
+test "a single batch needs no trailing stride" {
+    let size = extents(Spec { shape: .D1(2), output: .Strided(Strides { stride: 1073741824 }) })?
+    std.test.assert_eq("The buffer ends at the second element", size.output_elements, 1073741825u64)
+}
+
+test "default batch spacing includes row padding up to the last occupied element" {
+    let size = extents(Spec {
+        shape: .D2(4, 6), transform: .RealToComplex, batch: 2,
+        input: .Strided(Strides { embed: .Some(.D2(4, 8)) }),
+        output: .Strided(Strides { stride: 2, embed: .Some(.D2(4, 5)) })
+    })?
+    std.test.assert_eq("The last input row has six samples", size.input_elements, 62u64)
+    std.test.assert_eq("The last output row has four bins at stride two", size.output_elements, 77u64)
+}
+
+test "overlapping input batches require a transform that preserves its input" {
+    let sliding = Layout.Strided(Strides { distance: .Some(4) })
+    let read = extents(Spec { shape: .D1(8), transform: .RealToComplex, batch: 3, input: sliding })?
+    let inverse = try extents(Spec { shape: .D1(8), transform: .ComplexToReal, batch: 3, input: sliding })
+    let write = try extents(Spec { shape: .D1(8), batch: 2, output: sliding })
+    std.test.assert_eq("Adjacent windows share four real samples", read.input_elements, 16u64)
+    std.test.assert_eq("Each output has five distinct bins", read.output_elements, 15u64)
+    std.test.assert_eq("cuFFT overwrites inverse inputs", inverse is .Err(.InvalidLayout), true)
+    std.test.assert_eq("Only input windows may share elements", write is .Err(.InvalidLayout), true)
+}
+
+test "overlap can start after the second batch" {
+    for example in [
+        (Shape.D2(2, 2), Layout.Strided(Strides { distance: .Some(2), embed: .Some(.D2(2, 4)) }), 8u64),
+        (Shape.D1(8), Layout.Strided(Strides { stride: 2, distance: .Some(1) }), 16u64)
+    ] {
+        let (shape, output, elements) = example
+        let pair = extents(Spec { shape, output, batch: 2 })?
+        std.test.assert_eq("The first two batches fill separate elements", pair.output_elements, elements)
+        let spec = Spec { shape, output, batch: 3 }
+        std.test.assert_eq("The third batch must not overwrite the first",
+            (try extents(spec)) is .Err(.InvalidLayout), true)
+    }
+}
+
+test "empty dimensions and zero batch or stride are invalid" {
+    for spec in [
+        Spec { shape: .D1(0) },
+        Spec { shape: .D2(4, -1) },
+        Spec { shape: .D3(2, 3, 0) },
+        Spec { shape: .D1(4), batch: 0 },
+        Spec { shape: .D1(8), output: .Strided(Strides { stride: 0 }) },
+        Spec { shape: .D1(8), output: .Strided(Strides { distance: .Some(0) }) }
+    ] {
+        std.test.assert_eq("All dimensions, counts, and strides must be positive",
+            (try extents(spec)) is .Err(.InvalidLayout), true)
+    }
+}
+
+test "a plan cannot address more than the 32-bit element limit" {
+    for spec in [
+        Spec { shape: .D1(1073741824), batch: 2 },
+        Spec { shape: .D2(50000, 50000) },
+        Spec { shape: .D3(2000, 2000, 2000) },
+        Spec { shape: .D1(1000000), output: .Strided(Strides { stride: 3000 }) }
+    ] {
+        std.test.assert_eq("The element count must fit in a signed 32-bit integer",
+            (try extents(spec)) is .Err(.InvalidLayout), true)
+    }
+}
+
+test "embedded dimensions must fit each logical axis" {
+    for spec in [
+        Spec { shape: .D2(4, 6), input: .Strided(Strides { embed: .Some(.D2(3, 8)) }) },
+        Spec { shape: .D2(4, 6), transform: .RealToComplex,
+            output: .Strided(Strides { embed: .Some(.D2(4, 3)) }) },
+        Spec { shape: .D3(2, 3, 4), output: .Strided(Strides { embed: .Some(.D3(2, 4, 3)) }) },
+        Spec { shape: .D2(4, 6), input: .Strided(Strides { embed: .Some(.D1(24)) }) }
+    ] {
+        std.test.assert_eq("The physical layout must contain the transform on every axis",
+            (try extents(spec)) is .Err(.InvalidLayout), true)
+    }
+}

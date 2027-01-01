@@ -1,48 +1,75 @@
-/// Check buffer bounds, PTX termination, launch dimensions, and query status.
+/// Check transfer limits, slice aliases, PTX input, kernel launches, and completion status.
 namespace cuda
 
-test "byte bounds include the final element without wrapping" {
-    bounds(12, 4, 2, 4)?
-    bounds(12, 12, 0, 1)?
-    assert (try bounds(12, 13, 0, 1)) is .Err(.Bounds)
-    assert (try bounds(12, 5, 2, 4)) is .Err(.Bounds)
-    assert (try bounds(12, 0, 1u64 << 62, 4)) is .Err(.Bounds)
+test "a typed transfer cannot wrap its byte count" {
+    std.test.assert_eq("The byte count would wrap to zero",
+        (try bounds(12, 0, 1u64 << 62, 4)) is .Err(.Bounds), true)
 }
 
-test "PTX has exactly one trailing NUL" {
+test "a transfer fits only if the buffer has room for every byte" (seed: u64, mut t: std.Tape) {
+    let width = 1u64 << t.pick(4)
+    let offset = t.pick(64)
+    let count = t.pick(64)
+    let limit = offset + count * width
+    bounds(limit, offset, count, width)?
+    if limit > 0 {
+        std.test.assert_eq("The last byte lies outside the allocation",
+            (try bounds(limit - 1, offset, count, width)) is .Err(.Bounds), true)
+    }
+}
+
+test "PTX needs code followed by a single NUL" {
     validate_ptx([65, 0])?
-    assert (try validate_ptx([])) is .Err(.BadPtx)
-    assert (try validate_ptx([0])) is .Err(.BadPtx)
-    assert (try validate_ptx([65])) is .Err(.BadPtx)
-    assert (try validate_ptx([65, 66])) is .Err(.BadPtx)
-    assert (try validate_ptx([65, 0, 0])) is .Err(.BadPtx)
-    assert (try validate_ptx([65, 0, 66, 0])) is .Err(.BadPtx)
+    let malformed: Vec<Vec<u8>> = [[], [0], [65], [65, 66], [65, 0, 0], [65, 0, 66, 0]]
+    for code in malformed {
+        std.test.assert_eq("The driver reads PTX up to the first NUL",
+            (try validate_ptx(code)) is .Err(.BadPtx), true)
+    }
 }
 
-test "grid and block limits" {
+test "a launch must fit each axis and the thread limit for the whole block" {
     validate(Launch { grid_x: 1, block_x: 32, block_y: 32 })?
-    assert (try validate(Launch { grid_x: 0, block_x: 1 })) is .Err(.BadLaunch)
-    assert (try validate(Launch { grid_x: 1, grid_y: 65536, block_x: 1 })) is .Err(.BadLaunch)
-    assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 33 })) is .Err(.BadLaunch)
-    assert (try validate(Launch { grid_x: 1, block_x: 1, block_z: 65 })) is .Err(.BadLaunch)
-    // The 1024-thread limit applies to the whole block across all three dimensions.
-    assert (try validate(Launch { grid_x: 1, block_x: 32, block_y: 32, block_z: 2 })) is .Err(.BadLaunch)
+    for launch in [
+        Launch { grid_x: 0, block_x: 1 },
+        Launch { grid_x: 2147483648, block_x: 1 },
+        Launch { grid_x: 1, grid_y: 65536, block_x: 1 },
+        Launch { grid_x: 1, grid_z: 65536, block_x: 1 },
+        Launch { grid_x: 1, block_x: 0 },
+        Launch { grid_x: 1, block_x: 1, block_y: 0 },
+        Launch { grid_x: 1, block_x: 32, block_y: 33 },
+        Launch { grid_x: 1, block_x: 1, block_z: 65 },
+        Launch { grid_x: 1, block_x: 32, block_y: 32, block_z: 2 }
+    ] {
+        std.test.assert_eq("CUDA enforces both per-axis and total thread limits",
+            (try validate(launch)) is .Err(.BadLaunch), true)
+    }
 }
 
-test "nested slices respect the parent range" {
+test "a nested slice shares only the selected bytes of its parent" (seed: u64, mut t: std.Tape) {
     let root = Buffer { key: 1, capacity: 32 }
-    let part = slice(root, 8, 16)?
-    let inner = slice(part, 4, 12)?
-    assert inner.start == 12 && size(inner) == 12 && inner.borrowed
-    assert (try slice(part, 4, 13)) is .Err(.Bounds)
-    assert size(slice(part, 16, 0)?) == 0
+    let start = t.pick(33)
+    let length = t.pick(33 - start)
+    let parent = slice(root, start, length)?
+    let offset = t.pick(length + 1)
+    let count = t.pick(length - offset + 1)
+    let child = slice(parent, offset, count)?
+    std.test.assert_eq("An empty slice shares no bytes with its parent", overlaps(child, parent), count != 0)
+    std.test.assert_eq("Swapping the views preserves the overlap", overlaps(parent, child), count != 0)
+    std.test.assert_eq("A child has the requested size", size(child), count)
+    let other = Buffer { key: 2, capacity: 32 }
+    std.test.assert_eq("The same offsets in a different allocation share no bytes", overlaps(child, other), false)
+    for i in 0u64..size(root) {
+        let selected = start + offset <= i && i < start + offset + count
+        std.test.assert_eq("Byte $i must match the selected range", overlaps(child, slice(root, i, 1)?), selected)
+    }
+    let too_long = try slice(parent, offset, length - offset + 1)
+    std.test.assert_eq("A child cannot extend past its parent",
+        too_long is .Err(.Bounds), true)
 }
 
-test "Only a pending query reports incomplete work" {
-    // CUDA_SUCCESS permits the caller to reuse the buffer.
-    assert query_complete(0)?
-    // CUDA_ERROR_NOT_READY leaves the work pending.
-    assert !query_complete(600)?
-    // A failed launch must stop a polling loop.
-    assert (try query_complete(700)) is .Err(.Cuda(700))
+test "only a pending query reports incomplete work" {
+    std.test.assert_eq("CUDA_SUCCESS permits buffer reuse", query_complete(0)?, true)
+    std.test.assert_eq("CUDA_ERROR_NOT_READY keeps the buffer busy", query_complete(600)?, false)
+    std.test.assert_eq("CUDA_ERROR_ILLEGAL_ADDRESS must reach the caller",
+        (try query_complete(700)) is .Err(.Cuda(700)), true)
 }
