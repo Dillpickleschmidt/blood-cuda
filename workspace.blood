@@ -5,6 +5,7 @@ Workspace {
         "examples/parity",
         "tests/layout",
         "tests/nvrtc",
+        "tests/nvjitlink",
         "tests/pinned",
         "tests/interop",
         "tests/blas",

@@ -1,0 +1,174 @@
+/// Link named LTO IR inputs into a CUBIN or PTX image with nvJitLink.
+namespace nvjitlink
+
+pub extern service Library {
+    priv fn version(mut major: u32, mut minor: u32) -> i32 = "nvJitLinkVersion";
+    priv fn create(mut link: u64, count: u32, @ptr options: [u64]) -> i32 = "nvJitLinkCreate";
+    priv fn destroy(mut link: u64) -> i32 = "nvJitLinkDestroy";
+    priv fn add(link: u64, kind: i32, @ptr data: [u8], bytes: u64, name: std.ffi.CStr) -> i32 = "nvJitLinkAddData";
+    priv fn complete(link: u64) -> i32 = "nvJitLinkComplete";
+    priv fn cubin_size(link: u64, mut size: u64) -> i32 = "nvJitLinkGetLinkedCubinSize";
+    priv fn cubin(link: u64, @ptr mut data: [u8]) -> i32 = "nvJitLinkGetLinkedCubin";
+    priv fn ptx_size(link: u64, mut size: u64) -> i32 = "nvJitLinkGetLinkedPtxSize";
+    priv fn ptx(link: u64, @ptr mut data: [u8]) -> i32 = "nvJitLinkGetLinkedPtx";
+    priv fn error_size(link: u64, mut size: u64) -> i32 = "nvJitLinkGetErrorLogSize";
+    priv fn error_log(link: u64, @ptr mut data: [u8]) -> i32 = "nvJitLinkGetErrorLog";
+    priv fn info_size(link: u64, mut size: u64) -> i32 = "nvJitLinkGetInfoLogSize";
+    priv fn info_log(link: u64, @ptr mut data: [u8]) -> i32 = "nvJitLinkGetInfoLog";
+}
+
+priv const INPUT_LTOIR: i32 = 3
+
+@derive(Copy, Eq)
+pub struct Version { pub major: u32, pub minor: u32 }
+
+@derive(Eq)
+pub enum Error {
+    InvalidInput,
+    Link { status: i32, log: str },
+    InvalidImage
+}
+
+pub struct Input { pub name: str, pub ir: [u8] }
+
+@derive(Copy, Eq)
+pub enum Output { Cubin, Ptx }
+
+pub struct Image {
+    priv code: Vec<u8>
+    priv output: Output
+    pub log: str
+}
+
+pub fn Image.bytes(image: Image) -> [u8] { image.code.view_of() }
+
+pub fn Image.into_bytes(move image: Image) -> Vec<u8> { image.code }
+
+/// Load the linked image. The module belongs to the current context.
+/// # Safety
+/// Use only trusted device code.
+/// # Errors
+/// The driver can reject the image or the context.
+pub fn Image.load(image: Image, ctx: cuda.Context) -> cuda.Module
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    match image.output {
+        .Cubin => cuda.load_cubin(ctx, image.bytes())?,
+        .Ptx => cuda.load(ctx, image.bytes())?
+    }
+}
+
+/// Query the linked nvJitLink library version.
+/// # Errors
+/// Link holds the status code if nvJitLink rejects the query.
+pub fn version() -> Version needs { Library } fails { Error } {
+    let major = 0u32
+    let minor = 0u32
+    let status = Library.version(mut major, mut minor)
+    if status != 0 { fail .Link { status, log: "" } }
+    Version { major, minor }
+}
+
+@derive(Copy)
+priv enum Log { Error, Info }
+
+priv fn read_log(handle: u64, kind: Log) -> str needs { Library } {
+    if handle == 0 { return "" }
+    let size = 0u64
+    let status = match kind {
+        .Error => Library.error_size(handle, mut size),
+        .Info => Library.info_size(handle, mut size)
+    }
+    if status != 0 || size <= 1 { return "" }
+    let data = std.bytes.Bytes.zeroed(size)
+    let dst = data.slice_mut(0, size)
+    let result = match kind {
+        .Error => Library.error_log(handle, mut dst),
+        .Info => Library.info_log(handle, mut dst)
+    }
+    if result != 0 { return "" }
+    data.truncate(size - 1)
+    data.into_str_lossy()
+}
+
+priv fn check(handle: u64, status: i32) needs { Library } fails { Error } {
+    if status != 0 { fail .Link { status, log: read_log(handle, .Error) } }
+}
+
+priv fn destroy(handle: u64) needs { Library } fails { Error } {
+    if handle == 0 { return }
+    let slot = handle
+    check(0, Library.destroy(mut slot))?
+}
+
+priv fn cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => fail .InvalidInput }
+}
+
+priv fn managed_option(option: str) -> bool {
+    let end = std.text.find(option, "=") ?? option.len()
+    match option[0..end] {
+        "-arch" | "-ptx" | "-r" | "-lto" => true,
+        _ => false
+    }
+}
+
+priv fn arguments(target: cuda.ComputeCapability, output: Output, options: [str])
+    -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    if target.major == 0 || target.minor > 9 { fail .InvalidInput }
+    if options.len() > std.u32.MAX.to_u64() - 3 { fail .InvalidInput }
+    let args: Vec<u64> = Vec.with_capacity(options.len() + 3)
+    args.push(cstr("-arch=sm_${target.major}${target.minor}")?.as_ptr())
+    args.push(c"-lto".as_ptr())
+    if output is .Ptx { args.push(c"-ptx".as_ptr()) }
+    for option in options {
+        if managed_option(option) { fail .InvalidInput }
+        args.push(cstr(option)?.as_ptr())
+    }
+    args
+}
+
+priv fn image_bytes(handle: u64, output: Output) -> Vec<u8> needs { Library } fails { Error } {
+    let size = 0u64
+    let status = match output {
+        .Cubin => Library.cubin_size(handle, mut size),
+        .Ptx => Library.ptx_size(handle, mut size)
+    }
+    check(handle, status)?
+    if size == 0 { fail .InvalidImage }
+    let code = std.bytes.Bytes.zeroed(size)
+    let dst = code.slice_mut(0, size)
+    match output {
+        .Cubin => {
+            check(handle, Library.cubin(handle, mut dst))?
+            if (try cuda.validate_cubin(dst)) is .Err(_) { fail .InvalidImage }
+        },
+        .Ptx => check(handle, Library.ptx(handle, mut dst))?
+    }
+    code.into_vec()
+}
+
+/// Link borrowed LTO IR. The image owns the linked bytes and the information log.
+/// Do not pass -arch, -lto, -ptx, or -r in options. Pass other options as separate strings.
+/// For PTX, the driver can report unresolved device calls at load time.
+/// # Errors
+/// InvalidInput means empty input, an invalid target, or an invalid option or name.
+/// Link includes the nvJitLink status code and the available error log.
+/// InvalidImage means the linked output is empty or a CUBIN fails cuda.validate_cubin.
+pub fn link(target: cuda.ComputeCapability, inputs: [Input], output: Output = .Cubin,
+    options: [str] = []) -> Image needs { Library } fails { Error } {
+    if inputs.is_empty() { fail .InvalidInput }
+    provide { std.mem.Arena } {
+        let args = arguments(target, output, options)?
+        let handle = 0u64
+        let status = Library.create(mut handle, args.len().to_u32(), args)
+        defer destroy(handle)?
+        check(handle, status)?
+        for input in inputs {
+            if input.ir.is_empty() { fail .InvalidInput }
+            let name = cstr(input.name)?
+            check(handle, Library.add(handle, INPUT_LTOIR, input.ir, input.ir.len(), name))?
+        }
+        check(handle, Library.complete(handle))?
+        Image { code: image_bytes(handle, output)?, output, log: read_log(handle, .Info) }
+    }
+}

@@ -1,4 +1,4 @@
-/// Load PTX or fatbin modules, bind parameter layouts, and submit kernel launches.
+/// Load CUDA modules, configure kernels, bind parameter layouts, and submit launches.
 namespace cuda
 
 @derive(Copy)
@@ -37,6 +37,29 @@ pub fn load_fatbin(ctx: Context, code: [u8]) -> Module needs { Driver } fails { 
     load_module(ctx, code)?
 }
 
+priv const ET_EXEC: u16 = 2
+priv const EM_CUDA: u16 = 190
+
+/// Load a CUDA binary for the current device.
+/// # Safety
+/// Pass a complete, trusted CUBIN. The driver does not take a length.
+/// # Errors
+/// BadCubin means the input fails validate_cubin. The driver can reject an incompatible image.
+pub fn load_cubin(ctx: Context, code: [u8]) -> Module needs { Driver, std.Unsafe } fails { Error } {
+    validate_cubin(code)?
+    load_module(ctx, code)?
+}
+
+/// Check only the 64-byte little-endian ELF64 header of a CUDA executable.
+/// # Errors
+/// BadCubin means the input is too short or the header does not identify a CUDA executable.
+pub fn validate_cubin(code: [u8]) fails { Error } {
+    let elf64_le: [u8; 6] = [0x7f, 0x45, 0x4c, 0x46, 2, 1]
+    if code.len() < 64 || !std.bytes.starts_with(code, elf64_le) { fail .BadCubin }
+    if std.bytes.load_u16_le(code, 16) != ET_EXEC { fail .BadCubin }
+    if std.bytes.load_u16_le(code, 18) != EM_CUDA { fail .BadCubin }
+}
+
 /// Check the nvcc version 1 header and payload length. Only use trusted images.
 pub fn validate_fatbin(code: [u8]) fails { Error } {
     if code.len() <= 16 { fail .BadFatbin }
@@ -56,6 +79,20 @@ pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs 
     let handle: u64 = 0
     check(Driver.lookup(resolve(ctx, ctx.api.module_get_function)?, mut handle, module.handle, name))?
     Kernel { owner: ctx.owner, handle }
+}
+
+priv const MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8
+
+/// Set the dynamic shared memory limit before launch or graph capture.
+/// # Errors
+/// WrongContext means the current context does not own the kernel.
+/// The device must support the requested size plus static storage.
+pub fn set_max_dynamic_shared_bytes(ctx: Context, entry: Kernel, bytes: u32)
+    needs { Driver } fails { Error } {
+    if ctx.owner != entry.owner { fail .WrongContext }
+    if bytes > std.i32.MAX.to_u32() { fail .BadLaunch }
+    let fp = resolve(ctx, ctx.api.set_attribute)?
+    check(Driver.set_attribute(fp, entry.handle, MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes.to_i32()))?
 }
 
 /// Replace a complete u64 global, including incantation.ptx's params[7].

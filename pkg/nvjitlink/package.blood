@@ -1,0 +1,14 @@
+Package {
+    name: "nvjitlink"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "nvJitLinkVersion", "nvJitLinkCreate", "nvJitLinkDestroy", "nvJitLinkAddData", "nvJitLinkComplete",
+            "nvJitLinkGetLinkedCubinSize", "nvJitLinkGetLinkedCubin", "nvJitLinkGetLinkedPtxSize", "nvJitLinkGetLinkedPtx",
+            "nvJitLinkGetErrorLogSize", "nvJitLinkGetErrorLog", "nvJitLinkGetInfoLogSize", "nvJitLinkGetInfoLog"
+        ]
+        linux: Link { libs: ["nvJitLink"] }
+    }
+}

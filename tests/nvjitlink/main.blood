@@ -1,0 +1,116 @@
+/// Check linker diagnostics, context ownership, and execution of both linked image formats.
+namespace jit
+
+@derive(Copy)
+priv enum Failure { Input, Diagnostics, Context, Image, Result }
+
+priv fn reject_bad_links(target: cuda.ComputeCapability, kernel: [u8])
+    needs { nvjitlink.Library } fails { Failure } {
+    let inputs = [nvjitlink.Input { name: "caller", ir: kernel }]
+    reject_output_options(target, inputs)?
+    let invalid = try nvjitlink.link(target, inputs, .Cubin, ["-bad-option"])
+    let .Err(.Link { log, .. }) = move invalid else { fail .Diagnostics }
+    if !log.contains("bad-option") { fail .Diagnostics }
+    let missing = try nvjitlink.link(target, inputs)
+    let .Err(.Link { log: unresolved, .. }) = move missing else { fail .Diagnostics }
+    if !unresolved.contains("transform") { fail .Diagnostics }
+    let bad = [nvjitlink.Input { name: "test\0name", ir: kernel }]
+    if !((try nvjitlink.link(target, bad)) is .Err(.InvalidInput)) { fail .Input }
+}
+
+priv fn reject_output_options(target: cuda.ComputeCapability, inputs: [nvjitlink.Input])
+    needs { nvjitlink.Library } fails { Failure } {
+    for opts in [["-r"], ["-r=true"], ["-ptx"], ["-ptx=true"], ["-arch=sm_80"], ["-lto=false"]] {
+        let result = try nvjitlink.link(target, inputs, .Cubin, opts)
+        if !(result is .Err(.InvalidInput)) { fail .Input }
+    }
+}
+
+priv fn check_unresolved_ptx(ctx: cuda.Context, target: cuda.ComputeCapability, kernel: [u8])
+    needs { nvjitlink.Library, cuda.Driver, std.Unsafe } fails { Failure, nvjitlink.Error } {
+    let inputs = [nvjitlink.Input { name: "caller", ir: kernel }]
+    let ptx = try nvjitlink.link(target, inputs, .Ptx)
+    match move ptx {
+        .Ok(image) => {
+            if !((try image.load(ctx)) is .Err(.Cuda(_))) { fail .Diagnostics }
+        },
+        .Err(.Link { log, .. }) => {
+            if !log.contains("transform") { fail .Diagnostics }
+        },
+        .Err(err) => fail err
+    }
+}
+
+priv fn check_ownership(ctx: cuda.Context, entry: cuda.Kernel, image: nvjitlink.Image)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Failure } {
+    let oversized = try cuda.set_max_dynamic_shared_bytes(ctx, entry, std.u32.MAX)
+    if !(oversized is .Err(.BadLaunch)) { fail .Input }
+    cuda.with_context(0) { other =>
+        let wrong = try cuda.set_max_dynamic_shared_bytes(other, entry, 8)
+        if !(wrong is .Err(.WrongContext)) { fail .Context }
+        let inactive = try image.load(ctx)
+        if !(inactive is .Err(.WrongContext)) { fail .Context }
+    }?
+}
+
+priv fn run(mut ctx: cuda.Context, image: nvjitlink.Image)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Failure } {
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"apply")?
+    check_ownership(ctx, entry, image)?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, 8)?
+    let output = cuda.allocate_typed<f32>(mut ctx, 2)?
+    defer cuda.free(mut ctx, output.raw())?
+    let shape = cuda.Launch { grid_x: 1, block_x: 2, shared_bytes: 8 }
+    cuda.dispatch(ctx, entry, shape, [.Device(output.raw())])?
+    let values: [f32; 2] = [0.0; 2]
+    output.download_f32(ctx, mut values)?
+    if values[0] != 5.0 || values[1] != 2.0 { fail .Result }
+}
+
+priv fn check_images(mut ctx: cuda.Context, target: cuda.ComputeCapability)
+    needs { cuda.Driver, nvrtc.Library, nvjitlink.Library, std.Unsafe }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let kernel = nvrtc.compile_lto("""
+        extern "C" __device__ float transform(unsigned);
+        extern "C" __global__ void apply(float* out) {
+            extern __shared__ float data[];
+            unsigned i = threadIdx.x;
+            data[i] = transform(i);
+            __syncthreads();
+            out[i] = data[1-i];
+        }
+        """, "caller.cu", options)?
+    reject_bad_links(target, kernel.ir)?
+    check_unresolved_ptx(ctx, target, kernel.ir)?
+    let function = nvrtc.compile_lto("""
+        extern "C" __device__ float transform(unsigned i) { return 3*i + 2; }
+        """, "transform.cu", options)?
+    let inputs = [
+        nvjitlink.Input { name: "caller", ir: kernel.ir },
+        nvjitlink.Input { name: "transform", ir: function.ir }
+    ]
+    for format in [nvjitlink.Output.Cubin, nvjitlink.Output.Ptx] {
+        let image = nvjitlink.link(target, inputs, format)?
+        if format is .Ptx {
+            let wrong = try cuda.load_cubin(ctx, image.bytes())
+            if !(wrong is .Err(.BadCubin)) { fail .Image }
+        }
+        run(mut ctx, image)?
+    }
+}
+
+/// # Errors
+/// The compiler, linker, driver, or a result check failed.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    // SAFETY: Both threads reach the barrier and write distinct elements of the two-value output.
+    provide { std.Unsafe } {
+        provide { cuda.Driver, nvrtc.Library, nvjitlink.Library } {
+            let target = cuda.device_info(0)?.compute_capability
+            cuda.with_context(0) { mut ctx => check_images(mut ctx, target)? }?
+        }
+    }
+    std.sys.Stdio.eprintln("GPU nvJitLink checks passed")
+}

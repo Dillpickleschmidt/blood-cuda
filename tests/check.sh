@@ -19,6 +19,6 @@ blood build layout.main -o "$dir/layout"
 "$dir/layout"
 
 sh tests/pinned/run.sh
-for suite in interop blas solver joint rtc; do
+for suite in interop blas solver joint rtc jit; do
     sh tests/toolkit.sh "$suite"
 done

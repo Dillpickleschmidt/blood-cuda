@@ -60,6 +60,7 @@ pub extern service Driver {
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;
     @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;
+    @indirect priv fn set_attribute(fp: u64, kernel: u64, attribute: i32, value: i32) -> i32;
     @indirect priv fn max_active_blocks(fp: u64, mut blocks: i32, kernel: u64, block_size: i32, shared_bytes: u64) -> i32;
     @indirect priv fn lookup(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32;
     @indirect priv fn global_data(fp: u64, mut ptr: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32;
@@ -69,7 +70,7 @@ pub extern service Driver {
 
 @derive(Copy, Eq)
 pub enum Error {
-    NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadFatbin,
+    NoDriver, MissingSymbol, Cuda(i32), WrongContext, InvalidBuffer, Bounds, BadPtx, BadFatbin, BadCubin,
     BadLaunch, BadGlobal, HostAllocation, BadCallback, RegistrationPending(i32), InvalidStream
 }
 
@@ -117,6 +118,7 @@ priv struct Functions {
     priv event_synchronize: u64
     priv param_count: u64
     priv param_info: u64
+    priv set_attribute: u64
     priv max_active_blocks: u64
     priv launch_kernel: u64
     priv mem_alloc_v2: u64
@@ -161,6 +163,7 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         event_synchronize: Driver.symbol(lib, c"cuEventSynchronize"),
         param_count: Driver.symbol(lib, c"cuFuncGetParamCount"),
         param_info: Driver.symbol(lib, c"cuFuncGetParamInfo"),
+        set_attribute: Driver.symbol(lib, c"cuFuncSetAttribute"),
         max_active_blocks: Driver.symbol(lib, c"cuOccupancyMaxActiveBlocksPerMultiprocessor"),
         launch_kernel: Driver.symbol(lib, c"cuLaunchKernel"),
         mem_alloc_v2: Driver.symbol(lib, c"cuMemAlloc_v2"),
