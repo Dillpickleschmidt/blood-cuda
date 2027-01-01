@@ -1,0 +1,19 @@
+Package {
+    name: "nvrtc"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "nvrtcVersion",
+            "nvrtcGetErrorString",
+            "nvrtcCreateProgram",
+            "nvrtcDestroyProgram",
+            "nvrtcCompileProgram",
+            "nvrtcGetPTXSize",
+            "nvrtcGetPTX",
+            "nvrtcGetProgramLogSize",
+            "nvrtcGetProgramLog"
+        ]
+        linux: Link { libs: ["nvrtc"] }
+    }
+}

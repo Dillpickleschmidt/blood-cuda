@@ -14,6 +14,9 @@ deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
 
 ## Open device 0
 
+Use `cuda.device_count()` and `cuda.device_info(ordinal)` to check the
+[available devices and launch limits](../pkg/cuda/device.blood) before you open a context.
+
 This entry point uploads four floats and releases the context on return,
 including when an operation fails. Replace `myapp` with your app's namespace.
 
@@ -81,6 +84,26 @@ Keep allocations alive until `cuda.sync(ctx)?` completes. Raw addresses from
 `cuda.address` become invalid when the allocation is freed. For work on
 other streams, see [stream ordering](streams.md).
 
+### Compile CUDA C++ with NVRTC
+
+Add [pkg/nvrtc](../pkg/nvrtc) to the workspace and give it the same FFI permission as `cuda`.
+Add the CUDA Toolkit's `lib64` directory to `LIBRARY_PATH` and `LD_LIBRARY_PATH`.
+Provide `nvrtc.Library` with `cuda.Driver`.
+
+```blood
+let source = """
+    extern "C" __global__ void double_values(float *out) {
+        out[threadIdx.x] *= 2.0f;
+    }
+    """
+let compiled = nvrtc.compile(source, "double.cu")?
+let module = cuda.load(ctx, compiled.ptx())?
+let twice = cuda.kernel(ctx, module, c"double_values")?
+```
+
+The [NVRTC test](../tests/nvrtc/main.blood) selects the GPU architecture and supplies a header in memory.
+Read warnings from `compiled.log`. On failure, `nvrtc.Error.Compile` includes the status and compiler log.
+
 ## Launch a kernel in Blood
 
 For the [parity example](../examples/parity/main.blood)'s `double_values` entry, you can replace the manual argument
@@ -94,6 +117,9 @@ cuda.dispatch(ctx, twice, shape, [.Device(buffer)])?
 
 Keep `ptr` for the second kernel's `cuda.write_global` call and synchronize
 before reading the result.
+
+Use `cuda.max_active_blocks_per_multiprocessor(ctx, entry, block_size, dynamic_shared_bytes)`
+to check how many blocks can run together on one multiprocessor.
 
 ### Check a kernel layout
 
@@ -122,6 +148,7 @@ Run `blood run layout.main` on a GPU with both driver functions to
 
 Catch `cuda.Error.NoDriver` if your app can fall back to the CPU when
 the library is missing. `cuda.Error.Cuda(status)` carries the numeric
-driver status. A synchronization call can report a failure from earlier
+driver status. `cuda.describe_status(status)` gives the driver message when available.
+A synchronization call can report a failure from earlier
 work. See the [parity entry point](../examples/parity/main.blood) for
 an example that maps errors to process exit codes.

@@ -1,0 +1,85 @@
+/// Verify NVRTC input checks, diagnostics, options, and execution of a compiled kernel.
+namespace rtc
+
+@derive(Copy)
+priv enum Failure { Diagnostics, Source, Result }
+
+priv fn check_inputs() needs { nvrtc.Library } fails { Failure } {
+    if !((try nvrtc.compile("int x;\0int y;")) is .Err(.InvalidInput)) { fail .Source }
+    if !((try nvrtc.compile("", "a\0.cu")) is .Err(.InvalidInput)) { fail .Source }
+    if !((try nvrtc.compile("", "", ["-DVALUE=1\0"])) is .Err(.InvalidInput)) { fail .Source }
+    let bad = nvrtc.Header { name: "inc.h", source: "a\0" }
+    let bad_name = nvrtc.Header { name: "inc\0.h", source: "" }
+    if !((try nvrtc.compile("", "", [], [bad])) is .Err(.InvalidInput)) { fail .Source }
+    if !((try nvrtc.compile("", "", [], [bad_name])) is .Err(.InvalidInput)) { fail .Source }
+}
+
+priv fn check_diagnostics() needs { nvrtc.Library } fails { nvrtc.Error, Failure } {
+    let version = nvrtc.version()?
+    if version.major <= 0 || version.minor < 0 { fail .Diagnostics }
+    let broken = try nvrtc.compile("__global__ void broken() { missing(); }", "broken.cu")
+    let .Err(.Compile { status, log }) = move broken else { fail .Diagnostics }
+    if nvrtc.error_string(status) != "NVRTC_ERROR_COMPILATION" { fail .Diagnostics }
+    if !std.text.contains(log, "missing") || !std.text.contains(log, "broken.cu") { fail .Diagnostics }
+}
+
+priv fn check_options() needs { nvrtc.Library } fails { nvrtc.Error, Failure } {
+    let plain = nvrtc.compile("__global__ void k() {}")?
+    if plain.ptx().is_empty() { fail .Source }
+    let invalid = try nvrtc.compile("", "", ["--no-such-option"])
+    if !(invalid is .Err(.Compile { status: 5, .. })) { fail .Diagnostics }
+    let lto = try nvrtc.compile("__global__ void k() {}", "", ["-dlto"])
+    if !(lto is .Err(.InvalidPtx { .. })) { fail .Diagnostics }
+}
+
+priv fn build_kernel(ctx: cuda.Context) -> cuda.Kernel
+    needs { cuda.Driver, nvrtc.Library } fails { cuda.Error, nvrtc.Error, Failure } {
+    let source = """
+        #include "value.h"
+        #warning advisory_marker
+        extern "C" __global__ void scale(float *out) {
+            unsigned int i = threadIdx.x;
+            out[i] = factor(i) + BIAS;
+        }
+        """
+    let header = nvrtc.Header { name: "value.h", source: "__device__ float factor(int i) { return 2.5f * i; }" }
+    let capability = cuda.device_info(0)?.compute_capability
+    let major = capability.major
+    let minor = capability.minor
+    let options = ["-DBIAS=3", "--gpu-architecture=compute_$major$minor"]
+    let compiled = nvrtc.compile(source, "scale.cu", options, [header])?
+    if !std.text.contains(compiled.log, "advisory_marker") { fail .Diagnostics }
+    let len = compiled.ptx().len()
+    if len < 2 || compiled.ptx()[len - 1] != 0 { fail .Source }
+    let code = compiled.into_ptx()
+    let module = cuda.load(ctx, code)?
+    cuda.kernel(ctx, module, c"scale")?
+}
+
+priv fn run(mut ctx: cuda.Context) needs { cuda.Driver, nvrtc.Library }
+    fails { cuda.Error, nvrtc.Error, Failure } {
+    let entry = build_kernel(ctx)?
+    let output = cuda.allocate_typed<f32>(mut ctx, 64)?
+    defer cuda.free(mut ctx, output.raw())?
+    cuda.dispatch(ctx, entry, cuda.Launch { grid_x: 1, block_x: 64 }, [.Device(output.raw())])?
+    let values: [f32; 64] = [0.0; 64]
+    output.download_f32(ctx, mut values)?
+    for i in 0u64..values.len() {
+        if values[i] != 2.5f32 * i.to_f32() + 3.0f32 { fail .Result }
+    }
+}
+
+/// # Errors
+/// A compiler, driver, or result check failed.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, nvrtc.Error, Failure } {
+    // SAFETY: Each thread writes one output element. The download completes before release.
+    provide { std.Unsafe } {
+        provide { nvrtc.Library, cuda.Driver } {
+            check_inputs()?
+            check_diagnostics()?
+            check_options()?
+            cuda.with_context(0) { mut ctx => run(mut ctx)? }?
+        }
+    }
+    std.sys.Stdio.eprintln("GPU NVRTC checks passed")
+}

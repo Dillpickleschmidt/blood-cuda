@@ -1,7 +1,7 @@
 # blood-cuda
 
 Run PTX and nvcc fatbin kernels from [Blood](https://github.com/anomalyco/blood) on Linux x86-64.
-The core package loads the NVIDIA driver at runtime. Only the optional math packages require their NVIDIA libraries.
+The core package loads the NVIDIA driver at runtime. The optional NVRTC and math packages link to their CUDA Toolkit libraries.
 
 ## Build the example
 
@@ -28,6 +28,7 @@ Exit code `77` means the process cannot load `libcuda.so.1`. For exit code `1`, 
 ## Use CUDA in your project
 
 - [Add the package, allocate buffers, and launch a kernel](docs/usage.md).
+- [Compile CUDA C++ at runtime with NVRTC](docs/usage.md#compile-cuda-c-with-nvrtc).
 - [Coordinate streams, replay CUDA graphs, and release memory safely](docs/streams.md).
 - [Use pinned memory, native code, cuFFT, cuBLAS, and cuSOLVER](docs/interop.md).
 - [Run a generated projection](docs/projections.md) with `incantation.ptx`.

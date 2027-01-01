@@ -328,20 +328,21 @@ sh tests/pinned/run.sh compute-sanitizer --tool memcheck --leak-check full --err
 
 Set `CUDA_HOME` to the toolkit directory or put `nvcc` on `PATH`.
 For a separate build, add the toolkit's `lib64` directory to
-`LIBRARY_PATH` and `LD_LIBRARY_PATH`. `tests/math.sh` sets these paths.
+`LIBRARY_PATH` and `LD_LIBRARY_PATH`. `tests/toolkit.sh` sets these paths.
 
 ```sh
-sh tests/math.sh interop
-sh tests/math.sh blas
-sh tests/math.sh solver
-sh tests/math.sh joint
+sh tests/toolkit.sh interop
+sh tests/toolkit.sh blas
+sh tests/toolkit.sh solver
+sh tests/toolkit.sh joint
+sh tests/toolkit.sh rtc
 ```
 
 The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
 To check device memory, pass Compute Sanitizer to the test script.
 
 ```sh
-sh tests/math.sh interop compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
+sh tests/toolkit.sh interop compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1
 ```
 
 ### Known cuFFT diagnostic
