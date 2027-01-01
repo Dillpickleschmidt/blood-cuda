@@ -158,25 +158,12 @@ The example compares the GPU result with a CPU calculation.
 
 ## Performance
 
-One step multiplies two 256 × 256 FP32 matrices, adds the result to an accumulator, and runs a real 2D FFT.
-Each run has 1,024 steps. **Graph × 8** puts eight steps in each replay.
-Times are medians in **µs per step** with data on the GPU. Lower is faster.
+With the data on the GPU, median times for each matrix product and 2D FFT test
+differed by less than 0.5% across Blood, Rust with cudarc, and CUDA C++.
 
-| RTX GPU     | Submission | Blood | Rust (cudarc) | CUDA C++ |
-| ----------- | ---------- | ----: | ------------: | -------: |
-| 3080 Laptop | Direct     | 16.50 |         16.50 |    16.50 |
-| 3080 Laptop | Graph × 1  | 15.20 |         15.20 |    15.21 |
-| 3080 Laptop | Graph × 8  | 14.49 |         14.48 |    14.48 |
-| 3080 Laptop | Graph × 32 | 14.41 |         14.41 |    14.41 |
-| 5070 Ti     | Direct     |  9.48 |          9.48 |     9.48 |
-| 5070 Ti     | Graph × 1  | 10.41 |         10.41 |    10.41 |
-| 5070 Ti     | Graph × 8  |  9.22 |          9.22 |     9.22 |
-| 5070 Ti     | Graph × 32 |  8.96 |          8.96 |     8.96 |
+![Blood CUDA graph replay compared with direct calls. Replays with 8 or 32 steps and FFTs on two streams took less time on both GPUs. A single step and batched FFTs on one stream took more time on the RTX 5070 Ti.](bench/graph-replay.png)
 
-On the 5070 Ti, a one-step graph took longer than direct calls. Grouping eight steps made replay faster.
-[Compare batches of FFTs](bench/README.md#independent-ffts) or
-[include host transfers](bench/README.md#one-request-with-transfers).
-The [benchmark guide](bench/README.md) gives the ranges, hardware, and run command.
+[Compare times and ranges for all three clients](bench/README.md) or [run the benchmarks](bench/README.md#run-the-comparison).
 
 ## Tests
 
