@@ -360,6 +360,7 @@ sh tests/toolkit.sh cub
 sh tests/toolkit.sh npp
 ```
 
+For [nvCOMP](nvcomp.md#verify), set `NVCOMP_ROOT` and run `sh tests/toolkit.sh nvcomp`.
 The `jit` suite links and runs both CUBIN and PTX images. For [cuFFTDx](cufftdx.md), run `sh tests/cufftdx/run.sh`.
 The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
 The [joint test](../tests/joint/main.blood) captures a matrix product and a real

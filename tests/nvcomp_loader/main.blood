@@ -1,0 +1,48 @@
+/// Check nvCOMP discovery and library lifetime without a GPU.
+namespace test_nvcomp_loader
+
+extern service Loader {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn close(lib: u64) -> i32 = "dlclose";
+}
+
+priv enum Failure { WrongResult, LeakedHandle }
+
+priv const RTLD_NOW_NOLOAD: i32 = 6
+
+priv fn check_unloaded() needs { Loader } fails { Failure } {
+    let handle = Loader.open(c"libnvcomp.so.6", RTLD_NOW_NOLOAD)
+    if handle != 0 {
+        let _ = Loader.close(handle)
+        fail .LeakedHandle
+    }
+}
+
+priv fn expected(mode: str, result: Result<nvcomp.Version, nvcomp.Error>) -> bool {
+    match mode {
+        "unavailable" => result is .Err(.Unavailable),
+        "symbol" => result == .Err(.MissingSymbol("nvcompGetProperties")),
+        "status" => result == .Err(.Status(11)),
+        "version" => result == .Err(.UnsupportedVersion(nvcomp.Version {
+            major: 6, minor: 0, patch: 8, cudart_version: 13040,
+        })),
+        "success" => result == .Ok(nvcomp.Version {
+            major: 6, minor: 1, patch: 2, cudart_version: 13040,
+        }),
+        _ => false,
+    }
+}
+
+/// # Errors
+/// The loader returned the wrong version or error, or kept a library handle open.
+pub fn main() needs { std.sys.Env } fails { Failure } {
+    let mode = std.sys.Env.var("NVCOMP_TEST") ?? ""
+    // SAFETY: The test library writes one version record. The probe closes its own handle.
+    provide { std.Unsafe, nvcomp.Library, Loader } {
+        if !expected(mode, try nvcomp.version()) { fail .WrongResult }
+        check_unloaded()?
+        if mode == "status" && nvcomp.describe_status(11) != "unsupported" { fail .WrongResult }
+        if nvcomp.describe_status(999) != "nvCOMP status 999" { fail .WrongResult }
+        check_unloaded()?
+    }
+}

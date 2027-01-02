@@ -15,6 +15,8 @@ Workspace {
         "tests/cholesky",
         "tests/cub",
         "tests/npp",
+        "tests/nvcomp",
+        "tests/nvcomp_loader",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",

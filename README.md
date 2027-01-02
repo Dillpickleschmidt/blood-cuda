@@ -1,7 +1,8 @@
 # blood-cuda
 
-Launch CUDA kernels and call NVIDIA math libraries from [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on Linux x86-64.
-The `cuda` and [`nvml`](docs/nvml.md) packages load driver libraries on demand. The `cufftdx` and `mathdx` packages load libmathdx on demand.
+Launch CUDA kernels and call NVIDIA libraries from [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on Linux x86-64.
+The `cuda` and [`nvml`](docs/nvml.md) packages load driver libraries on demand.
+The `cufftdx` and `mathdx` packages load libmathdx on demand. The [`nvcomp`](docs/nvcomp.md) package loads nvCOMP 6.1 on demand.
 The [NVTX](docs/nvtx.md) and [CUB](docs/cub.md) packages use static adapters. The other packages link to CUDA Toolkit libraries.
 
 [Run a kernel](#run-a-kernel) · [Usage](docs/usage.md) · [Coverage](docs/coverage.md) · [Benchmarks](bench/README.md)
@@ -31,6 +32,7 @@ Times varied more for independent FFTs and requests with transfers.
 | [`cusolver`](docs/coverage.md#cusolver)   | Dense solves, QR, thin SVD                  | Sparse and batched solves         |
 | [`cub`](docs/cub.md)                      | Sums, prefix scans, flagged selection       | Sort, segmented operations        |
 | [`npp`](docs/npp.md)                      | Signal math, masks, resize, regional labels | Multichannel images, filters      |
+| [`nvcomp`](docs/nvcomp.md)                | Batched raw LZ4 on trusted data             | LZ4 frames, other codecs          |
 | [`nvml`](docs/nvml.md)                    | GPU identity and read-only telemetry        | Device controls                   |
 | [`nvtx`](docs/nvtx.md)                    | Markers and nested thread ranges            | Custom domains and colors         |
 
@@ -57,6 +59,7 @@ The example compares the GPU result with a CPU calculation.
 - Without a GPU, run `blood test --engine vm` for buffer and FFT layout checks. After you build `parity`, run `sh tests/cpu.sh` to simulate driver failures.
 - Run `blood test --fuzz 1024` to explore more buffer ranges, FFT sizes, and batch layouts.
 - With an NVIDIA GPU, the CUDA Toolkit, and Python 3.8 or later, run `sh tests/check.sh` for the full suite. See [individual GPU checks](docs/interop.md#run-the-gpu-tests).
+- Set `NVCOMP_ROOT` to include the [nvCOMP GPU tests](docs/nvcomp.md#verify). They also use the CPU LZ4 development library.
 - Run `sh tests/mathdx/run.sh` without CUDA to check libmathdx error handling. For [cuFFTDx](docs/cufftdx.md) GPU tests, install NumPy and set `MATHDX_LIB_ROOT`. With libmathdx 0.5.0, `sh tests/check.sh` also runs the [device math checks](docs/mathdx.md).
 
 [Apache License 2.0](LICENSE)

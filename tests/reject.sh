@@ -270,3 +270,14 @@ priv fn escape_context(ctx: cuda.Context, queue: cuda.Stream) -> Option<npp.Cont
     cuda.with_native_stream(ctx, queue) { stream => saved = .Some(npp.context(stream)?) }?
     saved
 }'
+
+reject nvcomp view_escapes '
+priv fn escape_batch(mut ctx: cuda.Context, queue: cuda.Stream, storage: nvcomp.Storage)
+    -> Option<nvcomp.Batch> needs { cuda.Driver, nvcomp.Library, std.Unsafe }
+    fails { cuda.Error, nvcomp.Error } {
+    let saved: Option<nvcomp.Batch> = .None
+    nvcomp.with_batch(mut ctx, queue, storage) { _, batch => saved = .Some(batch) }?
+    saved
+}'
+reject nvcomp sealed_field_read '
+priv fn raw_table(batch: nvcomp.Batch) -> u64 { batch.meta_ptr }'

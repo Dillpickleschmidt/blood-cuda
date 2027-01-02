@@ -4,7 +4,7 @@ app=$1
 shift
 case "$app" in
     blas|solver|joint|interop|rtc|jit) entry="$app.main" ;;
-    cub|npp) entry="test_$app.main" ;;
+    cub|npp|nvcomp) entry="test_$app.main" ;;
     *) exit 2 ;;
 esac
 
@@ -16,6 +16,13 @@ else
     nvcc=$(readlink -f "$(command -v nvcc)")
 fi
 lib="${nvcc%/bin/nvcc}/lib64"
+if [ "$app" = nvcomp ]; then
+    : "${NVCOMP_ROOT:?set NVCOMP_ROOT to the nvCOMP 6.1 directory}"
+    lib="$NVCOMP_ROOT/lib:$lib"
+    "${CC:-cc}" -std=c11 -I"$NVCOMP_ROOT/include" -I"${nvcc%/bin/nvcc}/include" \
+        tests/nvcomp/abi.c -o "$dir/check-nvcomp"
+    "$dir/check-nvcomp"
+fi
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

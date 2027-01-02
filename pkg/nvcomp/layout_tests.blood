@@ -1,0 +1,143 @@
+/// Check LZ4 layout math, overflow guards, metadata disjointness, requirement checks, and status decoding.
+namespace nvcomp
+
+priv fn unit_alignment() -> AlignmentRequirements {
+    AlignmentRequirements { input: 1, output: 1, temp: 1 }
+}
+
+test "spec validation rejects zero counts, zero chunk bytes, and oversize chunks" {
+    for bad in [
+        Spec { chunk_count: 0, chunk_bytes: 64 },
+        Spec { chunk_count: 4, chunk_bytes: 0 },
+        Spec { chunk_count: 0, chunk_bytes: 0 },
+    ] {
+        std.test.assert_eq("Zero counts or chunk bytes must fail with InvalidSpec",
+            (try validate_spec(bad)) is .Err(.InvalidSpec), true)
+    }
+    let big = Spec { chunk_count: 1, chunk_bytes: MAX_CHUNK_BYTES + 1 }
+    std.test.assert_eq("Chunks above the LZ4 maximum must report ChunkTooLarge",
+        try validate_spec(big),
+        .Err(.ChunkTooLarge(MAX_CHUNK_BYTES)))
+}
+
+test "overflow guards catch wrapping chunk totals, strides, and metadata sizes" {
+    let huge_count = Spec { chunk_count: (1u64 << 56), chunk_bytes: 1024 }
+    std.test.assert_eq("Chunk total byte overflow must fail with Overflow",
+        (try validate_spec(huge_count)) is .Err(.Overflow), true)
+    std.test.assert_eq("align_up must reject addition overflow",
+        (try align_up(std.u64.MAX - 3, 16)) is .Err(.Overflow), true)
+    std.test.assert_eq("metadata_layout must reject huge chunk counts",
+        (try metadata_layout(Spec { chunk_count: std.u64.MAX / 4, chunk_bytes: 1 })) is .Err(.Overflow), true)
+    std.test.assert_eq("checked_add must detect wraparound",
+        (try checked_add(std.u64.MAX, 1)) is .Err(.Overflow), true)
+    std.test.assert_eq("checked_mul must detect wraparound",
+        (try checked_mul(1u64 << 33, 1u64 << 33)) is .Err(.Overflow), true)
+}
+
+test "non-power-of-two alignments fail and power-of-two alignments round strides cleanly" {
+    let bad = AlignmentRequirements { input: 3, ..unit_alignment() }
+    let spec = Spec { chunk_count: 3, chunk_bytes: 100 }
+    std.test.assert_eq("Non-power-of-two alignment must fail",
+        (try combine_alignments(bad, unit_alignment())) is .Err(.InvalidAlignment), true)
+    let zero = AlignmentRequirements { temp: 0, ..unit_alignment() }
+    std.test.assert_eq("Zero alignment must fail",
+        (try combine_alignments(unit_alignment(), zero)) is .Err(.InvalidAlignment), true)
+
+    let align = combine_alignments(
+        AlignmentRequirements { input: 16, output: 8, temp: 32 },
+        AlignmentRequirements { input: 32, output: 4, temp: 16 },
+    )?
+    let profile = TempProfile { device_ordinal: 0, comp_temp: 0, decomp_temp: 0 }
+    let req = build_requirements(spec, move validate_spec(spec)?,
+        QueryValues { max_compressed: 130, profile, align })?
+    std.test.assert_eq("Uncompressed alignment is max of compress input and decompress output",
+        req.alignments().uncompressed, 16u64)
+    std.test.assert_eq("Compressed alignment is max of compress output and decompress input",
+        req.alignments().compressed, 32u64)
+    std.test.assert_eq("Uncompressed stride rounds up to 16", req.uncompressed_stride(), 112u64)
+    std.test.assert_eq("Compressed stride rounds up to 32", req.compressed_stride(), 160u64)
+    std.test.assert_eq("Zero scratch is allowed for both directions",
+        req.compress_temp_bytes() == 0 && req.decompress_temp_bytes() == 0, true)
+    std.test.assert_eq("Chunk offset 2 uses uncompressed stride", req.uncompressed_offset(2)?, 224u64)
+    std.test.assert_eq("Chunk offset 2 uses compressed stride", req.compressed_offset(2)?, 320u64)
+    std.test.assert_eq("Out-of-range chunk index fails",
+        (try req.uncompressed_offset(3)) is .Err(.InvalidChunkIndex), true)
+    std.test.assert_eq("Out-of-range compressed chunk index fails",
+        (try req.compressed_offset(3)) is .Err(.InvalidChunkIndex), true)
+}
+
+test "requirements compatibility rejects different device or larger scratch needs" {
+    let spec = Spec { chunk_count: 4, chunk_bytes: 1024 }
+    let align = combine_alignments(unit_alignment(), unit_alignment())?
+    let profile = TempProfile { device_ordinal: 0, comp_temp: 4096, decomp_temp: 512 }
+    let req = build_requirements(spec, move validate_spec(spec)?,
+        QueryValues { max_compressed: 1200, profile, align })?
+    check_requirements_match(req, TempProfile { device_ordinal: 0, comp_temp: 4096, decomp_temp: 512 })?
+    check_requirements_match(req, TempProfile { device_ordinal: 0, comp_temp: 2048, decomp_temp: 0 })?
+    std.test.assert_eq("Different device ordinal must fail with IncompatibleRequirements",
+        (try check_requirements_match(req, TempProfile { device_ordinal: 1, comp_temp: 4096, decomp_temp: 512 }))
+            is .Err(.IncompatibleRequirements), true)
+    std.test.assert_eq("Larger compress scratch must fail with IncompatibleRequirements",
+        (try check_requirements_match(req, TempProfile { device_ordinal: 0, comp_temp: 4097, decomp_temp: 512 }))
+            is .Err(.IncompatibleRequirements), true)
+    std.test.assert_eq("Larger decompress scratch must fail with IncompatibleRequirements",
+        (try check_requirements_match(req, TempProfile { device_ordinal: 0, comp_temp: 4096, decomp_temp: 513 }))
+            is .Err(.IncompatibleRequirements), true)
+}
+
+test "metadata sub-regions are 8-byte aligned and pairwise disjoint" (seed: u64, mut t: std.Tape) {
+    let count = 1 + t.pick(256)
+    let m = metadata_layout(Spec { chunk_count: count, chunk_bytes: 64 })?
+    let word_bytes = count * 8
+    let status_bytes = count * 4
+    std.test.assert_eq("Each pointer or size table holds one 8-byte word per chunk", m.words_bytes, word_bytes)
+    std.test.assert_eq("Each status table holds one 4-byte code per chunk", m.status_bytes, status_bytes)
+    let regions: [(u64, u64); 9] = [
+        (m.uncompressed_ptrs, word_bytes),
+        (m.compressed_ptrs, word_bytes),
+        (m.decompressed_ptrs, word_bytes),
+        (m.uncompressed_sizes, word_bytes),
+        (m.compressed_sizes, word_bytes),
+        (m.output_capacities, word_bytes),
+        (m.decompressed_sizes, word_bytes),
+        (m.compress_statuses, status_bytes),
+        (m.decompress_statuses, status_bytes),
+    ]
+    for i in 0u64..9u64 {
+        let (start, len) = regions[i]
+        std.test.assert_eq("Region $i starts on an 8-byte boundary", start % 8, 0u64)
+        std.test.assert_eq("Region $i fits inside total metadata bytes", start + len <= m.total_bytes, true)
+        for j in (i + 1)..9u64 {
+            let (s2, l2) = regions[j]
+            let disjoint = start + len <= s2 || s2 + l2 <= start
+            std.test.assert_eq("Regions $i and $j must not overlap", disjoint, true)
+        }
+    }
+}
+
+test "variable chunks require one size per slot and must stay within capacity" {
+    validate_sizes([0, 128, 65536], 3, 65536)?
+    std.test.assert_eq("Wrong chunk count fails",
+        (try validate_sizes([1, 2], 3, 65536)) is .Err(.InvalidChunkCount), true)
+    std.test.assert_eq("Chunk size above slot capacity fails",
+        try validate_sizes([10, 65537, 0], 3, 65536), .Err(.InvalidChunkSize(65536)))
+}
+
+test "chunk status codes map losslessly between raw codes and typed variants" {
+    let cases: [(i32, ChunkStatus, bool); 7] = [
+        (0, .Success, true),
+        (12, .CannotDecompress, false),
+        (15, .OutputBufferTooSmall, false),
+        (17, .Alignment, false),
+        (18, .ChunkSizeTooLarge, false),
+        (19, .CannotCompress, false),
+        (1000, .Other(1000), false),
+    ]
+    for entry in cases {
+        let (code, expected, ok) = entry
+        let parsed = ChunkStatus.from_raw(code)
+        std.test.assert_eq("Code $code maps to expected status", parsed, expected)
+        std.test.assert_eq("Status $code roundtrips raw integer", parsed.raw(), code)
+        std.test.assert_eq("Status $code ok flag matches", parsed.is_ok(), ok)
+    }
+}
