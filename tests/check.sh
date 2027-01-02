@@ -31,11 +31,13 @@ if [ -n "${NVCOMP_ROOT:-}" ]; then
 fi
 if [ -n "${MATHDX_LIB_ROOT:-}" ]; then
     sh tests/cufftdx/run.sh
-    if [ -e "$MATHDX_LIB_ROOT/lib/libmathdx.so.0.5.0" ]; then
+    blood build test_mathdx.main -o "$dir/mathdx"
+    version=$(LD_LIBRARY_PATH="$MATHDX_LIB_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$dir/mathdx" --version)
+    if [ "$version" = 0.3.2 ]; then
+        echo "Skip Philox, GEMM and Cholesky. These tests need libmathdx 0.5.0."
+    else
         for suite in philox gemm cholesky block_solve; do
             sh tests/device_math.sh "$suite"
         done
-    else
-        echo "Skip Philox, GEMM and Cholesky. These tests need libmathdx 0.5.0."
     fi
 fi
