@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 case "$1" in
-    philox|gemm) entry="test_$1.main" ;;
+    philox|gemm|cholesky) entry="test_$1.main" ;;
     *) exit 2 ;;
 esac
 shift

@@ -2,10 +2,10 @@
 namespace mathdx
 
 @derive(Copy)
-priv enum Family { Rand, Blas }
+priv enum Family { Rand, Blas, Solver }
 
 priv fn prefix(family: Family) -> str {
-    match family { .Rand => "curanddx", .Blas => "cublasdx" }
+    match family { .Rand => "curanddx", .Blas => "cublasdx", .Solver => "cusolverdx" }
 }
 
 @derive(Copy)

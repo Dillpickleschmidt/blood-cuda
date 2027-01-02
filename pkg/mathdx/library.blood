@@ -15,6 +15,7 @@ pub extern service Library {
     @indirect priv fn name_size(fp: u64, handle: i64, key: i32, mut size: std.ffi.CSize) -> i32;
     @indirect priv fn name(fp: u64, handle: i64, key: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
     @indirect priv fn finalize(fp: u64, code: i64, descriptor: i64) -> i32;
+    @indirect priv fn finalize_many(fp: u64, code: i64, count: std.ffi.CSize, @ptr descriptors: [i64]) -> i32;
     @indirect priv fn size(fp: u64, handle: i64, mut size: std.ffi.CSize) -> i32;
     @indirect priv fn read(fp: u64, handle: i64, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
     @indirect priv fn status_name(fp: u64, status: i32) -> Option<std.ffi.CStr>;

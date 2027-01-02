@@ -1,0 +1,60 @@
+/// Compile and link a caller CUDA kernel with generated cuSolverDx Cholesky code.
+namespace test_cholesky
+
+priv const KERNEL_SOURCE: str = """
+    #include "cholesky.cuh"
+    extern "C" __global__ void cholesky_solve(Cholesky::value_type* a_global,
+                                              Cholesky::value_type* b_global,
+                                              int* infos) {
+        extern __shared__ __align__(16) char raw[];
+        auto& storage = *reinterpret_cast<Cholesky::Storage*>(raw);
+        unsigned tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        unsigned stride = blockDim.x * blockDim.y * blockDim.z;
+        unsigned long long a_base = (unsigned long long)blockIdx.x * Cholesky::a_elements;
+        unsigned long long b_base = (unsigned long long)blockIdx.x * Cholesky::b_elements;
+        if (tid == 0) storage.info = -1;
+        for (unsigned i = tid; i < Cholesky::a_elements; i += stride) {
+            storage.a[i] = a_global[a_base + i];
+        }
+        for (unsigned i = tid; i < Cholesky::b_elements; i += stride) {
+            storage.b[i] = b_global[b_base + i];
+        }
+        __syncthreads();
+        Cholesky::factor(storage);
+        __syncthreads();
+        if (storage.info == 0) {
+            Cholesky::solve(storage);
+            __syncthreads();
+            for (unsigned i = tid; i < Cholesky::b_elements; i += stride) {
+                b_global[b_base + i] = storage.b[i];
+            }
+        }
+        for (unsigned i = tid; i < Cholesky::a_elements; i += stride) {
+            a_global[a_base + i] = storage.a[i];
+        }
+        if (tid == 0) infos[blockIdx.x] = storage.info;
+    }
+    """
+
+priv fn prepare_kernel(ctx: cuda.Context, code: mathdx.CholeskyCode,
+    output: nvjitlink.Output = .Cubin) -> cuda.BoundKernel
+    needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { mathdx.Error, nvrtc.Error, nvjitlink.Error, cuda.Error } {
+    let req = code.requirements()
+    let target = req.spec().target.capability
+    let headers = [nvrtc.Header { name: "cholesky.cuh", source: req.cuda_header()? }]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let caller = nvrtc.compile_lto(KERNEL_SOURCE, "cholesky_solve.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "cholesky_solve", ir: caller.ir },
+        nvjitlink.Input { name: "cholesky", ir: code.lto_ir() }
+    ]
+    let libraries = [nvjitlink.Fatbin { name: "cusolverdx", data: code.fatbin() }]
+    let flags = ["-optimize-unused-variables", "-kernels-used=cholesky_solve"]
+    let program = nvjitlink.Program { ir: inputs, libraries }
+    let image = program.link(target, output, flags)?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"cholesky_solve")?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, req.shared_bytes())?
+    cuda.bind(ctx, entry, [.Device, .Device, .Device])?
+}

@@ -1,0 +1,208 @@
+/// Build independent f64 reference problems and verify GPU Cholesky outputs.
+namespace test_cholesky
+
+@derive(Copy)
+priv struct Problem {
+    order: u64
+    rhs: u64
+    complex: bool
+    seed: u64
+    bad_minor: i32
+}
+
+priv struct Reference {
+    a_input: Vec<f64>
+    a_full: Vec<f64>
+    b_input: Vec<f64>
+    want_l: Vec<f64>
+    want_x: Vec<f64>
+    want_info: i32
+}
+
+@derive(Copy)
+priv struct Actual {
+    a: [f64]
+    b: [f64]
+    info: i32
+    tol: f64
+}
+
+@derive(Copy)
+priv struct Complex64 { re: f64, im: f64 }
+
+@derive(Copy)
+priv struct Coord { row: u64, col: u64 }
+
+priv fn is_complex(kind: cuda.Number) -> bool {
+    kind is .Complex32 || kind is .Complex64
+}
+
+priv fn is_single(kind: cuda.Number) -> bool {
+    kind is .Real32 || kind is .Complex32
+}
+
+priv fn scalars_per_value(kind: cuda.Number) -> u64 {
+    if is_complex(kind) { 2 } else { 1 }
+}
+
+priv fn scalar_bytes(kind: cuda.Number) -> u64 {
+    if is_single(kind) { 4 } else { 8 }
+}
+
+@overflow(wrap)
+priv fn pseudo(state: u64) -> f64 {
+    let mixed = ((state * 6364136223846793005u64 + 1442695040888963407u64) >> 33) & 0x7fffu64
+    (mixed.to_f64() / 16384.0) - 1.0
+}
+
+priv fn l_entry(p: Problem, at: Coord) -> Complex64 {
+    if at.row < at.col { return Complex64 { re: 0.0, im: 0.0 } }
+    let key = p.seed * 4099 + at.row * 131 + at.col * 17 + 1
+    if at.row == at.col {
+        return Complex64 { re: 2.0 + 0.5 * pseudo(key).abs(), im: 0.0 }
+    }
+    let scale = 0.25 / p.order.to_f64()
+    let re = pseudo(key) * scale
+    let im = if p.complex { pseudo(key + 997) * scale } else { 0.0 }
+    Complex64 { re, im }
+}
+
+priv fn x_entry(p: Problem, at: Coord) -> Complex64 {
+    let key = p.seed * 7919 + at.col * 257 + at.row * 29 + 5
+    let re = pseudo(key) * 1.5
+    let im = if p.complex { pseudo(key + 521) * 1.5 } else { 0.0 }
+    Complex64 { re, im }
+}
+
+priv fn store_entry(mut dst: [f64], p: Problem, index: u64, value: Complex64) {
+    if p.complex {
+        dst[2 * index] = value.re
+        dst[2 * index + 1] = value.im
+    } else {
+        dst[index] = value.re
+    }
+}
+
+priv fn load_entry(src: [f64], p: Problem, index: u64) -> Complex64 {
+    if p.complex {
+        Complex64 { re: src[2 * index], im: src[2 * index + 1] }
+    } else {
+        Complex64 { re: src[index], im: 0.0 }
+    }
+}
+
+priv fn fill_matrix(p: Problem, cols: u64, entry: (Problem, Coord) -> Complex64) -> Vec<f64> {
+    let stride = if p.complex { 2u64 } else { 1u64 }
+    let out: Vec<f64> = Vec.filled(p.order * cols * stride, 0.0)
+    for col in 0u64..cols {
+        for row in 0u64..p.order {
+            store_entry(mut out, p, col * p.order + row, entry(p, Coord { row, col }))
+        }
+    }
+    out
+}
+
+priv fn herm_entry(p: Problem, lower: [f64], at: Coord) -> Complex64 {
+    let re = 0.0
+    let im = 0.0
+    let limit = if at.row < at.col { at.row + 1 } else { at.col + 1 }
+    for k in 0u64..limit {
+        let sign = if p.bad_minor > 0 && k + 1 == p.bad_minor.to_u64() { -0.25 } else { 1.0 }
+        let a = load_entry(lower, p, k * p.order + at.row)
+        let b = load_entry(lower, p, k * p.order + at.col)
+        re += sign * (a.re * b.re + a.im * b.im)
+        im += sign * (a.im * b.re - a.re * b.im)
+    }
+    if at.row == at.col { Complex64 { re, im: 0.0 } } else { Complex64 { re, im } }
+}
+
+priv fn build_a(p: Problem, lower: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let stride = if p.complex { 2u64 } else { 1u64 }
+    let full: Vec<f64> = Vec.filled(p.order * p.order * stride, 0.0)
+    let input: Vec<f64> = Vec.filled(p.order * p.order * stride, 0.0)
+    for col in 0u64..p.order {
+        for row in 0u64..p.order {
+            let v = herm_entry(p, lower, Coord { row, col })
+            let idx = col * p.order + row
+            store_entry(mut full, p, idx, v)
+            let masked = if row < col { Complex64 { re: 99.0, im: -77.0 } } else { v }
+            store_entry(mut input, p, idx, masked)
+        }
+    }
+    (input, full)
+}
+
+priv fn matmul_rhs(p: Problem, a_full: [f64], x: [f64]) -> Vec<f64> {
+    let stride = if p.complex { 2u64 } else { 1u64 }
+    let out: Vec<f64> = Vec.filled(p.order * p.rhs * stride, 0.0)
+    for col in 0u64..p.rhs {
+        for row in 0u64..p.order {
+            let re = 0.0
+            let im = 0.0
+            for k in 0u64..p.order {
+                let a = load_entry(a_full, p, k * p.order + row)
+                let xv = load_entry(x, p, col * p.order + k)
+                re += a.re * xv.re - a.im * xv.im
+                im += a.re * xv.im + a.im * xv.re
+            }
+            store_entry(mut out, p, col * p.order + row, Complex64 { re, im })
+        }
+    }
+    out
+}
+
+priv fn build_reference(p: Problem, kind: cuda.Number) -> Reference {
+    let want_l = fill_matrix(p, p.order, l_entry)
+    let want_x = fill_matrix(p, p.rhs, x_entry)
+    let (a_input, a_full) = build_a(p, want_l)
+    let b_input = matmul_rhs(p, a_full, want_x)
+    if is_single(kind) {
+        for i in 0u64..b_input.len() { b_input[i] = b_input[i].to_f32().to_f64() }
+    }
+    Reference { a_input, a_full, b_input, want_l, want_x, want_info: p.bad_minor }
+}
+
+priv fn max_abs(values: [f64]) -> f64 {
+    let peak = 0.0
+    for v in values {
+        let a = v.abs()
+        if a > peak { peak = a }
+    }
+    peak
+}
+
+priv fn scaled_bound(values: [f64], tol: f64) -> f64 {
+    let scale = max_abs(values)
+    tol * if scale > 1.0 { scale } else { 1.0 }
+}
+
+priv fn check_within(actual: [f64], expected: [f64], tol: f64) fails { Failure } {
+    let bound = scaled_bound(expected, tol)
+    for i in 0u64..actual.len() {
+        if !((actual[i] - expected[i]).abs() <= bound) { fail .Mismatch }
+    }
+}
+
+priv fn check_lower_factor(p: Problem, got: Actual, expected: [f64]) fails { Failure } {
+    let bound = scaled_bound(expected, got.tol)
+    for col in 0u64..p.order {
+        for row in col..p.order {
+            let idx = col * p.order + row
+            let a = load_entry(got.a, p, idx)
+            let b = load_entry(expected, p, idx)
+            if !((a.re - b.re).abs() <= bound && (a.im - b.im).abs() <= bound) { fail .Mismatch }
+        }
+    }
+}
+
+priv fn verify_batch_item(p: Problem, ref_data: Reference, got: Actual) fails { Failure } {
+    if got.info != ref_data.want_info { fail .InfoMismatch }
+    if ref_data.want_info == 0 {
+        check_lower_factor(p, got, ref_data.want_l)?
+        check_within(got.b, ref_data.want_x, got.tol)?
+        let ax = matmul_rhs(p, ref_data.a_full, got.b)
+        check_within(ax, ref_data.b_input, got.tol)?
+    } else {
+        check_within(got.b, ref_data.b_input, 0.0)?
+    }
+}

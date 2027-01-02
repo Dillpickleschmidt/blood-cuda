@@ -11,6 +11,7 @@ Workspace {
         "tests/nvml",
         "tests/philox",
         "tests/gemm",
+        "tests/cholesky",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",

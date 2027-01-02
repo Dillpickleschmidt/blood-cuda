@@ -27,7 +27,20 @@ priv fn read_code(lib: Handle, handle: i64, op: str) -> Vec<u8> needs { Library 
     out.into_vec()
 }
 
-priv fn compile(d: Descriptor) -> Vec<u8> needs { Library } fails { Error } {
+priv fn finalize(d: Descriptor, code: i64, second: Option<Descriptor>) needs { Library } fails { Error } {
+    let op = "${prefix(d.family)}FinalizeCode"
+    if second is .Some(other) {
+        let both = "${op}s"
+        let fp = resolve(d.lib, both)?
+        let count = std.ffi.CSize.from_u64(2)
+        check(d.lib, both, Library.finalize_many(fp, code, count, [d.raw, other.raw]))?
+    } else {
+        let fp = resolve(d.lib, op)?
+        check(d.lib, op, Library.finalize(fp, code, d.raw))?
+    }
+}
+
+priv fn compile(d: Descriptor, second: Option<Descriptor> = .None) -> Vec<u8> needs { Library } fails { Error } {
     let lib = d.lib
     let release = resolve(lib, "commondxDestroyCode")?
     let create = resolve(lib, "commondxCreateCode")?
@@ -36,8 +49,6 @@ priv fn compile(d: Descriptor) -> Vec<u8> needs { Library } fails { Error } {
     check(lib, "commondxCreateCode", Library.create(create, mut code))?
     defer check(lib, "commondxDestroyCode", Library.destroy(release, code))?
     check(lib, "commondxSetCodeOptionInt64", Library.set(set, code, TARGET_SM, d.sm))?
-    let op = "${prefix(d.family)}FinalizeCode"
-    let fp = resolve(lib, op)?
-    check(lib, op, Library.finalize(fp, code, d.raw))?
+    finalize(d, code, second)?
     read_code(lib, code, "commondxGetCodeLTOIR")?
 }

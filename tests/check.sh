@@ -28,7 +28,7 @@ done
 if [ -n "${MATHDX_LIB_ROOT:-}" ]; then
     sh tests/cufftdx/run.sh
     if [ -e "$MATHDX_LIB_ROOT/lib/libmathdx.so.0.5.0" ]; then
-        for suite in philox gemm; do
+        for suite in philox gemm cholesky; do
             sh tests/device_math.sh "$suite"
         done
     else
