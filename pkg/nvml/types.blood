@@ -1,0 +1,112 @@
+/// Define NVML telemetry types, error mapping, and response validation.
+namespace nvml
+
+priv const NVML_SUCCESS: i32 = 0
+priv const NVML_ERROR_INVALID_ARGUMENT: i32 = 2
+priv const NVML_ERROR_NOT_SUPPORTED: i32 = 3
+priv const NVML_ERROR_NO_PERMISSION: i32 = 4
+priv const NVML_ERROR_NOT_FOUND: i32 = 6
+priv const NVML_ERROR_DRIVER_NOT_LOADED: i32 = 9
+priv const NVML_ERROR_LIBRARY_NOT_FOUND: i32 = 12
+priv const NVML_ERROR_FUNCTION_NOT_FOUND: i32 = 13
+priv const NVML_ERROR_GPU_IS_LOST: i32 = 15
+priv const NVML_ERROR_LIB_RM_VERSION_MISMATCH: i32 = 18
+priv const NVML_ERROR_ARGUMENT_VERSION_MISMATCH: i32 = 25
+priv const NVML_ERROR_GPU_NOT_FOUND: i32 = 28
+
+priv const VALUE_NOT_AVAILABLE: u32 = 0xFFFFFFFF
+
+/// Failure reported by NVML setup, lookup, or telemetry queries.
+@derive(Eq, Show)
+pub enum Error {
+    Unavailable,
+    MissingSymbol(str),
+    DriverNotLoaded,
+    NotFound,
+    NotSupported,
+    NoPermission,
+    InvalidArgument,
+    VersionMismatch,
+    GpuLost,
+    InvalidResponse,
+    Status { operation: str, status: i32, message: str }
+}
+
+/// NVML library and NVIDIA driver version strings.
+@derive(Eq, Show)
+pub struct Versions {
+    pub nvml: str
+    pub driver: str
+}
+
+/// Stable GPU identity independent of NVML or CUDA device order.
+@derive(Eq, Show)
+pub struct DeviceIdentity {
+    pub uuid: str
+    pub name: str
+}
+
+/// GPU board power in milliwatts. The measurement interval depends on the device.
+@derive(Copy, Eq, Show)
+pub struct Power {
+    pub milliwatts: u32
+}
+
+/// Device memory in bytes.
+/// Preserve the NVML fields. Only the v2 query reports reserved bytes.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    pub total: u64
+    pub free: u64
+    pub used: u64
+    pub reserved: Option<u64>
+}
+
+/// GPU die temperature in whole degrees Celsius.
+@derive(Copy, Eq, Show)
+pub struct Temperature {
+    pub celsius: i32
+}
+
+/// Percent of time over the recent sample period with active kernels or device memory traffic.
+@derive(Copy, Eq, Show)
+pub struct Utilization {
+    pub gpu_percent: u32
+    pub memory_percent: u32
+}
+
+priv fn map_status(operation: str, status: i32, message: str) fails { Error } {
+    match status {
+        NVML_SUCCESS => {},
+        NVML_ERROR_INVALID_ARGUMENT => fail .InvalidArgument,
+        NVML_ERROR_NOT_SUPPORTED => fail .NotSupported,
+        NVML_ERROR_NO_PERMISSION => fail .NoPermission,
+        NVML_ERROR_NOT_FOUND | NVML_ERROR_GPU_NOT_FOUND => fail .NotFound,
+        NVML_ERROR_DRIVER_NOT_LOADED => fail .DriverNotLoaded,
+        NVML_ERROR_LIBRARY_NOT_FOUND => fail .Unavailable,
+        NVML_ERROR_FUNCTION_NOT_FOUND => fail .MissingSymbol(operation.clone()),
+        NVML_ERROR_GPU_IS_LOST => fail .GpuLost,
+        NVML_ERROR_LIB_RM_VERSION_MISMATCH | NVML_ERROR_ARGUMENT_VERSION_MISMATCH =>
+            fail .VersionMismatch,
+        _ => fail .Status { operation: operation.clone(), status, message: message.clone() },
+    }
+}
+
+priv fn decode_c_buffer(move bytes: std.bytes.Bytes) -> str fails { Error } {
+    let end = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0)
+    if end == 0 || end == bytes.len() { fail .InvalidResponse }
+    bytes.truncate(end)
+    try { std.bytes.Bytes.into_str(move bytes)? } catch { std.Malformed { .. } => fail .InvalidResponse }
+}
+
+priv fn parse_utilization(gpu: u32, memory: u32) -> Utilization fails { Error } {
+    if gpu == VALUE_NOT_AVAILABLE || memory == VALUE_NOT_AVAILABLE { fail .NotSupported }
+    if gpu > 100 || memory > 100 { fail .InvalidResponse }
+    Utilization { gpu_percent: gpu, memory_percent: memory }
+}
+
+priv fn parse_legacy_temperature(celsius: u32) -> Temperature fails { Error } {
+    if celsius == VALUE_NOT_AVAILABLE { fail .NotSupported }
+    if celsius > std.i32.MAX.to_u32() { fail .InvalidResponse }
+    Temperature { celsius: celsius.to_i32() }
+}

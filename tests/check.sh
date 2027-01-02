@@ -15,6 +15,7 @@ blood build parity.main -o "$dir/parity"
 sh tests/cpu.sh "$dir/parity"
 sh tests/mathdx/run.sh
 sh tests/nvtx/run.sh
+sh tests/nvml/run.sh
 "$dir/parity"
 
 blood build layout.main -o "$dir/layout"

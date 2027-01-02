@@ -7,6 +7,8 @@ Workspace {
         "examples/device_fft",
         "examples/device_fft/kernel",
         "tests/nvtx",
+        "examples/telemetry",
+        "tests/nvml",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",

@@ -1,0 +1,149 @@
+/// Read device identity and independent telemetry metrics from a scoped NVML device handle.
+namespace nvml
+
+priv const DEVICE_UUID_BUFFER_BYTES: u64 = 96
+priv const DEVICE_NAME_BUFFER_BYTES: u64 = 96
+priv const TEMPERATURE_SENSOR_GPU: i32 = 0
+priv const NVML_UUID_TYPE_BINARY: u32 = 2
+
+// NVML_STRUCT_VERSION packs the ABI version above the size of the C struct.
+priv fn struct_version<T>(version: u32) -> u32 {
+    (version << 24) | std.mem.size_of<T>().to_u32()
+}
+
+@repr(C) @derive(Copy)
+priv struct RawUuidV1 {
+    version: u32
+    uuid_type: u32
+    bytes: [u8; 16]
+    unused_union_bytes: [u8; 25] = [0; 25]
+}
+
+@repr(C) @derive(Copy)
+priv struct RawMemoryV1 {
+    total: u64
+    free: u64
+    used: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct RawMemoryV2 {
+    version: u32
+    total: u64
+    reserved: u64
+    free: u64
+    used: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct RawTemperature {
+    version: u32
+    sensor_type: i32
+    temperature: i32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawUtilization {
+    gpu: u32
+    memory: u32
+}
+
+/// The device handle borrows a live session.
+@derive(Copy)
+pub struct Device {
+    priv session: view Session
+    priv handle: u64
+}
+
+priv fn read_device_string(device: Device, fp: u64, name: str, capacity: u64) -> str
+    needs { Library } fails { Error } {
+    let func = require_symbol(fp, name)?
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.resize(capacity, 255)
+    {
+        let dst = out.slice_mut(0, capacity)
+        check(device.session.api.error_string, name,
+            Library.device_string(func, device.handle, mut dst, capacity.to_u32()))?
+    }
+    decode_c_buffer(move out)?
+}
+
+/// Read the device's stable UUID and product name.
+/// # Errors
+/// Fails when identity symbols are missing, NVML rejects the query, or the text is malformed.
+pub fn Device.identity(device: Device) -> DeviceIdentity needs { Library } fails { Error } {
+    let api: view Functions = device.session.api
+    DeviceIdentity {
+        uuid: read_device_string(device, api.device_uuid, "nvmlDeviceGetUUID",
+            DEVICE_UUID_BUFFER_BYTES)?,
+        name: read_device_string(device, api.device_name, "nvmlDeviceGetName",
+            DEVICE_NAME_BUFFER_BYTES)?,
+    }
+}
+
+/// Read GPU board power draw in milliwatts.
+/// # Errors
+/// Fails with NotSupported when power readings are unavailable, or with the NVML error.
+pub fn Device.power(device: Device) -> Power needs { Library } fails { Error } {
+    let api: view Functions = device.session.api
+    let func = require_symbol(api.power_usage, "nvmlDeviceGetPowerUsage")?
+    let milliwatts = 0u32
+    check(api.error_string, "nvmlDeviceGetPowerUsage",
+        Library.power_usage(func, device.handle, mut milliwatts))?
+    if milliwatts == VALUE_NOT_AVAILABLE { fail .NotSupported }
+    Power { milliwatts }
+}
+
+/// Return the memory fields that the driver reports, in bytes.
+/// Uses nvmlDeviceGetMemoryInfo_v2 when exported, or legacy nvmlDeviceGetMemoryInfo otherwise.
+/// # Errors
+/// Fails with NotSupported on devices without dedicated framebuffer telemetry, or with the NVML error.
+pub fn Device.memory(device: Device) -> Memory needs { Library } fails { Error } {
+    let api: view Functions = device.session.api
+    if api.memory_info_v2 != 0 {
+        let raw = RawMemoryV2 { version: struct_version<RawMemoryV2>(2), total: 0, reserved: 0, free: 0, used: 0 }
+        check(api.error_string, "nvmlDeviceGetMemoryInfo_v2",
+            Library.memory_info_v2(api.memory_info_v2, device.handle, mut raw))?
+        return Memory { total: raw.total, free: raw.free, used: raw.used, reserved: .Some(raw.reserved) }
+    }
+    let func = require_symbol(api.memory_info, "nvmlDeviceGetMemoryInfo_v2")?
+    let raw = RawMemoryV1 { total: 0, free: 0, used: 0 }
+    check(api.error_string, "nvmlDeviceGetMemoryInfo",
+        Library.memory_info(func, device.handle, mut raw))?
+    Memory { total: raw.total, free: raw.free, used: raw.used, reserved: .None }
+}
+
+/// Read GPU die temperature in whole degrees Celsius.
+/// Uses nvmlDeviceGetTemperatureV when exported, or legacy nvmlDeviceGetTemperature otherwise.
+/// # Errors
+/// Fails with NotSupported when the GPU sensor is unavailable, or with the NVML error.
+pub fn Device.temperature(device: Device) -> Temperature needs { Library } fails { Error } {
+    let api: view Functions = device.session.api
+    if api.temperature_v != 0 {
+        let raw = RawTemperature {
+            version: struct_version<RawTemperature>(1),
+            sensor_type: TEMPERATURE_SENSOR_GPU,
+            temperature: 0,
+        }
+        check(api.error_string, "nvmlDeviceGetTemperatureV",
+            Library.temperature_v(api.temperature_v, device.handle, mut raw))?
+        return Temperature { celsius: raw.temperature }
+    }
+    let func = require_symbol(api.temperature, "nvmlDeviceGetTemperatureV")?
+    let celsius = 0u32
+    check(api.error_string, "nvmlDeviceGetTemperature",
+        Library.temperature(func, device.handle, TEMPERATURE_SENSOR_GPU, mut celsius))?
+    parse_legacy_temperature(celsius)?
+}
+
+/// Read GPU kernel and device memory utilization percentages.
+/// # Errors
+/// Fails with NotSupported when utilization reporting is unavailable, or with the NVML error.
+pub fn Device.utilization(device: Device) -> Utilization needs { Library } fails { Error } {
+    let api: view Functions = device.session.api
+    let func = require_symbol(api.utilization, "nvmlDeviceGetUtilizationRates")?
+    let raw = RawUtilization { gpu: 0, memory: 0 }
+    check(api.error_string, "nvmlDeviceGetUtilizationRates",
+        Library.utilization(func, device.handle, mut raw))?
+    parse_utilization(raw.gpu, raw.memory)?
+}

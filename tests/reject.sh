@@ -15,7 +15,8 @@ reject() {
     reason=$2
     code=$3
     file="tests/$app/invalid.blood"
-    printf 'namespace %s\n%s\n' "$app" "$code" > "$file"
+    namespace=$(sed -n '/^namespace /{p;q;}' "tests/$app/main.blood")
+    printf '%s\n%s\n' "$namespace" "$code" > "$file"
     if blood check --no-color > result 2>&1; then
         echo "Blood accepted an invalid operation ($reason) in $code" >&2
         exit 1
@@ -223,3 +224,12 @@ priv fn stale(move code: cufftdx.Generated) -> u64 {
     let _ = code.into_lto_ir()
     ir.len()
 }'
+
+reject nvml view_escapes '
+priv fn escape_device(uuid: str) -> Option<nvml.Device> needs { nvml.Library } fails { nvml.Error } {
+    let saved: Option<nvml.Device> = .None
+    nvml.with_session { session => saved = .Some(session.device_by_uuid(uuid)?) }?
+    saved
+}'
+reject nvml sealed_field_read '
+priv fn raw_device(device: nvml.Device) -> u64 { device.handle }'
