@@ -298,6 +298,27 @@ the elements. Only `gemm` accepts strided batches. All three counts must match.
 - For [vectors](../tests/blas/vector.blood), use `axpy`, `scal`, or `scal_real`. The last accepts a real coefficient for a complex vector.
 - `dot` and `nrm2` wait for host results. Keep them outside graph capture. Complex `dot` conjugates the first vector unless you pass `.Unconjugated`.
 
+### Keep vector results on the GPU
+
+Use `with_device_blas` for a handle in
+[device pointer mode](https://docs.nvidia.com/cuda/cublas/index.html#scalar-parameters).
+The operations queue work on the handle's stream. The scope waits for the stream
+before destroying the handle. Create the handle before graph capture and finish
+all replays inside the scope.
+
+```blood
+cublas.with_device_blas(cuda.on(ctx, queue)) { blas =>
+    cublas.dot_into(blas, cublas.Dot { x, y }, product)?
+    cublas.nrm2_into(blas, x, norm)?
+}?
+```
+
+Give `x` and `y` the same length and type. For a complex dot product, the default
+conjugates `x`. Use `cublas.Dot { x, y, mode: .Unconjugated }` to multiply directly.
+Use separate one-element [vectors](#view-matrices-and-vectors) for the results.
+`product` has the type of `x`. `norm` is real at the same precision.
+Keep both outputs separate from the input ranges.
+
 ## Factor and solve dense matrices with cuSOLVER
 
 Use one matrix per view and unit increments for vectors. Order uploads

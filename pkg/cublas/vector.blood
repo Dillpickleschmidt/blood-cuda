@@ -193,6 +193,32 @@ priv fn dot_real(d: DotCall, single: bool) -> DoublePair
     DoublePair { re: out[0], im: 0.0 }
 }
 
+priv fn prepare_dot<R, S>(stream: cuda.NativeStream, handle: u64, product: Dot<R, S>) -> DotCall
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let Dot { x, y, mode } = product
+    let n = x.len()
+    if y.len() != n { fail .InvalidLayout }
+    DotCall {
+        handle,
+        n,
+        px: x.device(stream)?,
+        incx: x.increment(),
+        py: y.device(stream)?,
+        incy: y.increment(),
+        conj: mode is .ConjugateLeft
+    }
+}
+
+priv fn scalar_output<R, S>(blas: DeviceBlas, out: cuda.Vector<R, S>, inputs: [cuda.Buffer])
+    -> u64 needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    blas.stream.check_current()?
+    if out.len() != 1 { fail .InvalidLayout }
+    for input in inputs {
+        if cuda.overlaps(input, out.raw()) { fail .InvalidLayout }
+    }
+    out.device(blas.stream)?
+}
+
 /// Wait for the stream and return the dot product of x and y to the host.
 /// For complex vectors, the default mode conjugates x.
 /// # Safety
@@ -202,17 +228,7 @@ priv fn dot_real(d: DotCall, single: bool) -> DoublePair
 pub fn dot<R, S: Scalar>(blas: Blas, x: cuda.Vector<R, S>, y: cuda.Vector<R, S>,
     mode: DotMode = .ConjugateLeft) -> S from {}
     needs { Library, std.Unsafe } fails { cuda.Error, Error } {
-    let n = x.len()
-    if y.len() != n { fail .InvalidLayout }
-    let call = DotCall {
-        handle: blas.handle,
-        n,
-        px: x.device(blas.stream)?,
-        incx: x.increment(),
-        py: y.device(blas.stream)?,
-        incy: y.increment(),
-        conj: mode is .ConjugateLeft
-    }
+    let call = prepare_dot(blas.stream, blas.handle, Dot { x, y, mode })?
     let result = match x.kind() {
         .Real32 => dot_real(call, true)?
         .Real64 => dot_real(call, false)?
@@ -220,6 +236,27 @@ pub fn dot<R, S: Scalar>(blas: Blas, x: cuda.Vector<R, S>, y: cuda.Vector<R, S>,
         .Complex64 => dot_complex(call, false)?
     }
     S.from_complex(cuda.Complex<f64> { re: result.re, im: result.im })
+}
+
+/// Write the dot product to a one-element device vector on the handle's stream.
+/// # Safety
+/// Reserve the inputs and output for this stream until the last use, including graph replays.
+/// # Errors
+/// The context or buffers are invalid, lengths differ, the output overlaps an input, or cuBLAS fails.
+pub fn dot_into<R, S>(blas: DeviceBlas, product: Dot<R, S>, out: cuda.Vector<R, S>)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let pout = scalar_output(blas, out, [product.x.raw(), product.y.raw()])?
+    let call = prepare_dot(blas.stream, blas.handle, product)?
+    let kind = product.x.kind()
+    let dtype = data_type(kind)
+    let status = if is_complex(kind) && call.conj {
+        Library.dotc_ex(call.handle, call.n, call.px, dtype, call.incx,
+            call.py, dtype, call.incy, pout, dtype, dtype)
+    } else {
+        Library.dot_ex(call.handle, call.n, call.px, dtype, call.incx,
+            call.py, dtype, call.incy, pout, dtype, dtype)
+    }
+    check(status)?
 }
 
 /// Wait for the stream and return the real Euclidean norm of x to the host.
@@ -251,4 +288,18 @@ pub fn nrm2<R: Scalar, S>(blas: Blas, x: cuda.Vector<R, S>) -> R from {}
     }
     check(status)?
     R.from_complex(cuda.Complex<f64> { re: out[0], im: 0.0 })
+}
+
+/// Write the Euclidean norm to a one-element real device vector on the handle's stream.
+/// # Safety
+/// Reserve x and out for this stream until the last use, including graph replays.
+/// # Errors
+/// The context or buffers are invalid, the output overlaps x, or cuBLAS fails.
+pub fn nrm2_into<R, S>(blas: DeviceBlas, x: cuda.Vector<R, S>, out: cuda.Vector<R, R>)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let pout = scalar_output(blas, out, [x.raw()])?
+    let px = x.device(blas.stream)?
+    let real = data_type(out.kind())
+    check(Library.nrm2_ex(blas.handle, x.len(), px, data_type(x.kind()), x.increment(),
+        pout, real, real))?
 }

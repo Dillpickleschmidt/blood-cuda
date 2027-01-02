@@ -129,8 +129,11 @@ Matrices use column-major storage. Create the handle before graph capture.
 | Vector scaling          | `scal`, `scal_real` |  ✅  |   ✅    |       ❌        |      ✅       |
 | Dot product             | `dot`               |  ✅  |   ✅    |       ❌        |      ❌       |
 | Euclidean norm          | `nrm2`              |  ✅  |   ✅    |       ❌        |      ❌       |
+| Device dot product      | `dot_into`          |  ✅  |   ✅    |       ❌        |      ✅       |
+| Device norm             | `nrm2_into`         |  ✅  |   ✅    |       ❌        |      ✅       |
 
-`dot` and `nrm2` wait for a result on the host. Complex `dot` supports both conjugated and unconjugated products.
+`dot` and `nrm2` wait for host results. [`dot_into` and `nrm2_into`](interop.md#keep-vector-results-on-the-gpu)
+write one element on the GPU. Both dot products support conjugation of the first vector.
 
 - ❌ Pointer-array batches and grouped batches
 - ❌ FP16, BF16, and mixed-precision `GemmEx`

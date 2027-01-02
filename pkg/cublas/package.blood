@@ -15,7 +15,9 @@ Package {
             "cublasCsscal_v2", "cublasZdscal_v2",
             "cublasSdot_v2", "cublasDdot_v2",
             "cublasCdotu_v2", "cublasCdotc_v2", "cublasZdotu_v2", "cublasZdotc_v2",
+            "cublasDotEx", "cublasDotcEx",
             "cublasSnrm2_v2", "cublasDnrm2_v2", "cublasScnrm2_v2", "cublasDznrm2_v2",
+            "cublasNrm2Ex",
             "cublasCherk_v2", "cublasZherk_v2",
             "cublasSsyrk_v2", "cublasDsyrk_v2", "cublasCsyrk_v2", "cublasZsyrk_v2",
             "cublasStrsm_v2", "cublasDtrsm_v2", "cublasCtrsm_v2", "cublasZtrsm_v2"

@@ -129,6 +129,65 @@ priv fn check_complex_level1<T: cuda.Real + cublas.Scalar + std.Storable + std.C
 }
 
 /// # Safety
+/// Keep the context current and the stream live for both graph launches.
+/// # Errors
+/// Fails for incorrect device results or a CUDA or cuBLAS error.
+priv fn check_device_graph<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mut ctx: cuda.Context,
+    queue: cuda.Stream, tag: str)
+    needs { cuda.Driver, cublas.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cublas.Error, Failure } {
+    let x = upload_cvec<T>(mut ctx, [2.0, 1.0, 2.0, 0.0], 2)?
+    defer cuda.free(mut ctx, x.root)?
+    let y = upload_cvec<T>(mut ctx, [1.0, -3.0, -1.0, 2.0], 2)?
+    defer cuda.free(mut ctx, y.root)?
+    let real = upload_rvec<T>(mut ctx, [3.0, 99.0, 4.0], 2, 2)?
+    defer cuda.free(mut ctx, real.root)?
+    let out = cuda.allocate_typed<T>(mut ctx, 7)?
+    defer cuda.free(mut ctx, out.raw())?
+    let dotc = cuda.complex_vector(ctx, out.slice(0, 2)?, 1)?
+    let dotu = cuda.complex_vector(ctx, out.slice(2, 2)?, 1)?
+    let norm = cuda.real_vector(ctx, out.slice(4, 1)?, 1)?
+    let squares = cuda.real_vector(ctx, out.slice(5, 1)?, 1)?
+    let length = cuda.real_vector(ctx, out.slice(6, 1)?, 1)?
+    let imag = cuda.real_vector(ctx, x.vector.scalars().slice(1, 1)?, 1)?
+    let pair = cuda.complex_vector(ctx, out.slice(0, 4)?, 2)?
+    let target = cuda.on(ctx, queue)
+    let product = cublas.Dot { x: x.vector, y: y.vector }
+    let plain = cublas.Dot { x: x.vector, y: y.vector, mode: .Unconjugated }
+    let squared = cublas.Dot { x: real.vector, y: real.vector }
+    cuda.sync(ctx)?
+    cublas.with_device_blas(target) { blas =>
+        let alias = try {
+            cublas.nrm2_into(blas, x.vector, imag)?
+            false
+        } catch { cublas.Error.InvalidLayout => true, _ => ? }
+        expect(alias, "A real result cannot overwrite the imaginary part of the input")?
+        let wide = try {
+            cublas.dot_into(blas, product, pair)?
+            false
+        } catch { cublas.Error.InvalidLayout => true, _ => ? }
+        expect(wide, "The dot product must reject an output with two elements")?
+        cuda.with_graph(target, { _ =>
+            cublas.dot_into(blas, product, dotc)?
+            cublas.dot_into(blas, plain, dotu)?
+            cublas.nrm2_into(blas, x.vector, norm)?
+            cublas.dot_into(blas, squared, squares)?
+            cublas.nrm2_into(blas, real.vector, length)?
+        }) { graph =>
+            graph.launch()?
+            cuda.finish(ctx, queue)?
+            check_raw<T>(ctx, out.raw(), [-3.0, -3.0, 3.0, -1.0, 3.0, 25.0, 5.0], "device results $tag")?
+            write_raw<T>(ctx, x.root, [0.0, 3.0, -4.0, 0.0])?
+            write_raw<T>(ctx, real.root, [-6.0, 77.0, 8.0])?
+            cuda.sync(ctx)?
+            graph.launch()?
+            cuda.finish(ctx, queue)?
+            check_raw<T>(ctx, out.raw(), [-5.0, -11.0, 13.0, -5.0, 5.0, 100.0, 10.0], "replay $tag")?
+        }?
+    }?
+}
+
+/// # Safety
 /// Keep the context current on this thread and keep queue live until the check returns.
 /// # Errors
 /// Fails with Mismatch if any real or complex Level-1 or Level-2 vector check diverges, or propagates CUDA and cuBLAS errors.
@@ -140,6 +199,7 @@ priv fn check_level12<T: cuda.Real + cublas.Scalar + std.Storable + std.Copy>(mu
     check_complex_gemv<T>(mut ctx, queue, tag)?
     check_real_level1<T>(mut ctx, queue, tag)?
     check_complex_level1<T>(mut ctx, queue, tag)?
+    check_device_graph<T>(mut ctx, queue, tag)?
 }
 
 /// # Safety
