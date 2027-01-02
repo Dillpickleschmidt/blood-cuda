@@ -7,7 +7,7 @@ The package opens `libnvidia-ml.so.1` on demand. It needs no CUDA Toolkit or CUD
 
 Use `session.devices()?` to list names and UUIDs.
 Select a device with `session.device_by_uuid(id.uuid)?`.
-If your program also uses CUDA, match the [binary UUID](https://docs.nvidia.com/deploy/nvml-api/structnvmlUUID__v1__t.html).
+If your program also uses CUDA, match the [binary UUID](https://docs.nvidia.com/deploy/nvml-api/latest/api/structnvmlUUID__v1__t.html).
 Device order can differ between APIs.
 
 ```blood
@@ -26,7 +26,7 @@ The scope calls `nvmlShutdown` on return or failure. A callback failure takes pr
 
 ## Read the results
 
-Check each [device query](https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html) independently.
+Check each [device query](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html) independently.
 For example, a GPU can report memory use but return `NotSupported` for power.
 A missing query returns `MissingSymbol`. Binary lookup requires `nvmlDeviceGetHandleByUUIDV`.
 

@@ -1,6 +1,6 @@
 # Reduce, scan, and select device data
 
-Use [CUB](https://nvidia.github.io/cccl/cub/) with `cuda.DeviceView<f32>` or `cuda.DeviceView<u32>`.
+Use [CUB](https://nvidia.github.io/cccl/unstable/cub/) with `cuda.DeviceView<f32>` or `cuda.DeviceView<u32>`.
 Add [the dependencies](../tests/cub/package.blood) and provide `std.Unsafe`, `cuda.Driver`, and `cub.Library`.
 [Build the adapter](interop.md#build-a-native-adapter) with the CUDA Toolkit CCCL headers.
 The package links `blood_cub`, `cudart`, and `stdc++`.
@@ -30,9 +30,9 @@ The scope waits for the stream when it closes. See [direct calls and graph repla
 
 ## Choose an operation
 
-- [Reduce](https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceReduce.html) with `cub.sum<T>(stream, .Reduce, count)`. The result occupies one element on the GPU.
-- [Scan](https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceScan.html) with `.InclusiveScan` or `.ExclusiveScan`. The first includes the current item. The second starts at zero. The low bits of floating-point scans can vary between runs.
-- [Select](https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceSelect.html) with `cub.select_flagged<T>(stream, count)`. Each nonzero `u8` flag selects an item. CUB preserves the input order and writes a `u64` count on the GPU. Allow space for all items, even if you expect few matches.
+- [Reduce](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceReduce.html) with `cub.sum<T>(stream, .Reduce, count)`. The result occupies one element on the GPU.
+- [Scan](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceScan.html) with `.InclusiveScan` or `.ExclusiveScan`. The first includes the current item. The second starts at zero. The low bits of floating-point scans can vary between runs.
+- [Select](https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceSelect.html) with `cub.select_flagged<T>(stream, count)`. Each nonzero `u8` flag selects an item. CUB preserves the input order and writes a `u64` count on the GPU. Allow space for all items, even if you expect few matches.
 
 ```blood
 let select = cub.select_flagged<u32>(stream, count)?
