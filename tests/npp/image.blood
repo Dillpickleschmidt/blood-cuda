@@ -72,7 +72,7 @@ priv fn check_resize_direct(mut ctx: cuda.Context, queue: cuda.Stream)
         let npp_ctx = npp.context(stream)?
         expect_ok(npp.resize_u8(npp_ctx, src_small, dst_nn, .Nearest)?, "resize nn up")?
         expect_ok(npp.resize_u8(npp_ctx, src_small, dst_lin, .Linear)?, "resize lin up")?
-        expect_ok(npp.resize_u8(npp_ctx, dst_lin, dst_down, .Linear)?, "resize lin down")?
+        expect_ok(npp.resize_u8(npp_ctx, dst_nn, dst_down, .Linear)?, "resize lin down")?
     }?
 
     let got_nn = Vec.filled(28, 0u8)
@@ -97,7 +97,7 @@ priv fn check_resize_direct(mut ctx: cuda.Context, queue: cuda.Stream)
         70, 95, 145, 170,
         90, 120, 180, 210
     ], large_spec, "resize linear 2x2->4x4")?
-    check_pitched(got_down, [26, 64, 94, 176], small_spec, "resize linear 4x4->2x2")?
+    check_pitched(got_down, small_pixels, small_spec, "resize uniform tiles 4x4->2x2")?
 }
 
 priv fn check_compare_direct(mut ctx: cuda.Context, queue: cuda.Stream)

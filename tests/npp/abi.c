@@ -21,7 +21,7 @@ CHECK_FIELD(nSharedMemPerBlock, 24, uint64_t);
 CHECK_FIELD(nCudaDevAttrComputeCapabilityMajor, 32, int32_t);
 CHECK_FIELD(nCudaDevAttrComputeCapabilityMinor, 36, int32_t);
 CHECK_FIELD(nStreamFlags, 40, uint32_t);
-CHECK_FIELD(hWorkspace, 44, uint32_t);
+CHECK_FIELD(nReserved0, 44, uint32_t);
 #undef CHECK_FIELD
 _Static_assert(NPP_VER_MAJOR == 13, "NPP major version");
 _Static_assert(sizeof(NppLibraryVersion) == 12, "NppLibraryVersion size");

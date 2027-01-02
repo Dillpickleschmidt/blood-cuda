@@ -75,14 +75,6 @@ priv fn triple(d: Descriptor, key: i32) -> [u32; 3] needs { Library } fails { Er
     [values[0].to_u32(), values[1].to_u32(), values[2].to_u32()]
 }
 
-priv fn identifier(name: str) -> bool {
-    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
-    for byte in std.bytes.of_str(name) {
-        if byte != '_' && !std.text.is_ascii_alnum(byte) { return false }
-    }
-    true
-}
-
 priv fn symbol(d: Descriptor, key: i32) -> str needs { Library } fails { Error } {
     let op = "${prefix(d.family)}GetTraitStr"
     let count = resolve(d.lib, "${op}Size")?
@@ -98,6 +90,6 @@ priv fn symbol(d: Descriptor, key: i32) -> str needs { Library } fails { Error }
     if out.byte(size - 1) != 0 { fail .InvalidTraits }
     out.truncate(size - 1)
     let name = out.into_str_lossy()
-    if !identifier(name) { fail .InvalidTraits }
+    if !cuda.is_cpp17_identifier(name) { fail .InvalidTraits }
     name
 }

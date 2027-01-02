@@ -222,7 +222,7 @@ priv fn check_batch(req: mathdx.GemmRequirements) fails { Failure, mathdx.Error 
 
 priv fn check_names(req: mathdx.GemmRequirements)
     needs { nvrtc.Library } fails { Failure, mathdx.Error, nvrtc.Error } {
-    for bad in ["", "1Gemm", "bad-name", "blood_mathdx_gemm_detail", "float", req.symbol().to_owned()] {
+    for bad in ["", "1Gemm", "bad-name", "class", "and", "blood_mathdx_gemm_detail", "float", req.symbol().to_owned()] {
         if !((try req.cuda_header(bad)) is .Err(.InvalidIdentifier)) { fail .Contract }
     }
     for alias in ["Storage", "rows", "execute"] {

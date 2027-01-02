@@ -194,10 +194,10 @@ pub fn Cholesky.generate(spec: Cholesky) -> CholeskyCode needs { Library } fails
 /// and synchronize before factor, between factor and solve, and before reading b.
 /// Every thread in the block must call factor, check storage.info == 0 uniformly, and then call solve.
 /// # Errors
-/// InvalidIdentifier means name is not a valid ASCII identifier, matches a device symbol,
+/// InvalidIdentifier rejects a name that fails cuda.is_cpp17_identifier or matches a device symbol,
 /// the element type, or blood_mathdx_cholesky_detail.
 pub fn CholeskyRequirements.cuda_header(req: CholeskyRequirements, name: str = "Cholesky") -> str fails { Error } {
-    if !identifier(name) || name == CHOLESKY_DETAIL { fail .InvalidIdentifier }
+    if !cuda.is_cpp17_identifier(name) || name == CHOLESKY_DETAIL { fail .InvalidIdentifier }
     if name == req.factor_symbol || name == req.solve_symbol { fail .InvalidIdentifier }
     let value = value_type(req.spec.kind)
     if name == value { fail .InvalidIdentifier }

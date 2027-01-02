@@ -1,22 +1,15 @@
 /// Declare a generated block FFT for a CUDA C++ caller.
 namespace cufftdx
 
-priv fn identifier(name: str) -> bool {
-    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
-    for byte in std.bytes.of_str(name) {
-        if byte != '_' && !std.text.is_ascii_alnum(byte) { return false }
-    }
-    true
-}
-
 priv const DETAIL: str = "blood_cufftdx_detail"
 
 /// Generate a CUDA C++ header. Use a distinct, valid C++ type name for each FFT.
 /// Pass a 16-byte aligned shared buffer to execute. Synchronize the block before reuse.
 /// # Errors
-/// InvalidIdentifier means name is not a valid ASCII identifier, matches req.symbol(), or equals blood_cufftdx_detail.
+/// InvalidIdentifier rejects a name that fails cuda.is_cpp17_identifier, matches req.symbol(),
+/// or equals blood_cufftdx_detail.
 pub fn Requirements.cuda_header(req: Requirements, name: str = "FFT") -> str fails { Error } {
-    if !identifier(name) { fail .InvalidIdentifier }
+    if !cuda.is_cpp17_identifier(name) { fail .InvalidIdentifier }
     if name == req.symbol || name == DETAIL { fail .InvalidIdentifier }
     let value = if req.spec.precision is .Single { "float2" } else { "double2" }
     let scratch = if req.version == V032 { "char" } else { "void" }

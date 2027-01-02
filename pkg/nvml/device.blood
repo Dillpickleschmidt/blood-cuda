@@ -106,10 +106,10 @@ pub fn Device.memory(device: Device) -> Memory needs { Library } fails { Error }
             Library.memory_info_v2(api.memory_info_v2, device.handle, mut raw))?
         return Memory { total: raw.total, free: raw.free, used: raw.used, reserved: .Some(raw.reserved) }
     }
-    let func = require_symbol(api.memory_info, "nvmlDeviceGetMemoryInfo_v2")?
+    let operation = "nvmlDeviceGetMemoryInfo"
+    let func = require_symbol(api.memory_info, operation)?
     let raw = RawMemoryV1 { total: 0, free: 0, used: 0 }
-    check(api.error_string, "nvmlDeviceGetMemoryInfo",
-        Library.memory_info(func, device.handle, mut raw))?
+    check(api.error_string, operation, Library.memory_info(func, device.handle, mut raw))?
     Memory { total: raw.total, free: raw.free, used: raw.used, reserved: .None }
 }
 
@@ -129,9 +129,10 @@ pub fn Device.temperature(device: Device) -> Temperature needs { Library } fails
             Library.temperature_v(api.temperature_v, device.handle, mut raw))?
         return Temperature { celsius: raw.temperature }
     }
-    let func = require_symbol(api.temperature, "nvmlDeviceGetTemperatureV")?
+    let operation = "nvmlDeviceGetTemperature"
+    let func = require_symbol(api.temperature, operation)?
     let celsius = 0u32
-    check(api.error_string, "nvmlDeviceGetTemperature",
+    check(api.error_string, operation,
         Library.temperature(func, device.handle, TEMPERATURE_SENSOR_GPU, mut celsius))?
     parse_legacy_temperature(celsius)?
 }

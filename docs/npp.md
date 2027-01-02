@@ -39,7 +39,8 @@ The view ends at the last pixel of the last row. The input and output spans must
 
 - `abs_diff_u8` writes the absolute difference between corresponding pixels.
 - `compare_const_u8` writes 255 for each match and zero elsewhere.
-- `resize_u8` supports `.Nearest` and `.Linear` interpolation. The other operations require equal dimensions.
+- `resize_u8` uses NPP for `.Nearest` and `.Linear` interpolation. Downscaled pixel values can differ between NPP 13 releases.
+  The other operations require equal dimensions.
 
 ## Label connected regions
 

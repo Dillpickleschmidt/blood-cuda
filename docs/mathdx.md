@@ -35,7 +35,8 @@ let launch = req.launch(batch)?
    The result owns the requirements and the LTO IR after the native descriptors close.
 2. Include the header in your kernel and pass `headers` to `nvrtc.compile_lto`.
    Use a distinct CUDA C++ type name, such as `req.cuda_header("SecondGemm")?`, for each additional layout.
-   NVRTC checks keywords and name conflicts in your source.
+   The generator rejects invalid ASCII identifiers, C++17 keywords, and alternative operator tokens.
+   Avoid names that conflict with macros, types, or additional keywords in your source.
 3. Pass the caller IR and each `code.lto_ir()` to nvJitLink for the same device.
    For Cholesky, also put `nvjitlink.Fatbin { name: "cusolverdx", data: code.fatbin() }` in `nvjitlink.Program.libraries`.
    Keep the code alive until linking finishes.

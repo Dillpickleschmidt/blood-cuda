@@ -14,11 +14,10 @@ priv struct FrameInputs {
     a: [u8; 16]
     b: [u8; 16]
     want_small: [u8; 4]
-    want_labels: [u32; 16]
     tag: str
 }
 
-priv fn check_partition_eq(gpu: [u32], host: [u32], label: str)
+priv fn check_partition_eq(gpu: [u32], host: [u8], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(gpu.len() == host.len(), "$label label count mismatch")?
     let n = gpu.len()
@@ -94,7 +93,7 @@ priv fn check_components_direct(mut ctx: cuda.Context, queue: cuda.Stream)
     pixels.upload(ctx, pack_pitched(zeros, src_spec, SRC_POISON))?
     cuda.sync(ctx)?
     let z_labels = run_label_check(target, src, dst, opt8)?
-    check_partition_eq(z_labels, [0u32; 20], "One region of zero-valued pixels")?
+    check_partition_eq(z_labels, zeros, "One region of zero-valued pixels")?
 }
 
 priv fn replay_frames() -> [FrameInputs; 2] {
@@ -102,35 +101,23 @@ priv fn replay_frames() -> [FrameInputs; 2] {
         FrameInputs {
             a: [
                 40, 40, 10, 10,
-                40, 10, 10, 10,
-                10, 10, 10, 45,
+                40, 40, 10, 10,
+                10, 10, 45, 45,
                 10, 10, 45, 45
             ],
             b: [10; 16],
-            want_small: [191, 0, 0, 191],
-            want_labels: [
-                1, 1, 0, 0,
-                1, 0, 0, 0,
-                0, 0, 0, 2,
-                0, 0, 2, 2
-            ],
+            want_small: [255, 0, 0, 255],
             tag: "frame1",
         },
         FrameInputs {
             a: [
                 10, 10, 50, 50,
-                10, 50, 50, 10,
-                50, 50, 10, 10,
-                50, 10, 10, 10
+                10, 10, 50, 50,
+                50, 50, 50, 50,
+                50, 50, 50, 50
             ],
             b: [20; 16],
-            want_small: [64, 191, 191, 0],
-            want_labels: [
-                0, 0, 1, 1,
-                0, 1, 1, 2,
-                1, 1, 2, 2,
-                1, 2, 2, 2
-            ],
+            want_small: [0, 255, 255, 255],
             tag: "frame2",
         },
     ]
@@ -151,7 +138,7 @@ priv fn verify_frame(ctx: cuda.Context, outs: GraphOutputs, frame: FrameInputs)
 
     let got_lbl: [u32; 16] = [0; 16]
     outs.labels.download_u32(ctx, mut got_lbl)?
-    check_partition_eq(got_lbl, frame.want_labels, "${frame.tag} labels")?
+    check_partition_eq(got_lbl, want_mask, "${frame.tag} has one 8-connected region per value")?
 }
 
 priv fn check_images_graph(mut ctx: cuda.Context, queue: cuda.Stream)

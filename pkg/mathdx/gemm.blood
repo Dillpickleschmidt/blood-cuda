@@ -148,7 +148,7 @@ pub fn Gemm.generate(spec: Gemm) -> Generated<GemmRequirements> needs { Library 
 }
 
 priv fn gemm_valid_alias(req: GemmRequirements, name: str) -> bool {
-    if !identifier(name) { return false }
+    if !cuda.is_cpp17_identifier(name) { return false }
     if name == req.symbol || name == GEMM_DETAIL { return false }
     name != value_type(req.spec.kind)
 }
@@ -157,7 +157,8 @@ priv fn gemm_valid_alias(req: GemmRequirements, name: str) -> bool {
 /// Place Storage in 16-byte aligned shared memory, synchronize the block before execute,
 /// call execute from every thread in the block, and synchronize again before reading s.c.
 /// # Errors
-/// InvalidIdentifier means name is not a valid ASCII identifier or collides with a header symbol.
+/// InvalidIdentifier rejects a name that fails cuda.is_cpp17_identifier or matches req.symbol(),
+/// the element type, or blood_mathdx_gemm_detail.
 pub fn GemmRequirements.cuda_header(req: GemmRequirements, name: str = "Gemm") -> str fails { Error } {
     if !gemm_valid_alias(req, name) { fail .InvalidIdentifier }
     let s = req.spec

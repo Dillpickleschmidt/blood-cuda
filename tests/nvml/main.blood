@@ -138,8 +138,8 @@ priv fn check_metric_errors(mode: str) needs { nvml.Library } fails { nvml.Error
             "gpu-lost" => expect_err(try dev.power(), .GpuLost)?,
             "bad-utilization" => expect_err(try dev.utilization(), .InvalidResponse)?,
             "missing-power" => expect_err(try dev.power(), .MissingSymbol("nvmlDeviceGetPowerUsage"))?,
-            "missing-memory" => expect_err(try dev.memory(), .MissingSymbol("nvmlDeviceGetMemoryInfo_v2"))?,
-            "missing-temp" => expect_err(try dev.temperature(), .MissingSymbol("nvmlDeviceGetTemperatureV"))?,
+            "missing-memory" => expect_err(try dev.memory(), .MissingSymbol("nvmlDeviceGetMemoryInfo"))?,
+            "missing-temp" => expect_err(try dev.temperature(), .MissingSymbol("nvmlDeviceGetTemperature"))?,
             _ => fail .UnknownMode
         }
     }?

@@ -146,7 +146,7 @@ pub fn Philox.generate(spec: Philox) -> Generated<PhiloxRequirements> needs { Li
 }
 
 priv fn philox_valid_name(req: PhiloxRequirements, name: str) -> bool {
-    if !identifier(name) { return false }
+    if !cuda.is_cpp17_identifier(name) { return false }
     for reserved in [PHILOX_DETAIL, "uint4", "float4"] {
         if name == reserved { return false }
     }
@@ -194,8 +194,8 @@ priv fn philox_next_method(dist: Distribution, gen: str) -> str {
 /// Initialize each instance with seed, subsequence, and 4-output counter offset.
 /// The destructor frees the state on scope exit. Copy and move operations are deleted.
 /// # Errors
-/// InvalidIdentifier means name is not a valid ASCII identifier or collides with
-/// blood_mathdx_philox_detail, uint4, float4, or one of the device symbols.
+/// InvalidIdentifier rejects a name that fails cuda.is_cpp17_identifier or matches
+/// blood_mathdx_philox_detail, uint4, float4, or a device symbol.
 pub fn PhiloxRequirements.cuda_header(req: PhiloxRequirements, name: str = "Philox") -> str fails { Error } {
     if !philox_valid_name(req, name) { fail .InvalidIdentifier }
     let value = philox_value_type(req.spec.distribution)
