@@ -1,0 +1,13 @@
+Package {
+    name: "cub"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "blood_cub_sum",
+            "blood_cub_select_flagged"
+        ]
+        linux: Link { libs: ["blood_cub", "cudart", "stdc++"] }
+    }
+}

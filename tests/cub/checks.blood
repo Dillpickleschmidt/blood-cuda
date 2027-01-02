@@ -1,0 +1,303 @@
+/// Exercise CUB reduce, inclusive and exclusive scan, and flagged select directly and in graph replay.
+namespace test_cub
+
+priv struct SuiteBuffers {
+    f_in: cuda.DeviceView<f32>
+    f_out: cuda.DeviceView<f32>
+    f_scalar: cuda.DeviceView<f32>
+    u_in: cuda.DeviceView<u32>
+    u_out: cuda.DeviceView<u32>
+    u_scalar: cuda.DeviceView<u32>
+    flags: cuda.DeviceView<u8>
+    selected: cuda.DeviceView<u64>
+    scratch: cuda.Buffer
+}
+
+priv fn query_peak_scratch(ctx: cuda.Context, queue: cuda.Stream, count: u64) -> u64
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let peak = 0u64
+    cuda.with_native_stream(ctx, queue) { stream =>
+        for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
+            peak = std.num.max(peak, cub.sum<f32>(stream, op, count)?.scratch_bytes())
+            peak = std.num.max(peak, cub.sum<u32>(stream, op, count)?.scratch_bytes())
+        }
+        peak = std.num.max(peak, cub.select_flagged<f32>(stream, count)?.scratch_bytes())
+        peak = std.num.max(peak, cub.select_flagged<u32>(stream, count)?.scratch_bytes())
+    }?
+    expect(peak > 0, "Queried scratch size must be positive")?
+    peak
+}
+
+priv fn free_suite(mut ctx: cuda.Context, bufs: SuiteBuffers) needs { cuda.Driver } fails { cuda.Error } {
+    cuda.free(mut ctx, bufs.f_in.raw())?
+    cuda.free(mut ctx, bufs.f_out.raw())?
+    cuda.free(mut ctx, bufs.f_scalar.raw())?
+    cuda.free(mut ctx, bufs.u_in.raw())?
+    cuda.free(mut ctx, bufs.u_out.raw())?
+    cuda.free(mut ctx, bufs.u_scalar.raw())?
+    cuda.free(mut ctx, bufs.flags.raw())?
+    cuda.free(mut ctx, bufs.selected.raw())?
+    cuda.free(mut ctx, bufs.scratch)?
+}
+
+priv fn alloc_suite(mut ctx: cuda.Context, count: u64, scratch_bytes: u64) -> SuiteBuffers
+    needs { cuda.Driver } fails { cuda.Error } {
+    let f_in = cuda.allocate_typed<f32>(mut ctx, count)?
+    errdefer { let _ = try cuda.free(mut ctx, f_in.raw()) }
+    let f_out = cuda.allocate_typed<f32>(mut ctx, count)?
+    errdefer { let _ = try cuda.free(mut ctx, f_out.raw()) }
+    let f_scalar = cuda.allocate_typed<f32>(mut ctx, 1)?
+    errdefer { let _ = try cuda.free(mut ctx, f_scalar.raw()) }
+    let u_in = cuda.allocate_typed<u32>(mut ctx, count)?
+    errdefer { let _ = try cuda.free(mut ctx, u_in.raw()) }
+    let u_out = cuda.allocate_typed<u32>(mut ctx, count)?
+    errdefer { let _ = try cuda.free(mut ctx, u_out.raw()) }
+    let u_scalar = cuda.allocate_typed<u32>(mut ctx, 1)?
+    errdefer { let _ = try cuda.free(mut ctx, u_scalar.raw()) }
+    let flags = cuda.allocate_typed<u8>(mut ctx, count)?
+    errdefer { let _ = try cuda.free(mut ctx, flags.raw()) }
+    let selected = cuda.allocate_typed<u64>(mut ctx, 1)?
+    errdefer { let _ = try cuda.free(mut ctx, selected.raw()) }
+    let scratch = cuda.allocate(mut ctx, scratch_bytes)?
+    SuiteBuffers { f_in, f_out, f_scalar, u_in, u_out, u_scalar, flags, selected, scratch }
+}
+
+priv fn upload_suite(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
+    needs { cuda.Driver } fails { cuda.Error } {
+    bufs.f_in.upload_f32(ctx, data.f32_values)?
+    bufs.u_in.upload_u32(ctx, data.u32_values)?
+    bufs.flags.upload(ctx, data.flags)?
+    cuda.sync(ctx)?
+}
+
+priv fn verify_reduce(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let f_got = download_f32_vec(ctx, bufs.f_scalar, 1)?
+    expect(close_f32(f_got[0], ref_reduce_f32(data.f32_values)), "f32 reduce sum mismatch")?
+    let u_got = download_u32(ctx, bufs.u_scalar, 1)?
+    expect(u_got[0] == ref_reduce_u32(data.u32_values), "u32 reduce sum mismatch")?
+}
+
+priv fn verify_scan(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData, op: cub.SumOp)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let count = data.f32_values.len()
+    check_f32_vec(download_f32_vec(ctx, bufs.f_out, count)?,
+        ref_scan_f32(data.f32_values, op), "f32 scan")?
+    check_u32_vec(download_u32(ctx, bufs.u_out, count)?,
+        ref_scan_u32(data.u32_values, op), "u32 scan")?
+}
+
+priv fn verify_select_f32(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let want = ref_select(data.f32_values, data.flags)
+    let got_count = download_u64_scalar(ctx, bufs.selected)?
+    expect(got_count == want.count, "f32 select count mismatch")?
+    if got_count > 0 {
+        check_f32_bits(download_f32_vec(ctx, bufs.f_out, got_count)?, want.values, "f32 select")?
+    }
+}
+
+priv fn verify_select_u32(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let want = ref_select(data.u32_values, data.flags)
+    let got_count = download_u64_scalar(ctx, bufs.selected)?
+    expect(got_count == want.count, "u32 select count mismatch")?
+    if got_count > 0 {
+        check_u32_vec(download_u32(ctx, bufs.u_out, got_count)?, want.values, "u32 select")?
+    }
+}
+
+priv fn check_direct_and_inplace(ctx: cuda.Context, queue: cuda.Stream,
+    bufs: SuiteBuffers, count: u64)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let data = make_data(count, 0)
+    upload_suite(ctx, bufs, data)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red_f = cub.sum<f32>(stream, .Reduce, count)?
+        let red_u = cub.sum<u32>(stream, .Reduce, count)?
+        expect(red_f.count() == count && red_f.op() is .Reduce,
+            "SumPlan metadata must match requested count and op")?
+        red_f.run(bufs.f_in, bufs.f_scalar, bufs.scratch)?
+        red_u.run(bufs.u_in, bufs.u_scalar, bufs.scratch)?
+        cuda.finish(ctx, queue)?
+        verify_reduce(ctx, bufs, data)?
+
+        for op in [cub.SumOp.InclusiveScan, .ExclusiveScan] {
+            let scan_f = cub.sum<f32>(stream, op, count)?
+            let scan_u = cub.sum<u32>(stream, op, count)?
+            expect(scan_f.op() == op && scan_u.op() == op, "Scan op metadata must match")?
+            scan_f.run(bufs.f_in, bufs.f_out, bufs.scratch)?
+            scan_u.run(bufs.u_in, bufs.u_out, bufs.scratch)?
+            cuda.finish(ctx, queue)?
+            verify_scan(ctx, bufs, data, op)?
+
+            bufs.f_out.upload_f32(ctx, data.f32_values)?
+            bufs.u_out.upload_u32(ctx, data.u32_values)?
+            cuda.sync(ctx)?
+            scan_f.run(bufs.f_out, bufs.f_out, bufs.scratch)?
+            scan_u.run(bufs.u_out, bufs.u_out, bufs.scratch)?
+            cuda.finish(ctx, queue)?
+            verify_scan(ctx, bufs, data, op)?
+        }
+    }?
+}
+
+priv fn check_select_variants(ctx: cuda.Context, queue: cuda.Stream,
+    bufs: SuiteBuffers, count: u64)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let sel_f = cub.select_flagged<f32>(stream, count)?
+        let sel_u = cub.select_flagged<u32>(stream, count)?
+        expect(sel_f.count() == count && sel_u.count() == count, "SelectPlan count must match")?
+        let f_in = cub.FlaggedInput { values: bufs.f_in, flags: bufs.flags }
+        let f_out = cub.SelectOutput { values: bufs.f_out, count: bufs.selected }
+        let u_in = cub.FlaggedInput { values: bufs.u_in, flags: bufs.flags }
+        let u_out = cub.SelectOutput { values: bufs.u_out, count: bufs.selected }
+        for flags in [Flags.Mixed, .AllZero, .AllNonzero] {
+            let data = make_data(count, 0, flags)
+            upload_suite(ctx, bufs, data)?
+            bufs.selected.upload_u64(ctx, [999999u64])?
+            cuda.sync(ctx)?
+            sel_f.run(f_in, f_out, bufs.scratch)?
+            cuda.finish(ctx, queue)?
+            verify_select_f32(ctx, bufs, data)?
+
+            bufs.selected.upload_u64(ctx, [999999u64])?
+            cuda.sync(ctx)?
+            sel_u.run(u_in, u_out, bufs.scratch)?
+            cuda.finish(ctx, queue)?
+            verify_select_u32(ctx, bufs, data)?
+        }
+    }?
+}
+
+priv fn check_graph_reduce_scan(ctx: cuda.Context, queue: cuda.Stream,
+    bufs: SuiteBuffers, count: u64)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let target = cuda.on(ctx, queue)
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red_f = cub.sum<f32>(stream, .Reduce, count)?
+        let red_u = cub.sum<u32>(stream, .Reduce, count)?
+        let inc_f = cub.sum<f32>(stream, .InclusiveScan, count)?
+        let inc_u = cub.sum<u32>(stream, .InclusiveScan, count)?
+        cuda.with_graph(target, { _ =>
+            red_f.run(bufs.f_in, bufs.f_scalar, bufs.scratch)?
+            red_u.run(bufs.u_in, bufs.u_scalar, bufs.scratch)?
+            inc_f.run(bufs.f_in, bufs.f_out, bufs.scratch)?
+            inc_u.run(bufs.u_in, bufs.u_out, bufs.scratch)?
+        }) { graph =>
+            for variant in [1u64, 4u64] {
+                let data = make_data(count, variant)
+                upload_suite(ctx, bufs, data)?
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                verify_reduce(ctx, bufs, data)?
+                verify_scan(ctx, bufs, data, .InclusiveScan)?
+            }
+        }?
+        let exc_f = cub.sum<f32>(stream, .ExclusiveScan, count)?
+        let exc_u = cub.sum<u32>(stream, .ExclusiveScan, count)?
+        cuda.with_graph(target, { _ =>
+            exc_f.run(bufs.f_in, bufs.f_out, bufs.scratch)?
+            exc_u.run(bufs.u_in, bufs.u_out, bufs.scratch)?
+        }) { graph =>
+            for variant in [5u64, 6u64] {
+                let data = make_data(count, variant)
+                upload_suite(ctx, bufs, data)?
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                verify_scan(ctx, bufs, data, .ExclusiveScan)?
+            }
+        }?
+    }?
+}
+
+priv fn check_graph_select(ctx: cuda.Context, queue: cuda.Stream,
+    bufs: SuiteBuffers, count: u64)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let target = cuda.on(ctx, queue)
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let sel_f = cub.select_flagged<f32>(stream, count)?
+        let sel_u = cub.select_flagged<u32>(stream, count)?
+        let f_in = cub.FlaggedInput { values: bufs.f_in, flags: bufs.flags }
+        let f_out = cub.SelectOutput { values: bufs.f_out, count: bufs.selected }
+        let u_in = cub.FlaggedInput { values: bufs.u_in, flags: bufs.flags }
+        let u_out = cub.SelectOutput { values: bufs.u_out, count: bufs.selected }
+        cuda.with_graph(target, { _ =>
+            sel_f.run(f_in, f_out, bufs.scratch)?
+        }) { graph =>
+            for flags in [Flags.Mixed, .AllZero, .AllNonzero] {
+                let data = make_data(count, 1, flags)
+                upload_suite(ctx, bufs, data)?
+                bufs.selected.upload_u64(ctx, [777777u64])?
+                cuda.sync(ctx)?
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                verify_select_f32(ctx, bufs, data)?
+            }
+        }?
+        cuda.with_graph(target, { _ =>
+            sel_u.run(u_in, u_out, bufs.scratch)?
+        }) { graph =>
+            for flags in [Flags.Mixed, .AllZero, .AllNonzero] {
+                let data = make_data(count, 1, flags)
+                upload_suite(ctx, bufs, data)?
+                bufs.selected.upload_u64(ctx, [777777u64])?
+                cuda.sync(ctx)?
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                verify_select_u32(ctx, bufs, data)?
+            }
+        }?
+    }?
+}
+
+pub fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let need = 0u64
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red = cub.sum<u32>(stream, .Reduce, 4)?
+        need = red.scratch_bytes()
+        for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
+            let max_sum = cub.sum<u32>(stream, op, cub.MAX_SUM_COUNT)?
+            expect(max_sum.scratch_bytes() > 0, "MAX_SUM_COUNT query must report positive scratch")?
+        }
+        for big in [cub.MAX_SUM_COUNT + 1, cub.MAX_SELECT_COUNT] {
+            let large = cub.select_flagged<u32>(stream, big)?
+            expect(large.scratch_bytes() > 0, "64-bit select query must report positive scratch")?
+        }
+    }?
+    let slab_size = std.num.max(need + 512, 1024u64)
+    let slab = cuda.allocate(mut ctx, slab_size)?
+    defer cuda.free(mut ctx, slab)?
+    let wide_work = cuda.slice(slab, 0, slab_size)?
+    let data_offset = ((need + 255) / 256) * 256
+    let wide_in = cuda.device_view<u32>(ctx, cuda.slice(slab, data_offset, 64)?)?
+    let scalar_out = cuda.device_view<u32>(ctx, cuda.slice(slab, data_offset + 16, 4)?)?
+    wide_in.slice(0, 4)?.upload_u32(ctx, [10u32, 20u32, 30u32, 40u32])?
+    cuda.sync(ctx)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red = cub.sum<u32>(stream, .Reduce, 4)?
+        red.run(wide_in, scalar_out, wide_work)?
+    }?
+    let got = download_u32(ctx, scalar_out, 1)?
+    expect(got[0] == 100u32, "Active-range non-overlapping reduction must compute 100")?
+}
+
+pub fn check_size(mut ctx: cuda.Context, queue: cuda.Stream, count: u64)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let scratch_bytes = query_peak_scratch(ctx, queue, count)?
+    let bufs = alloc_suite(mut ctx, count, scratch_bytes)?
+    defer free_suite(mut ctx, bufs)?
+    check_direct_and_inplace(ctx, queue, bufs, count)?
+    check_select_variants(ctx, queue, bufs, count)?
+    check_graph_reduce_scan(ctx, queue, bufs, count)?
+    check_graph_select(ctx, queue, bufs, count)?
+}

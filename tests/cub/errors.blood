@@ -1,0 +1,303 @@
+/// Verify CUB count, capacity, alignment, alias, expired-buffer, foreign-context, and nested-context rejections.
+namespace test_cub
+
+priv struct ErrorPool {
+    root: cuda.Buffer
+    values: cuda.DeviceView<u32>
+    other: cuda.DeviceView<u32>
+    flags: cuda.DeviceView<u8>
+    selected: cuda.DeviceView<u64>
+    scratch: cuda.Buffer
+}
+
+@derive(Copy)
+priv enum Action {
+    QuerySumF32(view cuda.NativeStream, cub.SumOp, u64)
+    QuerySumU32(view cuda.NativeStream, cub.SumOp, u64)
+    QuerySelectF32(view cuda.NativeStream, u64)
+    QuerySelectU32(view cuda.NativeStream, u64)
+    RunSum(cub.SumPlan<u32>, cuda.DeviceView<u32>, cuda.DeviceView<u32>, cuda.Buffer)
+    RunSelect(cub.SelectPlan<u32>, cub.FlaggedInput<u32>, cub.SelectOutput<u32>, cuda.Buffer)
+}
+
+priv fn alloc_error_pool(mut ctx: cuda.Context, scratch_bytes: u64) -> ErrorPool
+    needs { cuda.Driver } fails { cuda.Error } {
+    let slab_bytes = std.num.max(scratch_bytes + 4096, 8192u64)
+    let root = cuda.allocate(mut ctx, slab_bytes)?
+    errdefer { let _ = try cuda.free(mut ctx, root) }
+    let values = cuda.device_view<u32>(ctx, cuda.slice(root, 0, 64)?)?
+    let other = cuda.device_view<u32>(ctx, cuda.slice(root, 256, 64)?)?
+    let flags = cuda.device_view<u8>(ctx, cuda.slice(root, 512, 64)?)?
+    let selected = cuda.device_view<u64>(ctx, cuda.slice(root, 768, 16)?)?
+    let scratch = cuda.slice(root, 1024, slab_bytes - 1024)?
+    ErrorPool { root, values, other, flags, selected, scratch }
+}
+
+priv fn run_action(action: Action)
+    needs { cuda.Driver, cub.Library, std.Unsafe } fails { cuda.Error, cub.Error } {
+    match action {
+        .QuerySumF32(stream, op, count) => { let _ = cub.sum<f32>(stream, op, count)? },
+        .QuerySumU32(stream, op, count) => { let _ = cub.sum<u32>(stream, op, count)? },
+        .QuerySelectF32(stream, count) => { let _ = cub.select_flagged<f32>(stream, count)? },
+        .QuerySelectU32(stream, count) => { let _ = cub.select_flagged<u32>(stream, count)? },
+        .RunSum(plan, input, output, scratch) => plan.run(input, output, scratch)?,
+        .RunSelect(plan, input, output, scratch) => plan.run(input, output, scratch)?,
+    }
+}
+
+priv fn expect_cub_err(action: Action, want: cub.Error, label: str)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let ok = try {
+        run_action(action)?
+        false
+    } catch {
+        cub.Error.Capacity => want == .Capacity,
+        cub.Error.Misaligned => want == .Misaligned,
+        cub.Error.Overlap => want == .Overlap,
+        cub.Error.Workspace(n) => want == .Workspace(n),
+        cub.Error.InvalidCount => want == .InvalidCount,
+        cub.Error.Status(c) => want == .Status(c),
+        _ => ?,
+    }
+    expect(ok, label)?
+}
+
+priv fn expect_cuda_err(action: Action, want: cuda.Error, label: str)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let ok = try {
+        run_action(action)?
+        false
+    } catch {
+        cuda.Error.InvalidBuffer => want == .InvalidBuffer,
+        cuda.Error.WrongContext => want == .WrongContext,
+        _ => ?,
+    }
+    expect(ok, label)?
+}
+
+priv fn check_bad_counts(stream: cuda.NativeStream)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    for bad in [0u64, cub.MAX_SUM_COUNT + 1, std.u64.MAX] {
+        for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
+            expect_cub_err(.QuerySumF32(stream, op, bad), .InvalidCount,
+                "sum<f32> must reject bad count")?
+            expect_cub_err(.QuerySumU32(stream, op, bad), .InvalidCount,
+                "sum<u32> must reject bad count")?
+        }
+    }
+    for bad in [0u64, cub.MAX_SELECT_COUNT + 1, std.u64.MAX] {
+        expect_cub_err(.QuerySelectF32(stream, bad), .InvalidCount,
+            "select_flagged must reject bad count")?
+    }
+}
+
+priv fn check_capacity_and_alignment(stream: cuda.NativeStream, pool: ErrorPool)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let red = cub.sum<u32>(stream, .Reduce, 16)?
+    let scan = cub.sum<u32>(stream, .InclusiveScan, 16)?
+    let sel = cub.select_flagged<u32>(stream, 16)?
+    let short_vals = pool.values.slice(0, 15)?
+    let empty_vals = pool.other.slice(0, 0)?
+    let short_flags = pool.flags.slice(0, 15)?
+    let empty_count = pool.selected.slice(0, 0)?
+    let ok_in = cub.FlaggedInput { values: pool.values, flags: pool.flags }
+    let ok_out = cub.SelectOutput { values: pool.other, count: pool.selected }
+
+    expect_cub_err(.RunSum(red, short_vals, pool.other, pool.scratch),
+        .Capacity, "reduce must reject short input")?
+    expect_cub_err(.RunSum(red, pool.values, empty_vals, pool.scratch),
+        .Capacity, "reduce must reject empty scalar output")?
+    expect_cub_err(.RunSum(scan, short_vals, pool.other, pool.scratch),
+        .Capacity, "scan must reject short input")?
+    expect_cub_err(.RunSum(scan, pool.values, empty_vals, pool.scratch),
+        .Capacity, "scan must reject short output")?
+    expect_cub_err(.RunSelect(sel, cub.FlaggedInput { values: short_vals, flags: pool.flags },
+        ok_out, pool.scratch), .Capacity, "select must reject short input")?
+    expect_cub_err(.RunSelect(sel, cub.FlaggedInput { values: pool.values, flags: short_flags },
+        ok_out, pool.scratch), .Capacity, "select must reject short flags")?
+    expect_cub_err(.RunSelect(sel, ok_in, cub.SelectOutput { values: short_vals, count: pool.selected },
+        pool.scratch), .Capacity, "select must reject short output")?
+    expect_cub_err(.RunSelect(sel, ok_in, cub.SelectOutput { values: pool.other, count: empty_count },
+        pool.scratch), .Capacity, "select must reject empty count output")?
+
+    let short_work = cuda.slice(pool.scratch, 0, sel.scratch_bytes() - 1)?
+    expect_cub_err(.RunSelect(sel, ok_in, ok_out, short_work),
+        .Workspace(sel.scratch_bytes()), "select must reject undersized scratch")?
+    let empty_work = cuda.slice(pool.scratch, 0, 0)?
+    expect_cub_err(.RunSum(red, pool.values, pool.other, empty_work),
+        .Workspace(red.scratch_bytes()), "reduce must reject zero-byte scratch")?
+
+    let misaligned_work = cuda.slice(pool.scratch, 4, sel.scratch_bytes())?
+    expect_cub_err(.RunSelect(sel, ok_in, ok_out, misaligned_work),
+        .Misaligned, "select must reject scratch misaligned below 256 bytes")?
+    expect_cub_err(.RunSum(scan, pool.values, pool.other, misaligned_work),
+        .Misaligned, "scan must reject scratch misaligned below 256 bytes")?
+}
+
+priv fn check_sum_aliases(stream: cuda.NativeStream, pool: ErrorPool)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let red = cub.sum<u32>(stream, .Reduce, 8)?
+    let inc = cub.sum<u32>(stream, .InclusiveScan, 8)?
+    let exc = cub.sum<u32>(stream, .ExclusiveScan, 8)?
+    let a = pool.values.slice(0, 8)?
+    let b = pool.values.slice(1, 8)?
+    let c = pool.other.slice(0, 8)?
+    let work_need = std.num.max(red.scratch_bytes(),
+        std.num.max(inc.scratch_bytes(), exc.scratch_bytes()))
+    let work_on_in = cuda.slice(pool.root, 0, 256 + work_need)?
+    let work_on_out = cuda.slice(pool.root, 256, 256 + work_need)?
+
+    expect_cub_err(.RunSum(red, a, a.slice(0, 1)?, pool.scratch),
+        .Overlap, "reduce must reject output aliasing input")?
+    expect_cub_err(.RunSum(red, a, a.slice(3, 1)?, pool.scratch),
+        .Overlap, "reduce must reject output inside input")?
+    expect_cub_err(.RunSum(red, a, c, work_on_in),
+        .Overlap, "reduce must reject scratch overlapping input")?
+    expect_cub_err(.RunSum(red, a, c, work_on_out),
+        .Overlap, "reduce must reject scratch overlapping output")?
+
+    for plan in [inc, exc] {
+        expect_cub_err(.RunSum(plan, a, b, pool.scratch),
+            .Overlap, "scan must reject forward partial overlap")?
+        expect_cub_err(.RunSum(plan, b, a, pool.scratch),
+            .Overlap, "scan must reject backward partial overlap")?
+        expect_cub_err(.RunSum(plan, a, c, work_on_in),
+            .Overlap, "scan must reject scratch overlapping input")?
+        expect_cub_err(.RunSum(plan, a, c, work_on_out),
+            .Overlap, "scan must reject scratch overlapping output")?
+    }
+}
+
+priv fn check_select_aliases(ctx: cuda.Context, stream: cuda.NativeStream, pool: ErrorPool)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let sel = cub.select_flagged<u32>(stream, 8)?
+    let in_v = pool.values.slice(0, 8)?
+    let out_v = pool.other.slice(0, 8)?
+    let flg = pool.flags.slice(0, 8)?
+    let cnt = pool.selected.slice(0, 1)?
+    let base_in = cub.FlaggedInput { values: in_v, flags: flg }
+    let base_out = cub.SelectOutput { values: out_v, count: cnt }
+    let flags_on_out = cuda.device_view<u8>(ctx, cuda.slice(pool.root, 256, 8)?)?
+    let cnt_on_out = cuda.device_view<u64>(ctx, cuda.slice(pool.root, 256, 8)?)?
+    let cnt_on_in = cuda.device_view<u64>(ctx, cuda.slice(pool.root, 0, 8)?)?
+    let cnt_on_flg = cuda.device_view<u64>(ctx, cuda.slice(pool.root, 512, 8)?)?
+    let cnt_on_work = cuda.device_view<u64>(ctx, cuda.slice(pool.root, 1024, 8)?)?
+    let work_on_in = cuda.slice(pool.root, 0, 256 + sel.scratch_bytes())?
+    let work_on_out = cuda.slice(pool.root, 256, 256 + sel.scratch_bytes())?
+    let work_on_flg = cuda.slice(pool.root, 512, 256 + sel.scratch_bytes())?
+
+    expect_cub_err(.RunSelect(sel, base_in, cub.SelectOutput { values: in_v, count: cnt },
+        pool.scratch), .Overlap, "select must reject output aliasing input")?
+    expect_cub_err(.RunSelect(sel, cub.FlaggedInput { values: in_v, flags: flags_on_out },
+        base_out, pool.scratch), .Overlap, "select must reject output overlapping flags")?
+    expect_cub_err(.RunSelect(sel, base_in, cub.SelectOutput { values: out_v, count: cnt_on_out },
+        pool.scratch), .Overlap, "select must reject output overlapping count")?
+    expect_cub_err(.RunSelect(sel, base_in, base_out, work_on_out),
+        .Overlap, "select must reject output overlapping scratch")?
+    expect_cub_err(.RunSelect(sel, base_in, cub.SelectOutput { values: out_v, count: cnt_on_in },
+        pool.scratch), .Overlap, "select must reject count overlapping input")?
+    expect_cub_err(.RunSelect(sel, base_in, cub.SelectOutput { values: out_v, count: cnt_on_flg },
+        pool.scratch), .Overlap, "select must reject count overlapping flags")?
+    expect_cub_err(.RunSelect(sel, base_in, cub.SelectOutput { values: out_v, count: cnt_on_work },
+        pool.scratch), .Overlap, "select must reject count overlapping scratch")?
+    expect_cub_err(.RunSelect(sel, base_in, base_out, work_on_in),
+        .Overlap, "select must reject scratch overlapping input")?
+    expect_cub_err(.RunSelect(sel, base_in, base_out, work_on_flg),
+        .Overlap, "select must reject scratch overlapping flags")?
+}
+
+priv fn check_nested_context_on(ctx: cuda.Context, queue: cuda.Stream, pool: ErrorPool, label: str)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let in_v = pool.values.slice(0, 8)?
+    let out_v = pool.other.slice(0, 8)?
+    let flg = pool.flags.slice(0, 8)?
+    let cnt = pool.selected.slice(0, 1)?
+    let sentinel_vals = [101u32, 102u32, 103u32, 104u32, 105u32, 106u32, 107u32, 108u32]
+    in_v.upload_u32(ctx, [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])?
+    out_v.upload_u32(ctx, sentinel_vals)?
+    flg.upload(ctx, [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])?
+    cnt.upload_u64(ctx, [888888u64])?
+    cuda.sync(ctx)?
+
+    let sel_in = cub.FlaggedInput { values: in_v, flags: flg }
+    let sel_out = cub.SelectOutput { values: out_v, count: cnt }
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red = cub.sum<u32>(stream, .Reduce, 8)?
+        let inc = cub.sum<u32>(stream, .InclusiveScan, 8)?
+        let exc = cub.sum<u32>(stream, .ExclusiveScan, 8)?
+        let sel = cub.select_flagged<u32>(stream, 8)?
+        cuda.with_context(0) { _ =>
+            for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
+                expect_cuda_err(.QuerySumU32(stream, op, 8), .WrongContext,
+                    "$label: sum query must fail with WrongContext")?
+            }
+            expect_cuda_err(.QuerySelectU32(stream, 8), .WrongContext,
+                "$label: select query must fail with WrongContext")?
+            for plan in [red, inc, exc] {
+                expect_cuda_err(.RunSum(plan, in_v, out_v, pool.scratch), .WrongContext,
+                    "$label: sum run must fail with WrongContext")?
+            }
+            expect_cuda_err(.RunSelect(sel, sel_in, sel_out, pool.scratch), .WrongContext,
+                "$label: select run must fail with WrongContext")?
+        }?
+        check_u32_vec(download_u32(ctx, out_v, 8)?, sentinel_vals, "$label: outputs must stay unchanged")?
+        expect(download_u64_scalar(ctx, cnt)? == 888888u64, "$label: count must stay unchanged")?
+        red.run(in_v, out_v.slice(0, 1)?, pool.scratch)?
+    }?
+    let after = download_u32(ctx, out_v.slice(0, 1)?, 1)?
+    expect(after[0] == 36u32, "$label: outer plan must run after nested context exits")?
+}
+
+priv fn check_expired_and_foreign(mut ctx: cuda.Context, queue: cuda.Stream, pool: ErrorPool)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let temp = cuda.allocate_typed<u32>(mut ctx, 8)?
+    cuda.free(mut ctx, temp.raw())?
+    let temp_scratch = cuda.allocate(mut ctx, 4096)?
+    cuda.free(mut ctx, temp_scratch)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let red = cub.sum<u32>(stream, .Reduce, 8)?
+        expect_cuda_err(.RunSum(red, temp, pool.other, pool.scratch),
+            .InvalidBuffer, "reduce must reject expired input buffer")?
+        expect_cuda_err(.RunSum(red, pool.values, pool.other, temp_scratch),
+            .InvalidBuffer, "reduce must reject expired scratch buffer")?
+    }?
+
+    cuda.with_context(0) { mut ctx2 =>
+        let buf = cuda.allocate_typed<u32>(mut ctx2, 8)?
+        defer cuda.free(mut ctx2, buf.raw())?
+        cuda.with_stream(mut ctx2) { inner2, queue2 =>
+            cuda.with_native_stream(inner2, queue2) { stream2 =>
+                let red2 = cub.sum<u32>(stream2, .Reduce, 8)?
+                expect_cuda_err(.RunSum(red2, pool.values, buf, pool.scratch),
+                    .InvalidBuffer, "plan in second context must reject foreign buffers")?
+            }?
+        }?
+    }?
+}
+
+pub fn check_all_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let need = 0u64
+    cuda.with_native_stream(ctx, queue) { stream =>
+        check_bad_counts(stream)?
+        need = cub.select_flagged<u32>(stream, 16)?.scratch_bytes()
+    }?
+    let pool = alloc_error_pool(mut ctx, need)?
+    defer cuda.free(mut ctx, pool.root)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        check_capacity_and_alignment(stream, pool)?
+        check_sum_aliases(stream, pool)?
+        check_select_aliases(ctx, stream, pool)?
+    }?
+    check_nested_context_on(ctx, queue, pool, "nonblocking stream")?
+    check_nested_context_on(ctx, cuda.default_stream(ctx), pool, "default stream")?
+    check_expired_and_foreign(mut ctx, queue, pool)?
+}

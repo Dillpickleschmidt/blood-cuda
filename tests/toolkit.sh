@@ -3,7 +3,8 @@ set -eu
 app=$1
 shift
 case "$app" in
-    blas|solver|joint|interop|rtc|jit) ;;
+    blas|solver|joint|interop|rtc|jit) entry="$app.main" ;;
+    cub) entry="test_$app.main" ;;
     *) exit 2 ;;
 esac
 
@@ -18,7 +19,11 @@ lib="${nvcc%/bin/nvcc}/lib64"
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-blood build "$app.main" --opt 1 -o "$dir/$app-test"
+if [ "$app" = cub ]; then
+    sh tools/build-native.sh "$app" "$dir"
+    export LIBRARY_PATH="$dir:$LIBRARY_PATH"
+fi
+blood build "$entry" --opt 1 -o "$dir/$app-test"
 if [ "$app" = interop ]; then
     "$nvcc" --fatbin -arch=native tests/interop/increment.cu -o "$dir/increment.fatbin"
     for name in scale store; do

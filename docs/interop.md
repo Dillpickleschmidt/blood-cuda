@@ -148,6 +148,22 @@ Use only the supplied stream. Order work on other streams with
 [events](streams.md). The library cannot enforce these rules in native code.
 A Blood trap skips deferred cleanup.
 
+## Build a native adapter
+
+For [CUB](cub.md), set `CUDA_HOME` to the CUDA Toolkit directory and run the following commands from the repository root.
+The default target is the local GPU. To build for a different GPU, set `CUDA_ARCH` to its `nvcc` target, such as `sm_90`.
+
+```sh
+sh tools/build-native.sh cub build
+export LIBRARY_PATH="$PWD/build:$CUDA_HOME/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood build test_cub.main --release -o build/test_cub
+./build/test_cub
+```
+
+Build each adapter once for the Toolkit and target you use. Only packages that import the binding link the adapter.
+See [NVTX](nvtx.md) for the header-only tracing library.
+
 ## Add a math package
 
 Add `pkg/cuda` and the package you need to your workspace. Grant both dependencies FFI access.
@@ -322,6 +338,7 @@ sh tests/toolkit.sh solver
 sh tests/toolkit.sh joint
 sh tests/toolkit.sh rtc
 sh tests/toolkit.sh jit
+sh tests/toolkit.sh cub
 ```
 
 The `jit` suite links and runs both CUBIN and PTX images. For [cuFFTDx](cufftdx.md), run `sh tests/cufftdx/run.sh`.

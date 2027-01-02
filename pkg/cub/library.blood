@@ -1,0 +1,99 @@
+/// Check storage bounds and overlap before a CUB call.
+namespace cub
+
+/// Maximum element count for reductions and prefix scans.
+/// CUB scan and reduce dispatch store tile counts in a signed 32-bit int with private per-SM tile sizes.
+pub const MAX_SUM_COUNT: u64 = 2147483647
+
+/// Maximum element count for 4-byte flagged selection.
+/// CUB flagged selection streams 64-bit counts. This bound keeps the 4-byte element span in u64.
+pub const MAX_SELECT_COUNT: u64 = 4611686018427387903
+
+/// Required byte alignment for caller-provided raw CUB scratch buffers.
+pub const SCRATCH_ALIGNMENT: u64 = 256
+
+@derive(Copy)
+@repr(u32)
+priv enum Kind { Float32, Uint32 }
+
+pub extern service Library {
+    priv fn sum(op: SumOp, kind: Kind, scratch: u64, mut scratch_bytes: u64,
+        input: u64, output: u64, count: i32, stream: u64) -> i32 = "blood_cub_sum";
+    priv fn select_flagged(kind: Kind, scratch: u64, mut scratch_bytes: u64,
+        input: u64, flags: u64, output: u64, num_selected: u64,
+        count: i64, stream: u64) -> i32 = "blood_cub_select_flagged";
+}
+
+/// Errors returned by CUB plan setup, buffer validation, and CUDA Runtime dispatch.
+@derive(Copy, Eq)
+pub enum Error {
+    Status(i32)
+    InvalidCount
+    Capacity
+    Misaligned
+    Overlap
+    Workspace(u64)
+}
+
+/// Device-wide sum operation executed by a SumPlan.
+@derive(Copy, Eq)
+@repr(u32)
+pub enum SumOp { Reduce, InclusiveScan, ExclusiveScan }
+
+/// Restrict CUB operations to f32 and u32 device views.
+pub trait Element {
+    priv fn kind() -> Kind
+}
+
+impl Element for f32 {
+    fn kind() -> Kind { .Float32 }
+}
+
+impl Element for u32 {
+    fn kind() -> Kind { .Uint32 }
+}
+
+@derive(Copy)
+priv struct Region {
+    ptr: u64
+    range: cuda.Buffer
+}
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail .Status(status) }
+}
+
+priv fn validate_count(count: u64, limit: u64) fails { Error } {
+    if count == 0 || count > limit { fail .InvalidCount }
+}
+
+priv fn reject_any_overlap(target: cuda.Buffer, others: [cuda.Buffer]) fails { Error } {
+    for other in others {
+        if cuda.overlaps(target, other) { fail .Overlap }
+    }
+}
+
+/// # Safety
+/// Use the returned device address only within the checked active byte range on this stream.
+/// # Errors
+/// Rejects expired, foreign-context, or short device views.
+priv fn prepare_view<T>(stream: cuda.NativeStream, data: cuda.DeviceView<T>, count: u64)
+    -> Region needs { std.Unsafe } fails { cuda.Error, Error } {
+    let bytes = count * std.mem.size_of<T>()
+    let raw = data.raw()
+    let ptr = try { stream.device(raw, bytes)? }
+        catch { cuda.Error.Bounds => fail .Capacity, _ => ? }
+    Region { ptr, range: cuda.slice(raw, 0, bytes)? }
+}
+
+/// # Safety
+/// Use the returned scratch address only within the checked byte range on this stream.
+/// # Errors
+/// Rejects expired, foreign-context, undersized, or misaligned raw scratch buffers.
+priv fn prepare_scratch(stream: cuda.NativeStream, scratch: cuda.Buffer, need: u64) -> Region
+    needs { std.Unsafe } fails { cuda.Error, Error } {
+    let ptr = try { stream.device(scratch, need)? }
+        catch { cuda.Error.Bounds => fail .Workspace(need), _ => ? }
+    if ptr % SCRATCH_ALIGNMENT != 0 { fail .Misaligned }
+    Region { ptr, range: cuda.slice(scratch, 0, need)? }
+}

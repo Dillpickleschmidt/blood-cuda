@@ -16,6 +16,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)                    | Fourier transforms                                      |
 | [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)                  | Matrix and vector operations                            |
 | [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)              | Dense matrix factorizations and solves                  |
+| [CUB](https://nvidia.github.io/cccl/cub/)                              | 🟡 [`cub`](cub.md)                      | Device sums, prefix scans, and flagged selection        |
 | [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)                    | Identity and read-only GPU telemetry                    |
 | [NVTX](https://nvidia.github.io/NVTX/)                                 | 🟡 [`nvtx`](nvtx.md)                    | Markers and nested thread ranges                        |
 | CUDA Runtime (`cudart`)                                                | ❌                                      | Runtime calls such as `cudaMalloc`                      |
