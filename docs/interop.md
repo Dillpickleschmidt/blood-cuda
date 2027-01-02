@@ -70,6 +70,22 @@ value unchanged. A result of zero does not clear the data. A null
 callback returns `BadCallback`. The callbacks cannot propagate Blood
 failures across the C ABI. Handle errors inside the callback.
 
+## Read pinned memory in Blood
+
+Use `cuda.inspect_pinned` for a synchronous Blood callback. It waits for the
+stream and lends the host address and byte count. Read within that range.
+Keep the data unchanged and discard the address before the callback returns.
+The callback can return an owned value or fail. Both paths restore access.
+
+```blood
+let first = cuda.inspect_pinned(ctx, host) { ptr, bytes =>
+    if bytes < 8 { fail cuda.Error.Bounds }
+    std.ffi.Ptr.from_raw<u64>(ptr).read()
+}?
+```
+
+Use a buffer aligned for the type you read. Provide `std.Unsafe` and `cuda.Driver`.
+
 ## Fill pinned memory from native code
 
 Use `cuda.fill_pinned` to let a native function write directly into a

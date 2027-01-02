@@ -148,14 +148,14 @@ pub fn download_async(ctx: Context, dst: Pinned, src: Buffer) needs { Driver } f
     check(Driver.transfer_async(resolve(ctx, ctx.api.download_async)?, staging(ctx, dst)?, address(ctx, src)?, dst.bytes, dst.queue.handle))?
 }
 
-priv fn with_host_bytes<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails E) -> T
+priv fn with_host_bytes<T>(ctx: Context, host: Pinned, use_bytes: (u64, u64) -> T fails E) -> T
     needs { Driver } fails { Error, E } {
     let .Some(slot) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
     let ptr = slot.replace(0)
     if ptr == 0 { fail .InvalidBuffer }
     defer slot.set(ptr)
     finish(ctx, host.queue)?
-    use_bytes(ptr)?
+    use_bytes(ptr, host.bytes)?
 }
 
 /// Lend the allocation to a synchronous writer.
@@ -165,9 +165,9 @@ priv fn with_host_bytes<T>(ctx: Context, host: Pinned, use_bytes: u64 -> T fails
 /// An invalid buffer or a failed wait prevents access. A failed or short write clears the allocation.
 pub fn fill_pinned(ctx: Context, host: Pinned, write: (u64, u64) -> u64 fails E)
     needs { Driver, std.Unsafe } fails { Error, E } {
-    with_host_bytes(ctx, host) { ptr =>
-        errdefer { let _ = Driver.clear_host(ptr, 0, host.bytes) }
-        if write(ptr, host.bytes)? != host.bytes { fail .Bounds }
+    with_host_bytes(ctx, host) { ptr, bytes =>
+        errdefer { let _ = Driver.clear_host(ptr, 0, bytes) }
+        if write(ptr, bytes)? != bytes { fail .Bounds }
     }?
 }
 
@@ -184,6 +184,16 @@ pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], 
     }?
 }
 
+/// Lend the allocation to a synchronous reader after its stream finishes.
+/// # Safety
+/// Read only within the supplied range. Do not modify the allocation or retain the pointer.
+/// # Errors
+/// An invalid buffer or a failed wait prevents access. A failed read leaves the allocation intact and restores access.
+pub fn inspect_pinned<T>(ctx: Context, host: Pinned, read: (u64, u64) -> T fails E) -> T
+    needs { Driver, std.Unsafe } fails { Error, E } {
+    with_host_bytes(ctx, host, read)?
+}
+
 /// Read the allocation after its stream finishes.
 /// # Safety
 /// Use a valid C callback and argument. Do not modify or retain the slice.
@@ -192,8 +202,8 @@ pub fn write_pinned(ctx: Context, host: Pinned, write: std.ffi.CFn<fn(mut [u8], 
 pub fn read_pinned(ctx: Context, host: Pinned, read: std.ffi.CFn<fn([u8], u64) -> u64>, arg: u64) -> u64
     needs { Driver, std.Unsafe } fails { Error } {
     if read.is_null() { fail .BadCallback }
-    with_host_bytes(ctx, host) { ptr =>
-        Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), host.bytes, arg)
+    inspect_pinned(ctx, host) { ptr, bytes =>
+        Driver.read_pinned(read.raw(), std.ffi.Ptr.from_raw(ptr), bytes, arg)
     }?
 }
 
