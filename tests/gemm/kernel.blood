@@ -1,0 +1,109 @@
+/// Compile and link caller CUDA kernels that compose generated cuBLASDx GEMM functions.
+namespace test_gemm
+
+priv const SINGLE_SOURCE: str = """
+    #include "gemm.cuh"
+    extern "C" __global__ void run_gemm(
+        const Gemm::value_type* a,
+        const Gemm::value_type* b,
+        Gemm::value_type* c,
+        const Gemm::value_type* scalars) {
+        extern __shared__ __align__(16) char raw[];
+        auto& s = *reinterpret_cast<Gemm::Storage*>(raw);
+        unsigned tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        unsigned stride = blockDim.x * blockDim.y * blockDim.z;
+        unsigned long long problem = blockIdx.x;
+        const Gemm::value_type* ga = a + problem * Gemm::a_elements;
+        const Gemm::value_type* gb = b + problem * Gemm::b_elements;
+        Gemm::value_type* gc = c + problem * Gemm::c_elements;
+        for (unsigned i = tid; i < Gemm::a_elements; i += stride) s.a[i] = ga[i];
+        for (unsigned i = tid; i < Gemm::b_elements; i += stride) s.b[i] = gb[i];
+        for (unsigned i = tid; i < Gemm::c_elements; i += stride) s.c[i] = gc[i];
+        __syncthreads();
+        Gemm::execute(scalars[0], s, scalars[1]);
+        __syncthreads();
+        for (unsigned i = tid; i < Gemm::c_elements; i += stride) gc[i] = s.c[i];
+    }
+    """
+
+priv const CHAIN_SOURCE: str = """
+    #include "first.cuh"
+    #include "second.cuh"
+    extern "C" __global__ void run_chain(
+        const FirstGemm::value_type* a,
+        const FirstGemm::value_type* b,
+        const FirstGemm::value_type* c,
+        const SecondGemm::value_type* e,
+        SecondGemm::value_type* d,
+        const FirstGemm::value_type* scalars) {
+        extern __shared__ __align__(16) char raw[];
+        auto& first = *reinterpret_cast<FirstGemm::Storage*>(raw);
+        unsigned tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        unsigned stride = blockDim.x * blockDim.y * blockDim.z;
+        unsigned long long problem = blockIdx.x;
+        const FirstGemm::value_type* ga = a + problem * FirstGemm::a_elements;
+        const FirstGemm::value_type* gb = b + problem * FirstGemm::b_elements;
+        const FirstGemm::value_type* gc = c + problem * FirstGemm::c_elements;
+        for (unsigned i = tid; i < FirstGemm::a_elements; i += stride) first.a[i] = ga[i];
+        for (unsigned i = tid; i < FirstGemm::b_elements; i += stride) first.b[i] = gb[i];
+        for (unsigned i = tid; i < FirstGemm::c_elements; i += stride) first.c[i] = gc[i];
+        __syncthreads();
+        FirstGemm::execute(scalars[0], first, scalars[1]);
+        __syncthreads();
+        auto& second = *reinterpret_cast<SecondGemm::Storage*>(raw + FirstGemm::shared_bytes);
+        const SecondGemm::value_type* ge = e + problem * SecondGemm::b_elements;
+        SecondGemm::value_type* gd = d + problem * SecondGemm::c_elements;
+        for (unsigned i = tid; i < SecondGemm::a_elements; i += stride) second.a[i] = first.c[i];
+        for (unsigned i = tid; i < SecondGemm::b_elements; i += stride) second.b[i] = ge[i];
+        for (unsigned i = tid; i < SecondGemm::c_elements; i += stride) second.c[i] = gd[i];
+        __syncthreads();
+        SecondGemm::execute(scalars[2], second, scalars[3]);
+        __syncthreads();
+        for (unsigned i = tid; i < SecondGemm::c_elements; i += stride) gd[i] = second.c[i];
+    }
+    """
+
+priv fn prepare_single(ctx: cuda.Context, code: mathdx.Generated<mathdx.GemmRequirements>,
+    output: nvjitlink.Output = .Cubin)
+    -> cuda.BoundKernel needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { nvrtc.Error, nvjitlink.Error, cuda.Error, mathdx.Error } {
+    let req = code.requirements()
+    let target = req.spec().target.capability
+    let headers = [nvrtc.Header { name: "gemm.cuh", source: req.cuda_header()? }]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let caller = nvrtc.compile_lto(SINGLE_SOURCE, "run_gemm.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "run_gemm", ir: caller.ir },
+        nvjitlink.Input { name: "gemm", ir: code.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, output, ["-optimize-unused-variables", "-kernels-used=run_gemm"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"run_gemm")?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, req.shared_bytes())?
+    cuda.bind(ctx, entry, [.Device, .Device, .Device, .Device])?
+}
+
+priv fn prepare_chain(ctx: cuda.Context, first: mathdx.Generated<mathdx.GemmRequirements>,
+    second: mathdx.Generated<mathdx.GemmRequirements>)
+    -> cuda.BoundKernel needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { nvrtc.Error, nvjitlink.Error, cuda.Error, mathdx.Error } {
+    let r1 = first.requirements()
+    let r2 = second.requirements()
+    let target = r1.spec().target.capability
+    let headers = [
+        nvrtc.Header { name: "first.cuh", source: r1.cuda_header("FirstGemm")? },
+        nvrtc.Header { name: "second.cuh", source: r2.cuda_header("SecondGemm")? }
+    ]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let caller = nvrtc.compile_lto(CHAIN_SOURCE, "run_chain.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "run_chain", ir: caller.ir },
+        nvjitlink.Input { name: "first", ir: first.lto_ir() },
+        nvjitlink.Input { name: "second", ir: second.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, .Cubin, ["-optimize-unused-variables", "-kernels-used=run_chain"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"run_chain")?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, r1.shared_bytes() + r2.shared_bytes())?
+    cuda.bind(ctx, entry, [.Device, .Device, .Device, .Device, .Device, .Device])?
+}

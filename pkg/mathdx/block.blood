@@ -1,0 +1,73 @@
+/// Match a matrix operation to the caller's CUDA block and shared memory budget.
+namespace mathdx
+
+/// Set the architecture and the dynamic shared memory available to the generated code.
+@derive(Copy, Eq)
+pub struct BlockTarget {
+    pub capability: cuda.ComputeCapability
+    pub max_shared_bytes: u32
+}
+
+pub fn BlockTarget.from_device(device: cuda.DeviceInfo) -> BlockTarget {
+    BlockTarget {
+        capability: device.compute_capability,
+        max_shared_bytes: device.limits.max_shared_memory_per_block_optin
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Block {
+    threads: cuda.Dimensions
+    bytes: u32
+}
+
+priv const BLOCK_DIM: i32 = 3
+priv const EXECUTION_BLOCK: i64 = 1
+
+priv fn precision(kind: cuda.Number) -> i64 {
+    match kind { .Real32 | .Complex32 => 5, .Real64 | .Complex64 => 6 }
+}
+
+priv fn data_type(kind: cuda.Number) -> i64 {
+    match kind { .Real32 | .Real64 => 0, .Complex32 | .Complex64 => 1 }
+}
+
+priv fn value_type(kind: cuda.Number) -> str {
+    match kind { .Real32 => "float", .Real64 => "double", .Complex32 => "float2", .Complex64 => "double2" }
+}
+
+priv fn element_bytes(kind: cuda.Number) -> u64 {
+    match kind { .Real32 => 4, .Real64 | .Complex32 => 8, .Complex64 => 16 }
+}
+
+priv const STORAGE_ALIGNMENT: u32 = 16
+
+priv fn aligned_matrix_bytes(kind: cuda.Number, leading: u32, columns: u32) -> u64 fails { Error } {
+    if leading == 0 || columns == 0 { fail .InvalidSpec }
+    let count = leading.to_u64() * columns.to_u64()
+    if count > std.u32.MAX.to_u64() { fail .Unsupported }
+    let mask = STORAGE_ALIGNMENT.to_u64() - 1
+    (count * element_bytes(kind) + mask) & ~mask
+}
+
+priv fn check_block(target: BlockTarget, threads: Option<u32>, bytes: u64) fails { Error } {
+    if threads is .Some(n) {
+        if n == 0 || n > 1024 { fail .InvalidSpec }
+    }
+    if bytes > target.max_shared_bytes.to_u64() { fail .Unsupported }
+}
+
+priv fn dimensions(d: Descriptor) -> cuda.Dimensions needs { Library } fails { Error } {
+    let shape = triple(d, BLOCK_DIM)?
+    let x = shape[0]
+    let y = shape[1]
+    let z = shape[2]
+    if z > 64 || x.to_u64() * y.to_u64() > 1024u64 / z.to_u64() { fail .InvalidTraits }
+    cuda.Dimensions { x, y, z }
+}
+
+priv fn launch(block: Block, batch: u64) -> cuda.Launch fails { Error } {
+    if batch == 0 || batch > std.i32.MAX.to_u64() { fail .InvalidBatch }
+    let t = block.threads
+    cuda.Launch { grid_x: batch.to_u32(), block_x: t.x, block_y: t.y, block_z: t.z, shared_bytes: block.bytes }
+}

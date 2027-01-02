@@ -9,7 +9,9 @@ pub extern service Library {
     @indirect priv fn create(fp: u64, mut handle: i64) -> i32;
     @indirect priv fn destroy(fp: u64, handle: i64) -> i32;
     @indirect priv fn set(fp: u64, handle: i64, key: i32, value: i64) -> i32;
+    @indirect priv fn set_many(fp: u64, handle: i64, key: i32, count: std.ffi.CSize, @ptr values: [i64]) -> i32;
     @indirect priv fn scalar(fp: u64, handle: i64, key: i32, mut value: i64) -> i32;
+    @indirect priv fn vector(fp: u64, handle: i64, key: i32, count: std.ffi.CSize, @ptr mut values: [i64]) -> i32;
     @indirect priv fn name_size(fp: u64, handle: i64, key: i32, mut size: std.ffi.CSize) -> i32;
     @indirect priv fn name(fp: u64, handle: i64, key: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
     @indirect priv fn finalize(fp: u64, code: i64, descriptor: i64) -> i32;
@@ -26,7 +28,7 @@ pub struct Version { pub major: i32, pub minor: i32, pub patch: i32 }
 @derive(Eq)
 pub enum Error {
     Unavailable, MissingSymbol(str), IncompatibleVersion(Version),
-    InvalidSpec, InvalidTraits, InvalidCode, InvalidIdentifier,
+    InvalidSpec, Unsupported, InvalidTraits, InvalidCode, InvalidIdentifier, InvalidBatch,
     Status { operation: str, status: i32, log: str }
 }
 

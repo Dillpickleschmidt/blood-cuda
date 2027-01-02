@@ -1,0 +1,166 @@
+/// Compute independent column-major CPU GEMM references and check GPU outputs.
+namespace test_gemm
+
+@derive(Copy, Eq)
+priv enum Failure { Contract, Support, Mismatch }
+
+@derive(Copy)
+priv struct GemmInputs {
+    scalars: [f64]
+    a: [f64]
+    b: [f64]
+    c: [f64]
+}
+
+@derive(Copy)
+priv struct ErrorStats {
+    err_sq: f64
+    ref_sq: f64
+    max_err: f64
+    max_ref: f64
+}
+
+priv fn is_complex(kind: cuda.Number) -> bool {
+    kind is .Complex32 || kind is .Complex64
+}
+
+priv fn is_single(kind: cuda.Number) -> bool {
+    kind is .Real32 || kind is .Complex32
+}
+
+priv fn components(kind: cuda.Number) -> u64 {
+    if is_complex(kind) { 2 } else { 1 }
+}
+
+priv fn quantize(kind: cuda.Number, value: f64) -> f64 {
+    if is_single(kind) { value.to_f32().to_f64() } else { value }
+}
+
+@overflow(wrap)
+priv fn fill_data(kind: cuda.Number, count: u64, seed: u64) -> Vec<f64> {
+    let total = count * components(kind)
+    let out: Vec<f64> = Vec.with_capacity(total)
+    let state = seed * 6364136223846793005u64 + 1442695040888963407u64
+    for _ in 0u64..total {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let raw = ((state >> 33) % 4096u64).to_i64() - 2048
+        out.push(quantize(kind, raw.to_f64() / 1024.0))
+    }
+    out
+}
+
+priv fn run_scalars(kind: cuda.Number, run: u32) -> Vec<f64> {
+    let raw: [f64; 4] = match run {
+        0 => [1.75, -0.625, -0.875, 0.375],
+        1 => [-1.25, 0.5, 0.0, 0.0],
+        _ => [0.625, 1.125, 1.5, -0.75]
+    }
+    if is_complex(kind) {
+        [quantize(kind, raw[0]), quantize(kind, raw[1]),
+         quantize(kind, raw[2]), quantize(kind, raw[3])]
+    } else {
+        [quantize(kind, raw[0]), quantize(kind, raw[2])]
+    }
+}
+
+priv fn gemm_real_one(spec: mathdx.Gemm, data: GemmInputs, mut out: Vec<f64>) {
+    let m = spec.rows.to_u64()
+    let n = spec.columns.to_u64()
+    let k = spec.inner.to_u64()
+    let alpha = data.scalars[0]
+    let beta = data.scalars[1]
+    for col in 0u64..n {
+        for row in 0u64..m {
+            let acc = 0.0
+            for p in 0u64..k {
+                acc += data.a[row + p * m] * data.b[p + col * k]
+            }
+            out.push(alpha * acc + beta * data.c[row + col * m])
+        }
+    }
+}
+
+priv fn gemm_complex_one(spec: mathdx.Gemm, data: GemmInputs, mut out: Vec<f64>) {
+    let m = spec.rows.to_u64()
+    let n = spec.columns.to_u64()
+    let k = spec.inner.to_u64()
+    let ar = data.scalars[0]
+    let ai = data.scalars[1]
+    let br = data.scalars[2]
+    let bi = data.scalars[3]
+    for col in 0u64..n {
+        for row in 0u64..m {
+            let sr = 0.0
+            let si = 0.0
+            for p in 0u64..k {
+                let ia = (row + p * m) * 2
+                let ib = (p + col * k) * 2
+                sr += data.a[ia] * data.b[ib] - data.a[ia + 1] * data.b[ib + 1]
+                si += data.a[ia] * data.b[ib + 1] + data.a[ia + 1] * data.b[ib]
+            }
+            let ic = (row + col * m) * 2
+            let pr = ar * sr - ai * si + br * data.c[ic] - bi * data.c[ic + 1]
+            let pi = ar * si + ai * sr + br * data.c[ic + 1] + bi * data.c[ic]
+            out.push(pr)
+            out.push(pi)
+        }
+    }
+}
+
+priv fn gemm_reference(spec: mathdx.Gemm, batch: u64, data: GemmInputs) -> Vec<f64> {
+    let m = spec.rows.to_u64()
+    let n = spec.columns.to_u64()
+    let k = spec.inner.to_u64()
+    let comp = components(spec.kind)
+    let a_stride = m * k * comp
+    let b_stride = k * n * comp
+    let c_stride = m * n * comp
+    let out: Vec<f64> = Vec.with_capacity(batch * c_stride)
+    for idx in 0u64..batch {
+        let slice = GemmInputs {
+            scalars: data.scalars,
+            a: data.a[idx * a_stride..(idx + 1) * a_stride],
+            b: data.b[idx * b_stride..(idx + 1) * b_stride],
+            c: data.c[idx * c_stride..(idx + 1) * c_stride]
+        }
+        if is_complex(spec.kind) {
+            gemm_complex_one(spec, slice, mut out)
+        } else {
+            gemm_real_one(spec, slice, mut out)
+        }
+    }
+    out
+}
+
+priv fn measure_error(actual: [f64], expected: [f64]) -> ErrorStats {
+    let err_sq = 0.0
+    let ref_sq = 0.0
+    let max_err = 0.0
+    let max_ref = 0.0
+    for i in 0u64..expected.len() {
+        let diff = (actual[i] - expected[i]).abs()
+        let mag = expected[i].abs()
+        err_sq += diff * diff
+        ref_sq += mag * mag
+        if diff > max_err { max_err = diff }
+        if mag > max_ref { max_ref = mag }
+    }
+    ErrorStats { err_sq, ref_sq, max_err, max_ref }
+}
+
+priv fn compare_outputs(kind: cuda.Number, actual: [f64], expected: [f64], label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    if actual.len() != expected.len() {
+        std.sys.Stdio.eprintln("$label length mismatch")
+        fail .Mismatch
+    }
+    let stats = measure_error(actual, expected)
+    let limit = if is_single(kind) { 1e-5 } else { 1e-12 }
+    let ref_scale = if stats.max_ref > 1.0 { stats.max_ref } else { 1.0 }
+    let peak_ok = stats.max_err <= limit * ref_scale
+    let norm_ok = stats.err_sq <= limit * limit * (stats.ref_sq + 1e-30)
+    if !(peak_ok && norm_ok) {
+        std.sys.Stdio.eprintln("$label numerical mismatch: max_err=${stats.max_err} max_ref=${stats.max_ref}")
+        fail .Mismatch
+    }
+}

@@ -1,0 +1,195 @@
+/// Query and generate block-level column-major GEMM device functions with cuBLASDx.
+namespace mathdx
+
+/// Specify a block-level column-major GEMM with dimensions rows x columns and inner size.
+/// Leave threads unset to use the block size selected by cuBLASDx.
+@derive(Copy, Eq)
+pub struct Gemm {
+    pub target: BlockTarget
+    pub rows: u32
+    pub columns: u32
+    pub inner: u32
+    pub kind: cuda.Number = .Real32
+    pub threads: Option<u32> = .None
+}
+
+/// Hold the validated block dimensions, shared memory bytes, and device symbol for a GEMM.
+@derive(Eq)
+pub struct GemmRequirements {
+    priv spec: Gemm
+    priv block: Block
+    priv symbol: str
+}
+
+pub fn GemmRequirements.spec(req: GemmRequirements) -> Gemm { req.spec }
+
+pub fn GemmRequirements.threads(req: GemmRequirements) -> cuda.Dimensions { req.block.threads }
+
+pub fn GemmRequirements.shared_bytes(req: GemmRequirements) -> u32 { req.block.bytes }
+
+pub fn GemmRequirements.symbol(req: GemmRequirements) -> view str { req.symbol[..] }
+
+/// Build a launch grid with one full block per matrix multiply in the batch.
+/// # Errors
+/// InvalidBatch indicates an empty batch or a grid that exceeds the CUDA limit.
+pub fn GemmRequirements.launch(req: GemmRequirements, batch: u64) -> cuda.Launch fails { Error } {
+    launch(req.block, batch)?
+}
+
+priv const GEMM_OP_FUNCTION: i32 = 0
+priv const GEMM_OP_SIZE: i32 = 1
+priv const GEMM_OP_TYPE: i32 = 2
+priv const GEMM_OP_PRECISION: i32 = 3
+priv const GEMM_OP_SM: i32 = 4
+priv const GEMM_OP_EXECUTION: i32 = 5
+priv const GEMM_OP_BLOCK_DIM: i32 = 6
+priv const GEMM_OP_API: i32 = 9
+priv const GEMM_OP_ARRANGEMENT: i32 = 10
+
+priv const GEMM_FUNCTION_MM: i64 = 0
+priv const GEMM_API_SMEM: i64 = 0
+priv const GEMM_COL_MAJOR: i64 = 0
+
+priv const GEMM_TRAIT_SIZE: i32 = 1
+priv const GEMM_TRAIT_LEADING_DIMENSION: i32 = 4
+priv const GEMM_TRAIT_SYMBOL_NAME: i32 = 5
+priv const GEMM_TRAIT_ARRANGEMENT: i32 = 6
+priv const GEMM_TRAIT_ALIGNMENT: i32 = 7
+priv const GEMM_TRAIT_MAX_THREADS: i32 = 10
+
+priv const GEMM_DETAIL: str = "blood_mathdx_gemm_detail"
+
+priv fn gemm_shared_bytes(spec: Gemm) -> u64 fails { Error } {
+    let a = aligned_matrix_bytes(spec.kind, spec.rows, spec.inner)?
+    let b = aligned_matrix_bytes(spec.kind, spec.inner, spec.columns)?
+    let c = aligned_matrix_bytes(spec.kind, spec.rows, spec.columns)?
+    a + b + c
+}
+
+priv fn gemm_configure(d: Descriptor, spec: Gemm) needs { Library } fails { Error } {
+    let prec = precision(spec.kind)
+    operators(d, [
+        (GEMM_OP_FUNCTION, GEMM_FUNCTION_MM),
+        (GEMM_OP_TYPE, data_type(spec.kind)),
+        (GEMM_OP_SM, d.sm),
+        (GEMM_OP_EXECUTION, EXECUTION_BLOCK),
+        (GEMM_OP_API, GEMM_API_SMEM)
+    ])?
+    set_values(d, GEMM_OP_SIZE, [spec.rows.to_i64(), spec.columns.to_i64(), spec.inner.to_i64()])?
+    set_values(d, GEMM_OP_PRECISION, [prec, prec, prec])?
+    set_values(d, GEMM_OP_ARRANGEMENT, [GEMM_COL_MAJOR, GEMM_COL_MAJOR, GEMM_COL_MAJOR])?
+    if spec.threads is .Some(n) {
+        set_values(d, GEMM_OP_BLOCK_DIM, [n.to_i64(), 1, 1])?
+    }
+}
+
+priv fn gemm_check_arrangement(d: Descriptor) needs { Library } fails { Error } {
+    let values = values3(d, GEMM_TRAIT_ARRANGEMENT)?
+    for value in values {
+        if value != GEMM_COL_MAJOR { fail .InvalidTraits }
+    }
+}
+
+priv fn gemm_check_alignment(d: Descriptor, kind: cuda.Number) needs { Library } fails { Error } {
+    let align = triple(d, GEMM_TRAIT_ALIGNMENT)?
+    let min_align = element_bytes(kind).to_u32()
+    for value in align {
+        if (value & (value - 1)) != 0 || value < min_align { fail .InvalidTraits }
+        if value > STORAGE_ALIGNMENT { fail .Unsupported }
+    }
+}
+
+priv fn gemm_check_block(d: Descriptor, spec: Gemm) -> cuda.Dimensions needs { Library } fails { Error } {
+    let threads = dimensions(d)?
+    if spec.threads is .Some(n) {
+        if threads != (cuda.Dimensions { x: n, y: 1, z: 1 }) { fail .InvalidTraits }
+    }
+    let total = threads.x.to_u64() * threads.y.to_u64() * threads.z.to_u64()
+    if scalar(d, GEMM_TRAIT_MAX_THREADS)? < total { fail .InvalidTraits }
+    threads
+}
+
+priv fn gemm_requirements(d: Descriptor, spec: Gemm, bytes: u32) -> GemmRequirements needs { Library } fails { Error } {
+    if triple(d, GEMM_TRAIT_SIZE)? != [spec.rows, spec.columns, spec.inner] { fail .InvalidTraits }
+    let threads = gemm_check_block(d, spec)?
+    if triple(d, GEMM_TRAIT_LEADING_DIMENSION)? != [spec.rows, spec.inner, spec.rows] { fail .InvalidTraits }
+    gemm_check_arrangement(d)?
+    gemm_check_alignment(d, spec.kind)?
+    let name = symbol(d, GEMM_TRAIT_SYMBOL_NAME)?
+    GemmRequirements { spec, block: Block { threads, bytes }, symbol: name }
+}
+
+priv fn with_gemm<T>(spec: Gemm, body: (Descriptor, move GemmRequirements) -> T from {} fails E) -> T from {}
+    needs { Library } fails { Error, E } {
+    let sm = architecture(spec.target.capability)?
+    let bytes = gemm_shared_bytes(spec)?
+    check_block(spec.target, spec.threads, bytes)?
+    with_library { lib =>
+        with_descriptor(lib, .Blas, sm) { d =>
+            gemm_configure(d, spec)?
+            let layout = gemm_requirements(d, spec, bytes.to_u32())?
+            body(d, move layout)?
+        }?
+    }?
+}
+
+/// Query block dimensions, shared memory bytes, and symbol name without LTO code generation.
+/// # Errors
+/// InvalidSpec, Unsupported, InvalidTraits, or a libmathdx library or status error can occur.
+pub fn Gemm.query(spec: Gemm) -> GemmRequirements needs { Library } fails { Error } {
+    with_gemm(spec) { _, move layout => layout }?
+}
+
+/// Generate LTO IR and matching requirements from one cuBLASDx descriptor.
+/// # Errors
+/// Query validation or LTO code generation can fail and return the available compiler log.
+pub fn Gemm.generate(spec: Gemm) -> Generated<GemmRequirements> needs { Library } fails { Error } {
+    with_gemm(spec) { d, move layout => Generated { layout, ir: compile(d)? } }?
+}
+
+priv fn gemm_valid_alias(req: GemmRequirements, name: str) -> bool {
+    if !identifier(name) { return false }
+    if name == req.symbol || name == GEMM_DETAIL { return false }
+    name != value_type(req.spec.kind)
+}
+
+/// Generate a CUDA C++ header declaring the device symbol and alias type.
+/// Place Storage in 16-byte aligned shared memory, synchronize the block before execute,
+/// call execute from every thread in the block, and synchronize again before reading s.c.
+/// # Errors
+/// InvalidIdentifier means name is not a valid ASCII identifier or collides with a header symbol.
+pub fn GemmRequirements.cuda_header(req: GemmRequirements, name: str = "Gemm") -> str fails { Error } {
+    if !gemm_valid_alias(req, name) { fail .InvalidIdentifier }
+    let s = req.spec
+    let value = value_type(s.kind)
+    let a_count = s.rows.to_u64() * s.inner.to_u64()
+    let b_count = s.inner.to_u64() * s.columns.to_u64()
+    let c_count = s.rows.to_u64() * s.columns.to_u64()
+    let bytes = req.block.bytes
+    """
+        #pragma once
+        extern "C" __device__ void ${req.symbol}($value*, $value*, $value*, $value*, $value*);
+        namespace $GEMM_DETAIL {
+            struct ${name}_gemm {
+                using value_type = $value;
+                static constexpr unsigned rows = ${s.rows};
+                static constexpr unsigned columns = ${s.columns};
+                static constexpr unsigned inner = ${s.inner};
+                static constexpr unsigned a_elements = $a_count;
+                static constexpr unsigned b_elements = $b_count;
+                static constexpr unsigned c_elements = $c_count;
+                static constexpr unsigned shared_bytes = $bytes;
+                struct Storage {
+                    alignas($STORAGE_ALIGNMENT) value_type a[$a_count];
+                    alignas($STORAGE_ALIGNMENT) value_type b[$b_count];
+                    alignas($STORAGE_ALIGNMENT) value_type c[$c_count];
+                };
+                static_assert(sizeof(Storage) == $bytes, "Unexpected GEMM storage size");
+                static __device__ __forceinline__ void execute(value_type alpha, Storage& s, value_type beta) {
+                    ::${req.symbol}(&alpha, s.a, s.b, &beta, s.c);
+                }
+            };
+        }
+        using $name = ::${GEMM_DETAIL}::${name}_gemm;
+        """
+}

@@ -10,6 +10,7 @@ Workspace {
         "examples/telemetry",
         "tests/nvml",
         "tests/philox",
+        "tests/gemm",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",

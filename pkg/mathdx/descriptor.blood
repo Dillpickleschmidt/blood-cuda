@@ -2,10 +2,10 @@
 namespace mathdx
 
 @derive(Copy)
-priv enum Family { Rand }
+priv enum Family { Rand, Blas }
 
 priv fn prefix(family: Family) -> str {
-    match family { .Rand => "curanddx" }
+    match family { .Rand => "curanddx", .Blas => "cublasdx" }
 }
 
 @derive(Copy)
@@ -42,6 +42,13 @@ priv fn operators(d: Descriptor, fields: [(i32, i64)]) needs { Library } fails {
     }
 }
 
+priv fn set_values(d: Descriptor, key: i32, values: [i64]) needs { Library } fails { Error } {
+    let op = "${prefix(d.family)}SetOperatorInt64s"
+    let fp = resolve(d.lib, op)?
+    let count = std.ffi.CSize.from_u64(values.len())
+    check(d.lib, "$op($key)", Library.set_many(fp, d.raw, key, count, values))?
+}
+
 priv fn scalar(d: Descriptor, key: i32) -> u64 needs { Library } fails { Error } {
     let op = "${prefix(d.family)}GetTraitInt64"
     let fp = resolve(d.lib, op)?
@@ -49,6 +56,23 @@ priv fn scalar(d: Descriptor, key: i32) -> u64 needs { Library } fails { Error }
     check(d.lib, "$op($key)", Library.scalar(fp, d.raw, key, mut value))?
     if value < 0 { fail .InvalidTraits }
     value.to_u64()
+}
+
+priv fn values3(d: Descriptor, key: i32) -> [i64; 3] needs { Library } fails { Error } {
+    let op = "${prefix(d.family)}GetTraitInt64s"
+    let fp = resolve(d.lib, op)?
+    let values: [i64; 3] = [-1; 3]
+    let count = std.ffi.CSize.from_u64(3)
+    check(d.lib, "$op($key)", Library.vector(fp, d.raw, key, count, mut values))?
+    values
+}
+
+priv fn triple(d: Descriptor, key: i32) -> [u32; 3] needs { Library } fails { Error } {
+    let values = values3(d, key)?
+    for value in values {
+        if value < 1 || value > std.u32.MAX.to_i64() { fail .InvalidTraits }
+    }
+    [values[0].to_u32(), values[1].to_u32(), values[2].to_u32()]
 }
 
 priv fn identifier(name: str) -> bool {
