@@ -135,6 +135,8 @@ Call `stream.info()?` before a batch to read the device properties and the `cuSt
 If a callback can switch contexts, call `stream.check_current()?` before each native call.
 Both methods fail with `cuda.Error.WrongContext` if the stream's context is not current on this thread.
 
+The callback can return a result, such as the [CUB scratch size](cub.md#run-a-batch).
+It cannot return a plan that borrows the stream.
 The scope borrows the context. This prevents `free` and `close` during
 the call. `stream.device` checks the allocation and the requested byte
 count. The scope waits for the stream on success and on ordinary failure.

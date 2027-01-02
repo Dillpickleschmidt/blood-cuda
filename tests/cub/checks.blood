@@ -16,14 +16,14 @@ priv struct SuiteBuffers {
 priv fn query_peak_scratch(ctx: cuda.Context, queue: cuda.Stream, count: u64) -> u64
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
-    let peak = 0u64
-    cuda.with_native_stream(ctx, queue) { stream =>
+    let peak = cuda.with_native_stream(ctx, queue) { stream =>
+        let bytes = 0u64
         for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
-            peak = std.num.max(peak, cub.sum<f32>(stream, op, count)?.scratch_bytes())
-            peak = std.num.max(peak, cub.sum<u32>(stream, op, count)?.scratch_bytes())
+            bytes = std.num.max(bytes, cub.sum<f32>(stream, op, count)?.scratch_bytes())
+            bytes = std.num.max(bytes, cub.sum<u32>(stream, op, count)?.scratch_bytes())
         }
-        peak = std.num.max(peak, cub.select_flagged<f32>(stream, count)?.scratch_bytes())
-        peak = std.num.max(peak, cub.select_flagged<u32>(stream, count)?.scratch_bytes())
+        bytes = std.num.max(bytes, cub.select_flagged<f32>(stream, count)?.scratch_bytes())
+        std.num.max(bytes, cub.select_flagged<u32>(stream, count)?.scratch_bytes())
     }?
     expect(peak > 0, "Queried scratch size must be positive")?
     peak
@@ -260,10 +260,7 @@ priv fn check_graph_select(ctx: cuda.Context, queue: cuda.Stream,
 pub fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
-    let need = 0u64
-    cuda.with_native_stream(ctx, queue) { stream =>
-        let red = cub.sum<u32>(stream, .Reduce, 4)?
-        need = red.scratch_bytes()
+    let need = cuda.with_native_stream(ctx, queue) { stream =>
         for op in [cub.SumOp.Reduce, .InclusiveScan, .ExclusiveScan] {
             let max_sum = cub.sum<u32>(stream, op, cub.MAX_SUM_COUNT)?
             expect(max_sum.scratch_bytes() > 0, "MAX_SUM_COUNT query must report positive scratch")?
@@ -272,6 +269,7 @@ pub fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.S
             let large = cub.select_flagged<u32>(stream, big)?
             expect(large.scratch_bytes() > 0, "64-bit select query must report positive scratch")?
         }
+        cub.sum<u32>(stream, .Reduce, 4)?.scratch_bytes()
     }?
     let slab_size = std.num.max(need + 512, 1024u64)
     let slab = cuda.allocate(mut ctx, slab_size)?

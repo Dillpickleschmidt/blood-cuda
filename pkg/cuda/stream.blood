@@ -256,7 +256,7 @@ priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fail
     check(Driver.stream_sync(sync_stream, queue.handle))?
 }
 
-/// Wait for submitted work when the callback exits.
+/// Wait for submitted work before returning the callback result or propagating an error.
 /// # Safety
 /// Submit all work on this stream. Do not retain handles or pointers.
 /// After an error, confirm completion before you reuse a buffer.
@@ -264,7 +264,7 @@ priv fn drain(move stream: NativeStream, sync_stream: u64) needs { Driver } fail
 /// # Errors
 /// The stream is invalid, the callback fails, or the driver cannot synchronize the stream.
 @inline
-pub fn with_native_stream(ctx: Context, queue: Stream, submit: NativeStream -> () fails E)
+pub fn with_native_stream<T>(ctx: Context, queue: Stream, submit: NativeStream -> T fails E) -> T
     needs { Driver, std.Unsafe } fails { Error, E } {
     check_stream(ctx, queue)?
     let sync_stream = resolve(ctx, ctx.api.stream_sync)?

@@ -254,9 +254,9 @@ priv fn unsupported(stream: cuda.NativeStream)
 reject cub view_escapes '
 priv fn escape_sum(ctx: cuda.Context, queue: cuda.Stream) -> Option<cub.SumPlan<f32>>
     needs { cuda.Driver, std.Unsafe, cub.Library } fails { cuda.Error, cub.Error } {
-    let plan: Option<cub.SumPlan<f32>> = .None
-    cuda.with_native_stream(ctx, queue) { stream => plan = .Some(cub.sum<f32>(stream, .Reduce, 8)?) }?
-    plan
+    cuda.with_native_stream(ctx, queue) { stream =>
+        .Some(cub.sum<f32>(stream, .Reduce, 8)?)
+    }?
 }'
 
 reject npp trait_impl '

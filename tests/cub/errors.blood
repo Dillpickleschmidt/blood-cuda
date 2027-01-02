@@ -285,10 +285,9 @@ priv fn check_expired_and_foreign(mut ctx: cuda.Context, queue: cuda.Stream, poo
 pub fn check_all_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
-    let need = 0u64
-    cuda.with_native_stream(ctx, queue) { stream =>
+    let need = cuda.with_native_stream(ctx, queue) { stream =>
         check_bad_counts(stream)?
-        need = cub.select_flagged<u32>(stream, 16)?.scratch_bytes()
+        cub.select_flagged<u32>(stream, 16)?.scratch_bytes()
     }?
     let pool = alloc_error_pool(mut ctx, need)?
     defer cuda.free(mut ctx, pool.root)?

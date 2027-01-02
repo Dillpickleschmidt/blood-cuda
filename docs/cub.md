@@ -12,9 +12,8 @@ If you need to allocate scratch, read the size in a separate scope first.
 Use one plan for all calls in the batch. Each call queues work on the stream.
 
 ```blood
-let bytes = 0u64
-cuda.with_native_stream(ctx, queue) { stream =>
-    bytes = cub.sum<f32>(stream, .Reduce, count)?.scratch_bytes()
+let bytes = cuda.with_native_stream(ctx, queue) { stream =>
+    cub.sum<f32>(stream, .Reduce, count)?.scratch_bytes()
 }?
 let scratch = cuda.allocate(mut ctx, bytes)?
 defer cuda.free(mut ctx, scratch)?
