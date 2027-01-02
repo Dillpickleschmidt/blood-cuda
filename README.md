@@ -2,7 +2,7 @@
 
 Launch CUDA kernels and call NVIDIA math libraries from [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on Linux x86-64.
 The `cuda` package loads the NVIDIA driver at runtime. The optional `cufftdx` package loads libmathdx on demand.
-The other packages link to CUDA Toolkit libraries.
+The [NVTX package](docs/nvtx.md) uses a static adapter. The other packages link to CUDA Toolkit libraries.
 
 [Run a kernel](#run-a-kernel) · [Usage](docs/usage.md) · [Coverage](docs/coverage.md) · [Benchmarks](bench/README.md)
 
@@ -27,6 +27,7 @@ Times varied more for independent FFTs and requests with transfers.
 | [`cufftdx`](docs/cufftdx.md)              | Call a complex FFT in a CUDA kernel     | Real FFTs, FP16, thread FFTs   |
 | [`cufft`](docs/coverage.md#cufft)         | Real and complex FFTs, 1D to 3D         | In-place real FFTs, FP16, BF16 |
 | [`cublas`](docs/coverage.md#cublas)       | Matrix and vector math                  | FP16, BF16, mixed precision    |
+| [`nvtx`](docs/nvtx.md)                    | Markers and nested thread ranges        | Custom domains and colors      |
 | [`cusolver`](docs/coverage.md#cusolver)   | Dense solves, QR, thin SVD              | Sparse and batched solves      |
 
 **✕ Missing bindings** include CUDA Runtime, cuRAND, cuBLASLt, cuSPARSE, cuDNN, and NCCL.

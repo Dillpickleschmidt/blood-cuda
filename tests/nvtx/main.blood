@@ -1,0 +1,36 @@
+/// Check range lifetimes, failure propagation, and label encoding.
+namespace test_nvtx
+
+@derive(Copy)
+priv enum Failure { Canceled, Unexpected }
+
+priv linear struct Token { value: i32 }
+
+priv fn cancel() needs { nvtx.Library } fails { std.Malformed, Failure } {
+    nvtx.with_range(c"outer") {
+        nvtx.with_range(c"inner") {
+            provide { std.mem.Arena } {
+                let text = "[λ]"
+                nvtx.mark(std.ffi.CStr.from_str(text[1..3])?)
+            }
+            fail Failure.Canceled
+        }?
+    }?
+}
+
+/// # Errors
+/// A check or an annotation failed.
+pub fn main() needs { std.sys.Stdio } fails { std.Malformed, Failure } {
+    provide { nvtx.Library } {
+        let canceled = try {
+            cancel()?
+            false
+        } catch { Failure.Canceled => true, _ => ? }
+        if !canceled { fail .Unexpected }
+        let token = nvtx.with_range(c"next") { Token { value: 3 } }
+        let Token { value } = move token
+        if value != 3 { fail .Unexpected }
+        nvtx.mark(c"done-3")
+    }
+    std.sys.Stdio.eprintln("NVTX checks passed")
+}

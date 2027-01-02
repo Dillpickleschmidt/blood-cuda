@@ -6,6 +6,7 @@ Workspace {
         "examples/parity",
         "examples/device_fft",
         "examples/device_fft/kernel",
+        "tests/nvtx",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",
