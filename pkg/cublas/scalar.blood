@@ -59,6 +59,13 @@ pub enum Diag { NonUnit, Unit }
 @derive(Copy, Eq)
 pub enum DotMode { Unconjugated, ConjugateLeft }
 
+@derive(Copy)
+pub struct Dot<R, S> {
+    pub x: cuda.Vector<R, S>
+    pub y: cuda.Vector<R, S>
+    pub mode: DotMode = .ConjugateLeft
+}
+
 /// Pair a typed matrix view with an optional transpose or adjoint operation.
 @derive(Copy)
 pub struct Operand<R, S> {
@@ -163,4 +170,13 @@ priv fn effective_columns<R, S>(operand: Operand<R, S>) -> i32 {
 
 priv fn require_single(shape: cuda.Shape) fails { Error } {
     if shape.count != 1 { fail .InvalidLayout }
+}
+
+priv fn data_type(kind: cuda.Number) -> i32 {
+    match kind {
+        .Real32 => DATA_R_32F
+        .Real64 => DATA_R_64F
+        .Complex32 => DATA_C_32F
+        .Complex64 => DATA_C_64F
+    }
 }

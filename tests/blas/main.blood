@@ -29,17 +29,22 @@ priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure }
     }
 }
 
+priv fn write_raw<T>(ctx: cuda.Context, buf: cuda.Buffer, values: [f64])
+    needs { cuda.Driver } fails { cuda.Error } {
+    if std.mem.size_of<T>() == 4 {
+        let host: Vec<f32> = Vec.with_capacity(values.len())
+        for x in values { host.push(x.to_f32()) }
+        cuda.upload_f32(ctx, buf, 0, host)?
+    } else {
+        cuda.upload_f64(ctx, buf, 0, values)?
+    }
+}
+
 priv fn upload_raw<T>(mut ctx: cuda.Context, values: [f64]) -> cuda.Buffer
     needs { cuda.Driver } fails { cuda.Error } {
     let root = cuda.allocate(mut ctx, values.len() * std.mem.size_of<T>())?
     errdefer { let _ = try cuda.free(mut ctx, root) }
-    if std.mem.size_of<T>() == 4 {
-        let host: Vec<f32> = Vec.with_capacity(values.len())
-        for x in values { host.push(x.to_f32()) }
-        cuda.upload_f32(ctx, root, 0, host)?
-    } else {
-        cuda.upload_f64(ctx, root, 0, values)?
-    }
+    write_raw<T>(ctx, root, values)?
     root
 }
 
