@@ -7,7 +7,6 @@ priv const CHUNK_BYTES: u64 = 65536
 priv struct BatchPayload {
     data: Vec<u8>
     sizes: [u64; 4]
-    label: str
 }
 
 priv struct ReplayEnv {
@@ -31,10 +30,12 @@ priv fn make_batch_payload(req: nvcomp.Requirements, seed_a: u8, seed_b: u32,
         let s2 = bytes.slice_mut(off2, off2 + partial_len)
         fill_compressible(mut s2, seed_a.wrapping_add(9))
     }
-    BatchPayload { data: bytes.into_vec(), sizes: [CHUNK_BYTES, CHUNK_BYTES, partial_len, 0], label: "batch" }
+    BatchPayload { data: bytes.into_vec(), sizes: [CHUNK_BYTES, CHUNK_BYTES, partial_len, 0] }
 }
 
-priv fn assert_all_ok(statuses: [nvcomp.ChunkStatus], label: str) needs { std.sys.Stdio } fails { Failure } {
+priv fn assert_all_ok(statuses: [nvcomp.ChunkStatus], count: u64, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(statuses.len() == count, "$label must return one status per chunk")?
     for i in 0u64..statuses.len() {
         expect(statuses[i].is_ok(), "$label chunk $i failed with status ${statuses[i].raw()}")?
     }
@@ -45,8 +46,8 @@ priv fn assert_chunks_match(req: nvcomp.Requirements, payload: BatchPayload, act
     for i in 0u64..CHUNK_COUNT {
         let off = req.uncompressed_offset(i)?
         let len = payload.sizes[i]
-        expect(bytes_equal(payload.data[off..off + len], actual[off..off + len]),
-            "${payload.label} chunk $i mismatch")?
+        expect(std.bytes.eq(payload.data[off..off + len], actual[off..off + len]),
+            "Batch chunk $i mismatch")?
     }
 }
 
@@ -63,8 +64,8 @@ priv fn verify_compressed_with_lz4(env: ReplayEnv, req: nvcomp.Requirements,
         let decoded = host_lz4(.Decompress, block, CHUNK_BYTES)?
         let off = req.uncompressed_offset(idx)?
         let len = payload.sizes[idx]
-        expect(bytes_equal(payload.data[off..off + len], decoded),
-            "${payload.label} liblz4 decoded bytes must match chunk $idx")?
+        expect(std.bytes.eq(payload.data[off..off + len], decoded),
+            "Batch liblz4 decoded bytes must match chunk $idx")?
     }
 }
 
@@ -99,8 +100,8 @@ priv fn check_roundtrip_direct(mut ctx: cuda.Context, queue: cuda.Stream)
 
         let comp_sizes = batch.compressed_sizes()?
         let dec_sizes = batch.decompressed_sizes()?
-        assert_all_ok(batch.compress_statuses()?, "Direct compress")?
-        assert_all_ok(batch.decompress_statuses()?, "Direct decompress")?
+        assert_all_ok(batch.compress_statuses()?, CHUNK_COUNT, "Direct compress")?
+        assert_all_ok(batch.decompress_statuses()?, CHUNK_COUNT, "Direct decompress")?
         expect(comp_sizes[0] < CHUNK_BYTES / 4, "Compressible chunk must shrink")?
         expect(comp_sizes[1] <= req.max_compressed_chunk_bytes(),
             "Incompressible chunk must stay within max compressed chunk size")?
@@ -153,7 +154,7 @@ priv fn check_independent_ops(mut ctx: cuda.Context, queue: cuda.Stream)
     nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
         batch.set_compressed_sizes([c0.len(), c1.len()])?
         nvcomp.decompress(batch, decomp_scratch)?
-        assert_all_ok(batch.decompress_statuses()?, "Independent decompress")?
+        assert_all_ok(batch.decompress_statuses()?, 2, "Independent decompress")?
         let dec_sizes = batch.decompressed_sizes()?
         expect(dec_sizes[0] == 8192 && dec_sizes[1] == 3000, "Independent decompress lengths must match")?
         let out0: Vec<u8> = Vec.filled(8192, 0)
@@ -164,8 +165,8 @@ priv fn check_independent_ops(mut ctx: cuda.Context, queue: cuda.Stream)
             let d1 = out1.view_of_mut()
             cuda.download(target.ctx, uncompressed.raw(), req.uncompressed_offset(1)?, mut d1)?
         }
-        expect(bytes_equal(src0, out0), "Independent decompress chunk 0 mismatch")?
-        expect(bytes_equal(src1, out1), "Independent decompress chunk 1 mismatch")?
+        expect(std.bytes.eq(src0, out0), "Independent decompress chunk 0 mismatch")?
+        expect(std.bytes.eq(src1, out1), "Independent decompress chunk 1 mismatch")?
     }?
 }
 
@@ -178,19 +179,19 @@ priv fn replay_case(batch: nvcomp.Batch, graph: cuda.Graph, env: ReplayEnv, payl
     let allocs = std.perf.heap_allocs()
     let copies = std.perf.buffer_copies()
     graph.launch()?
-    expect(std.perf.heap_allocs() == allocs, "${payload.label} graph launch must not allocate")?
-    expect(std.perf.buffer_copies() == copies, "${payload.label} graph launch must not copy buffers")?
+    expect(std.perf.heap_allocs() == allocs, "Batch graph launch must not allocate")?
+    expect(std.perf.buffer_copies() == copies, "Batch graph launch must not copy buffers")?
     let output: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
     {
         let dst = output.view_of_mut()
         cuda.read_staged(env.ctx, env.output, mut dst)?
     }
-    assert_all_ok(batch.compress_statuses()?, "${payload.label} compress")?
-    assert_all_ok(batch.decompress_statuses()?, "${payload.label} decompress")?
+    assert_all_ok(batch.compress_statuses()?, CHUNK_COUNT, "Batch compress")?
+    assert_all_ok(batch.decompress_statuses()?, CHUNK_COUNT, "Batch decompress")?
     let comp_sizes = batch.compressed_sizes()?
     let dec_sizes = batch.decompressed_sizes()?
     for i in 0u64..CHUNK_COUNT {
-        expect(dec_sizes[i] == payload.sizes[i], "${payload.label} decompressed size mismatch on chunk $i")?
+        expect(dec_sizes[i] == payload.sizes[i], "Batch decompressed size mismatch on chunk $i")?
     }
     assert_chunks_match(req, payload, output)?
     verify_compressed_with_lz4(env, req, comp_sizes, payload)?
@@ -239,7 +240,7 @@ priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Strea
     let bufs = alloc_buffers(mut ctx, req)?
     defer free_buffers(mut ctx, bufs)?
 
-    let src: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
+    let src: Vec<u8> = []
     let off0 = req.uncompressed_offset(0)?
     let off1 = req.uncompressed_offset(1)?
     {
@@ -262,7 +263,7 @@ priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Strea
     nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
         batch.set_uncompressed_sizes([4096, 2048])?
         nvcomp.compress(batch, bufs.scratch)?
-        assert_all_ok(batch.compress_statuses()?, "Compress-only")?
+        assert_all_ok(batch.compress_statuses()?, 2, "Compress-only")?
         comp_sizes = batch.compressed_sizes()?
         let c0: Vec<u8> = Vec.filled(comp_sizes[0], 0)
         {
@@ -270,7 +271,7 @@ priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Strea
             cuda.download(target.ctx, bufs.compressed.raw(), req.compressed_offset(0)?, mut d0)?
         }
         let dec0 = host_lz4(.Decompress, c0, 4096)?
-        expect(bytes_equal(src[off0..off0 + 4096], dec0), "Compress-only liblz4 check failed")?
+        expect(std.bytes.eq(src[off0..off0 + 4096], dec0), "Compress-only liblz4 check failed")?
     }?
 
     let sentinel: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0xaa)
@@ -279,7 +280,7 @@ priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Strea
     nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
         batch.set_compressed_sizes(comp_sizes)?
         nvcomp.decompress(batch, bufs.decomp_scratch)?
-        assert_all_ok(batch.decompress_statuses()?, "In-place decompress")?
+        assert_all_ok(batch.decompress_statuses()?, 2, "In-place decompress")?
         let dec_sizes = batch.decompressed_sizes()?
         expect(dec_sizes[0] == 4096 && dec_sizes[1] == 2048, "In-place decompress sizes must match")?
         let out: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
@@ -287,8 +288,8 @@ priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Strea
             let dst = out.view_of_mut()
             cuda.download(target.ctx, bufs.uncompressed.raw(), 0, mut dst)?
         }
-        expect(bytes_equal(src[off0..off0 + 4096], out[off0..off0 + 4096]), "In-place chunk 0 mismatch")?
-        expect(bytes_equal(src[off1..off1 + 2048], out[off1..off1 + 2048]), "In-place chunk 1 mismatch")?
+        expect(std.bytes.eq(src[off0..off0 + 4096], out[off0..off0 + 4096]), "In-place chunk 0 mismatch")?
+        expect(std.bytes.eq(src[off1..off1 + 2048], out[off1..off1 + 2048]), "In-place chunk 1 mismatch")?
     }?
 }
 

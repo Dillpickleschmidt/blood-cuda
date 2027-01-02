@@ -96,14 +96,6 @@ priv fn verify_output(dist: mathdx.Distribution, bytes: [u8], run: RunSpec, quad
     }
 }
 
-priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
 priv fn execute_and_read(target: cuda.Execution, bufs: RunBuffers, run: RunSpec,
     submit: cuda.Execution -> () fails E) -> Vec<u8>
     needs { cuda.Driver } fails { cuda.Error, E } {
@@ -141,10 +133,10 @@ priv fn check_direct_and_graph(mut ctx: cuda.Context, dist: mathdx.Distribution,
         cuda.with_graph(target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
             let replay1 = execute_and_read(target, bufs, runs[1]) { _ => graph.launch()? }?
             verify_output(dist, replay1.view_of(), runs[1], quads)?
-            if bytes_equal(direct.view_of(), replay1.view_of()) { fail .UnchangedReplay }
+            if std.bytes.eq(direct.view_of(), replay1.view_of()) { fail .UnchangedReplay }
             let replay2 = execute_and_read(target, bufs, runs[2]) { _ => graph.launch()? }?
             verify_output(dist, replay2.view_of(), runs[2], quads)?
-            if bytes_equal(replay1.view_of(), replay2.view_of()) { fail .UnchangedReplay }
+            if std.bytes.eq(replay1.view_of(), replay2.view_of()) { fail .UnchangedReplay }
         }?
     }?
 }
@@ -176,9 +168,9 @@ priv fn check_reproducibility(mut ctx: cuda.Context, dist: mathdx.Distribution, 
             kernel.dispatch_on(exec, cuda.Launch { grid_x: 2, grid_y: 2, block_x: 8, block_y: 2 },
                 [.Device(params), .Device(out), .U32(1), .U32(64)])?
         }?
-        if !bytes_equal(one_thread.view_of(), chunked.view_of()) { fail .ReproMismatch }
-        if !bytes_equal(one_thread.view_of(), flat.view_of()) { fail .ReproMismatch }
-        if !bytes_equal(one_thread.view_of(), grid2d.view_of()) { fail .ReproMismatch }
+        if !std.bytes.eq(one_thread.view_of(), chunked.view_of()) { fail .ReproMismatch }
+        if !std.bytes.eq(one_thread.view_of(), flat.view_of()) { fail .ReproMismatch }
+        if !std.bytes.eq(one_thread.view_of(), grid2d.view_of()) { fail .ReproMismatch }
         verify_output(dist, one_thread.view_of(), base, quads)?
         let shifted = RunSpec { base_offset: base.base_offset + 17, ..base }
         let tail = execute_and_read(target, bufs, shifted) { exec =>
@@ -186,7 +178,7 @@ priv fn check_reproducibility(mut ctx: cuda.Context, dist: mathdx.Distribution, 
                 [.Device(params), .Device(out), .U32(1), .U32(16)])?
         }?
         let start = 17u64 * 16
-        if !bytes_equal(one_thread.view_of()[start..start + 16 * 16], tail.view_of()[0..16 * 16]) {
+        if !std.bytes.eq(one_thread.view_of()[start..start + 16 * 16], tail.view_of()[0..16 * 16]) {
             fail .ReproMismatch
         }
     }?
@@ -225,7 +217,7 @@ priv fn check_normal_stats(mut ctx: cuda.Context, kernel: cuda.BoundKernel)
     defer cuda.free(mut ctx, out)?
     let bufs = RunBuffers { params, out }
     let run = RunSpec { seed: 777, subsequence: 11, base_offset: 0, p0: 1.5, p1: 2.0 }
-    let bytes = Vec.filled(quads * 16, 0u8)
+    let bytes: Vec<u8> = []
     cuda.with_stream(mut ctx) { current, queue =>
         let target = cuda.on(current, queue)
         bytes = execute_and_read(target, bufs, run) { exec =>

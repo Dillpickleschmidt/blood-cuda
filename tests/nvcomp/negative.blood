@@ -310,8 +310,8 @@ priv fn verify_post_nested_reuse(target: cuda.Execution, batch: nvcomp.Batch,
     expect(again == req, "query must succeed and match after nested context closes")?
     nvcomp.compress(batch, bufs.scratch)?
     nvcomp.decompress(batch, bufs.decomp_scratch)?
-    assert_all_ok(batch.compress_statuses()?, "Post-nested compress")?
-    assert_all_ok(batch.decompress_statuses()?, "Post-nested decompress")?
+    assert_all_ok(batch.compress_statuses()?, 2, "Post-nested compress")?
+    assert_all_ok(batch.decompress_statuses()?, 2, "Post-nested decompress")?
     let dec_sizes = batch.decompressed_sizes()?
     expect(dec_sizes[0] == 1024 && dec_sizes[1] == 512, "Post-nested decompressed sizes must match")?
     let out: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
@@ -321,8 +321,8 @@ priv fn verify_post_nested_reuse(target: cuda.Execution, batch: nvcomp.Batch,
     }
     let off0 = req.uncompressed_offset(0)?
     let off1 = req.uncompressed_offset(1)?
-    expect(bytes_equal(src[off0..off0 + 1024], out[off0..off0 + 1024]), "Post-nested chunk 0 mismatch")?
-    expect(bytes_equal(src[off1..off1 + 512], out[off1..off1 + 512]), "Post-nested chunk 1 mismatch")?
+    expect(std.bytes.eq(src[off0..off0 + 1024], out[off0..off0 + 1024]), "Post-nested chunk 0 mismatch")?
+    expect(std.bytes.eq(src[off1..off1 + 512], out[off1..off1 + 512]), "Post-nested chunk 1 mismatch")?
 }
 
 priv fn check_nested_context_and_reuse(mut ctx: cuda.Context, queue: cuda.Stream,
@@ -355,7 +355,7 @@ priv fn check_nested_context_and_reuse(mut ctx: cuda.Context, queue: cuda.Stream
         batch.set_uncompressed_sizes([1024, 512])?
         nvcomp.compress(batch, bufs.scratch)?
         nvcomp.decompress(batch, bufs.decomp_scratch)?
-        assert_all_ok(batch.decompress_statuses()?, "Reused batch after nested with_batch")?
+        assert_all_ok(batch.decompress_statuses()?, 2, "Reused batch after nested with_batch")?
     }?
 }
 

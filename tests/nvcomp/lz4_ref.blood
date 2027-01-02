@@ -46,19 +46,6 @@ priv fn fill_compressible(mut dst: [u8], seed: u8) {
 }
 
 priv fn fill_incompressible(mut dst: [u8], seed: u32) {
-    let state = if seed == 0 { 0x9e3779b9u32 } else { seed }
-    for i in 0u64..dst.len() {
-        state = state ^ (state << 13)
-        state = state ^ (state >> 17)
-        state = state ^ (state << 5)
-        dst[i] = state.to_u8()
-    }
-}
-
-priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
+    let rng = std.rand.seeded(seed.to_u64())
+    for i in 0u64..dst.len() { dst[i] = rng.next().to_u8() }
 }
