@@ -1,4 +1,4 @@
-/// Check NVRTC input validation, diagnostics, LTO IR compilation, and PTX execution.
+/// Check NVRTC diagnostics, LTO IR, and execution of PTX and CUBIN kernels.
 namespace rtc
 
 @derive(Copy)
@@ -43,8 +43,28 @@ priv fn check_lto() needs { nvrtc.Library } fails { nvrtc.Error, Failure } {
     if compiled.ir.is_empty() || !compiled.log.contains("lto_marker") { fail .Source }
 }
 
-priv fn build_kernel(ctx: cuda.Context) -> cuda.Kernel
-    needs { cuda.Driver, nvrtc.Library } fails { cuda.Error, nvrtc.Error, Failure } {
+priv fn check_virtual_target(arch: i32) needs { nvrtc.Library } fails { Failure } {
+    let source = "#warning virtual_marker\n__global__ void k() {}"
+    let image = try nvrtc.compile_cubin(source, "virtual.cu", ["-arch=compute_$arch"])
+    let .Err(.InvalidCubin { log }) = move image else { fail .Diagnostics }
+    if !log.contains("virtual_marker") { fail .Diagnostics }
+}
+
+priv fn check_scale(mut ctx: cuda.Context, image: cuda.Module, bias: f32)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let entry = cuda.kernel(ctx, image, c"scale")?
+    let output = cuda.allocate_typed<f32>(mut ctx, 64)?
+    defer cuda.free(mut ctx, output.raw())?
+    cuda.dispatch(ctx, entry, cuda.Launch { grid_x: 1, block_x: 64 }, [.Device(output.raw())])?
+    let values: [f32; 64] = [0.0; 64]
+    output.download_f32(ctx, mut values)?
+    for i in 0u64..values.len() {
+        if values[i] != 2.5f32 * i.to_f32() + bias { fail .Result }
+    }
+}
+
+priv fn run(mut ctx: cuda.Context) needs { cuda.Driver, nvrtc.Library, std.Unsafe }
+    fails { cuda.Error, nvrtc.Error, Failure } {
     let source = """
         #include "value.h"
         #warning advisory_marker
@@ -53,37 +73,28 @@ priv fn build_kernel(ctx: cuda.Context) -> cuda.Kernel
             out[i] = factor(i) + BIAS;
         }
         """
-    let header = nvrtc.Header { name: "value.h", source: "__device__ float factor(int i) { return 2.5f * i; }" }
+    let headers = [nvrtc.Header { name: "value.h", source: "__device__ float factor(int i) { return 2.5f * i; }" }]
     let capability = cuda.device_info(0)?.compute_capability
-    let major = capability.major
-    let minor = capability.minor
-    let options = ["-DBIAS=3", "--gpu-architecture=compute_$major$minor"]
-    let compiled = nvrtc.compile(source, "scale.cu", options, [header])?
-    if !std.text.contains(compiled.log, "advisory_marker") { fail .Diagnostics }
-    let len = compiled.ptx().len()
-    if len < 2 || compiled.ptx()[len - 1] != 0 { fail .Source }
-    let code = compiled.into_ptx()
-    let module = cuda.load(ctx, code)?
-    cuda.kernel(ctx, module, c"scale")?
-}
+    let arch = (capability.major * 10 + capability.minor).to_i32()
+    let supported = nvrtc.supported_archs()?
+    if !supported.contains(arch) { fail .Diagnostics }
+    let options = ["-DBIAS=3", "--gpu-architecture=compute_$arch"]
+    let compiled = nvrtc.compile(source, "scale.cu", options, headers)?
+    if !compiled.log.contains("advisory_marker") { fail .Diagnostics }
+    let ptx = cuda.load(ctx, compiled.into_ptx())?
+    check_scale(mut ctx, ptx, 3.0f32)?
 
-priv fn run(mut ctx: cuda.Context) needs { cuda.Driver, nvrtc.Library }
-    fails { cuda.Error, nvrtc.Error, Failure } {
-    let entry = build_kernel(ctx)?
-    let output = cuda.allocate_typed<f32>(mut ctx, 64)?
-    defer cuda.free(mut ctx, output.raw())?
-    cuda.dispatch(ctx, entry, cuda.Launch { grid_x: 1, block_x: 64 }, [.Device(output.raw())])?
-    let values: [f32; 64] = [0.0; 64]
-    output.download_f32(ctx, mut values)?
-    for i in 0u64..values.len() {
-        if values[i] != 2.5f32 * i.to_f32() + 3.0f32 { fail .Result }
-    }
+    check_virtual_target(arch)?
+    let native = nvrtc.compile_cubin(source, "scale.cu", ["-DBIAS=7", "-arch=sm_$arch"], headers)?
+    if !native.log.contains("advisory_marker") { fail .Diagnostics }
+    let cubin = cuda.load_cubin(ctx, native.bytes)?
+    check_scale(mut ctx, cubin, 7.0f32)?
 }
 
 /// # Errors
 /// A compiler, driver, or result check failed.
 pub fn main() needs { std.sys.Stdio } fails { cuda.Error, nvrtc.Error, Failure } {
-    // SAFETY: Each thread writes one output element. The download completes before release.
+    // SAFETY: NVRTC compiles trusted source. Each thread writes one element before the download.
     provide { std.Unsafe } {
         provide { nvrtc.Library, cuda.Driver } {
             check_inputs()?

@@ -1,8 +1,10 @@
-/// Compile CUDA C++ source to PTX or LTO IR with NVRTC.
+/// Compile CUDA C++ source to PTX, CUBIN, or LTO IR with NVRTC.
 namespace nvrtc
 
 pub extern service Library {
     priv fn version(mut major: i32, mut minor: i32) -> i32 = "nvrtcVersion";
+    priv fn supported_arch_count(mut count: i32) -> i32 = "nvrtcGetNumSupportedArchs";
+    priv fn supported_archs(@ptr mut archs: [i32]) -> i32 = "nvrtcGetSupportedArchs";
     priv fn error_string(status: i32) -> Option<std.ffi.CStr> = "nvrtcGetErrorString";
     priv fn create(mut program: u64, src: std.ffi.CStr, name: Option<std.ffi.CStr>,
         num_headers: i32, @ptr headers: Option<[u64]>,
@@ -12,6 +14,8 @@ pub extern service Library {
         @ptr options: Option<[u64]>) -> i32 = "nvrtcCompileProgram";
     priv fn ptx_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetPTXSize";
     priv fn ptx(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetPTX";
+    priv fn cubin_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetCUBINSize";
+    priv fn cubin(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetCUBIN";
     priv fn lto_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetLTOIRSize";
     priv fn lto(program: u64, @ptr mut out: [u8]) -> i32 = "nvrtcGetLTOIR";
     priv fn log_size(program: u64, mut bytes: std.ffi.CSize) -> i32 = "nvrtcGetProgramLogSize";
@@ -35,7 +39,14 @@ pub enum Error {
     Status(i32),
     Compile { status: i32, log: str },
     InvalidPtx { log: str },
+    InvalidCubin { log: str },
     InvalidLto { log: str }
+}
+
+/// Raw CUBIN bytes for cuda.load_cubin and the compiler log.
+pub struct Cubin {
+    pub bytes: Vec<u8>
+    pub log: str
 }
 
 /// Raw LTO IR bytes for nvjitlink.link and the compiler log.
@@ -74,7 +85,7 @@ priv fn to_cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error
 }
 
 @derive(Copy)
-priv enum Output { Ptx, Lto }
+priv enum Output { Ptx, Cubin, Lto }
 
 priv fn option_ptrs(options: [str], output: Output) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
     let count = options.len() + if output is .Lto { 1u64 } else { 0u64 }
@@ -128,15 +139,20 @@ priv fn read_code(program: u64, output: Output) -> Vec<u8> needs { Library } fai
     let raw_size = std.ffi.CSize.from_u64(0)
     match output {
         .Ptx => check(Library.ptx_size(program, mut raw_size))?,
+        .Cubin => check(Library.cubin_size(program, mut raw_size))?,
         .Lto => check(Library.lto_size(program, mut raw_size))?
     }
     let len = raw_size.to_u64()
-    if output is .Ptx && len < 2 { fail .InvalidPtx { log: read_log(program) ?? "" } }
-    if len == 0 { fail .InvalidLto { log: read_log(program) ?? "" } }
+    match output {
+        .Ptx => if len < 2 { fail .InvalidPtx { log: read_log(program) ?? "" } },
+        .Cubin => if len == 0 { fail .InvalidCubin { log: read_log(program) ?? "" } },
+        .Lto => if len == 0 { fail .InvalidLto { log: read_log(program) ?? "" } }
+    }
     let out = std.bytes.Bytes.zeroed(len)
     let dst = out.slice_mut(0, len)
     match output {
         .Ptx => check(Library.ptx(program, mut dst))?,
+        .Cubin => check(Library.cubin(program, mut dst))?,
         .Lto => check(Library.lto(program, mut dst))?
     }
     out.into_vec()
@@ -150,6 +166,18 @@ pub fn version() -> Version needs { Library } fails { Error } {
     let minor = 0i32
     check(Library.version(mut major, mut minor))?
     Version { major, minor }
+}
+
+/// Return the architecture codes that NVRTC supports in ascending order.
+/// # Errors
+/// Status reports an NVRTC failure during the query.
+pub fn supported_archs() -> Vec<i32> needs { Library } fails { Error } {
+    let count = 0i32
+    check(Library.supported_arch_count(mut count))?
+    if count <= 0 { return Vec.new() }
+    let archs: Vec<i32> = Vec.filled(count.to_u64(), 0i32)
+    check(Library.supported_archs(mut archs))?
+    move archs
 }
 
 /// Return the NVRTC status name for a result code.
@@ -186,6 +214,16 @@ pub fn compile(source: str, name: str = "", options: [str] = [], headers: [Heade
     -> Compiled needs { Library } fails { Error } {
     let result = build(Source { text: source, name, headers }, options, .Ptx)?
     Compiled { ptx: result.code, log: result.log }
+}
+
+/// Pass a real GPU target such as -arch=sm_90 to compile a CUBIN for cuda.load_cubin.
+/// # Errors
+/// Compile includes the compiler log. InvalidCubin means that NVRTC produced no image.
+/// A virtual architecture or -dlto produces no CUBIN.
+pub fn compile_cubin(source: str, name: str = "", options: [str] = [], headers: [Header] = [])
+    -> Cubin needs { Library } fails { Error } {
+    let result = build(Source { text: source, name, headers }, options, .Cubin)?
+    Cubin { bytes: result.code, log: result.log }
 }
 
 /// Compile CUDA C++ to relocatable LTO IR for nvJitLink. This call adds -dlto.

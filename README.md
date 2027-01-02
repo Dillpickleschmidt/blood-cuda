@@ -23,7 +23,7 @@ Times varied more for independent FFTs and requests with transfers.
 | Package                                   | ✓ Available                                 | ✕ Missing                         |
 | ----------------------------------------- | ------------------------------------------- | --------------------------------- |
 | [`cuda`](docs/coverage.md#cuda-driver)    | PTX, fatbins, CUBINs, graph replay          | Unified memory, peer copies       |
-| [`nvrtc`](docs/coverage.md#nvrtc)         | Compile CUDA C++ to PTX or LTO IR           | CUBIN output                      |
+| [`nvrtc`](docs/coverage.md#nvrtc)         | Compile CUDA C++ to PTX, CUBIN, or LTO IR   | Name expressions                  |
 | [`nvjitlink`](docs/coverage.md#nvjitlink) | Link LTO IR and fatbins to CUBIN or PTX     | Archive and object inputs         |
 | [`cufftdx`](docs/cufftdx.md)              | Call a complex FFT in a CUDA kernel         | Real FFTs, FP16, thread FFTs      |
 | [`mathdx`](docs/mathdx.md)                | Philox, GEMM and Cholesky in a kernel       | Other generators, mixed precision |

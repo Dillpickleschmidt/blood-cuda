@@ -109,6 +109,29 @@ let twice = cuda.kernel(ctx, module, c"double_values")?
 The [NVRTC test](../tests/nvrtc/main.blood) selects the GPU architecture and supplies a header in memory.
 Read warnings from `compiled.log`. On failure, `nvrtc.Error.Compile` includes the status and compiler log.
 
+### Compile a CUBIN
+
+`nvrtc.supported_archs()` returns the target codes that the compiler accepts
+in ascending order. It does not inspect the installed GPUs. To build for the
+device 0 context above, check its compute capability and pass a real `sm_` target.
+Provide `std.Unsafe` to load a trusted CUBIN.
+
+```blood
+let capability = cuda.device_info(0)?.compute_capability
+let arch = (capability.major * 10 + capability.minor).to_i32()
+let supported = nvrtc.supported_archs()?
+if supported.contains(arch) {
+    let image = nvrtc.compile_cubin(source, "double.cu", ["-arch=sm_$arch"])?
+    let module = cuda.load_cubin(ctx, image.bytes)?
+    let twice = cuda.kernel(ctx, module, c"double_values")?
+}
+```
+
+Reuse the loaded kernel for later launches. `compile_cubin` accepts the same
+headers and options as `compile`. Read warnings from `image.log`.
+A virtual `compute_` target or `-dlto` produces no CUBIN. In that case
+`nvrtc.Error.InvalidCubin` carries the compiler log.
+
 ### Link device code
 
 Add [pkg/nvjitlink](../pkg/nvjitlink) and provide `nvjitlink.Library`.
