@@ -6,6 +6,7 @@ extern service Loader {
     fn close(lib: u64) -> i32 = "dlclose";
 }
 
+@derive(Copy)
 priv enum Failure { WrongResult, LeakedHandle }
 
 priv const RTLD_NOW_NOLOAD: i32 = 6
