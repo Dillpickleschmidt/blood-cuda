@@ -28,9 +28,6 @@ priv struct Actual {
 }
 
 @derive(Copy)
-priv struct Complex64 { re: f64, im: f64 }
-
-@derive(Copy)
 priv struct Coord { row: u64, col: u64 }
 
 priv fn is_complex(kind: cuda.Number) -> bool {
@@ -49,32 +46,31 @@ priv fn scalar_bytes(kind: cuda.Number) -> u64 {
     if is_single(kind) { 4 } else { 8 }
 }
 
-@overflow(wrap)
-priv fn pseudo(state: u64) -> f64 {
-    let mixed = ((state * 6364136223846793005u64 + 1442695040888963407u64) >> 33) & 0x7fffu64
-    (mixed.to_f64() / 16384.0) - 1.0
+priv fn sample(seed: u64) -> f64 {
+    let rng = std.rand.seeded(seed)
+    rng.range_f64(-1.0, 1.0)
 }
 
-priv fn l_entry(p: Problem, at: Coord) -> Complex64 {
-    if at.row < at.col { return Complex64 { re: 0.0, im: 0.0 } }
+priv fn l_entry(p: Problem, at: Coord) -> cuda.Complex<f64> {
+    if at.row < at.col { return cuda.Complex<f64> { re: 0.0, im: 0.0 } }
     let key = p.seed * 4099 + at.row * 131 + at.col * 17 + 1
     if at.row == at.col {
-        return Complex64 { re: 2.0 + 0.5 * pseudo(key).abs(), im: 0.0 }
+        return cuda.Complex<f64> { re: 2.0 + 0.5 * sample(key).abs(), im: 0.0 }
     }
     let scale = 0.25 / p.order.to_f64()
-    let re = pseudo(key) * scale
-    let im = if p.complex { pseudo(key + 997) * scale } else { 0.0 }
-    Complex64 { re, im }
+    let re = sample(key) * scale
+    let im = if p.complex { sample(key + 997) * scale } else { 0.0 }
+    cuda.Complex<f64> { re, im }
 }
 
-priv fn x_entry(p: Problem, at: Coord) -> Complex64 {
+priv fn x_entry(p: Problem, at: Coord) -> cuda.Complex<f64> {
     let key = p.seed * 7919 + at.col * 257 + at.row * 29 + 5
-    let re = pseudo(key) * 1.5
-    let im = if p.complex { pseudo(key + 521) * 1.5 } else { 0.0 }
-    Complex64 { re, im }
+    let re = sample(key) * 1.5
+    let im = if p.complex { sample(key + 521) * 1.5 } else { 0.0 }
+    cuda.Complex<f64> { re, im }
 }
 
-priv fn store_entry(mut dst: [f64], p: Problem, index: u64, value: Complex64) {
+priv fn store_entry(mut dst: [f64], p: Problem, index: u64, value: cuda.Complex<f64>) {
     if p.complex {
         dst[2 * index] = value.re
         dst[2 * index + 1] = value.im
@@ -83,15 +79,15 @@ priv fn store_entry(mut dst: [f64], p: Problem, index: u64, value: Complex64) {
     }
 }
 
-priv fn load_entry(src: [f64], p: Problem, index: u64) -> Complex64 {
+priv fn load_entry(src: [f64], p: Problem, index: u64) -> cuda.Complex<f64> {
     if p.complex {
-        Complex64 { re: src[2 * index], im: src[2 * index + 1] }
+        cuda.Complex<f64> { re: src[2 * index], im: src[2 * index + 1] }
     } else {
-        Complex64 { re: src[index], im: 0.0 }
+        cuda.Complex<f64> { re: src[index], im: 0.0 }
     }
 }
 
-priv fn fill_matrix(p: Problem, cols: u64, entry: (Problem, Coord) -> Complex64) -> Vec<f64> {
+priv fn fill_matrix(p: Problem, cols: u64, entry: (Problem, Coord) -> cuda.Complex<f64>) -> Vec<f64> {
     let stride = if p.complex { 2u64 } else { 1u64 }
     let out: Vec<f64> = Vec.filled(p.order * cols * stride, 0.0)
     for col in 0u64..cols {
@@ -102,10 +98,10 @@ priv fn fill_matrix(p: Problem, cols: u64, entry: (Problem, Coord) -> Complex64)
     out
 }
 
-priv fn herm_entry(p: Problem, lower: [f64], at: Coord) -> Complex64 {
+priv fn herm_entry(p: Problem, lower: [f64], at: Coord) -> cuda.Complex<f64> {
     let re = 0.0
     let im = 0.0
-    let limit = if at.row < at.col { at.row + 1 } else { at.col + 1 }
+    let limit = std.num.min(at.row, at.col) + 1
     for k in 0u64..limit {
         let sign = if p.bad_minor > 0 && k + 1 == p.bad_minor.to_u64() { -0.25 } else { 1.0 }
         let a = load_entry(lower, p, k * p.order + at.row)
@@ -113,7 +109,7 @@ priv fn herm_entry(p: Problem, lower: [f64], at: Coord) -> Complex64 {
         re += sign * (a.re * b.re + a.im * b.im)
         im += sign * (a.im * b.re - a.re * b.im)
     }
-    if at.row == at.col { Complex64 { re, im: 0.0 } } else { Complex64 { re, im } }
+    if at.row == at.col { cuda.Complex<f64> { re, im: 0.0 } } else { cuda.Complex<f64> { re, im } }
 }
 
 priv fn build_a(p: Problem, lower: [f64]) -> (Vec<f64>, Vec<f64>) {
@@ -125,7 +121,7 @@ priv fn build_a(p: Problem, lower: [f64]) -> (Vec<f64>, Vec<f64>) {
             let v = herm_entry(p, lower, Coord { row, col })
             let idx = col * p.order + row
             store_entry(mut full, p, idx, v)
-            let masked = if row < col { Complex64 { re: 99.0, im: -77.0 } } else { v }
+            let masked = if row < col { cuda.Complex<f64> { re: 99.0, im: -77.0 } } else { v }
             store_entry(mut input, p, idx, masked)
         }
     }
@@ -145,7 +141,7 @@ priv fn matmul_rhs(p: Problem, a_full: [f64], x: [f64]) -> Vec<f64> {
                 re += a.re * xv.re - a.im * xv.im
                 im += a.re * xv.im + a.im * xv.re
             }
-            store_entry(mut out, p, col * p.order + row, Complex64 { re, im })
+            store_entry(mut out, p, col * p.order + row, cuda.Complex<f64> { re, im })
         }
     }
     out
@@ -162,21 +158,14 @@ priv fn build_reference(p: Problem, kind: cuda.Number) -> Reference {
     Reference { a_input, a_full, b_input, want_l, want_x, want_info: p.bad_minor }
 }
 
-priv fn max_abs(values: [f64]) -> f64 {
-    let peak = 0.0
-    for v in values {
-        let a = v.abs()
-        if a > peak { peak = a }
-    }
-    peak
-}
-
 priv fn scaled_bound(values: [f64], tol: f64) -> f64 {
-    let scale = max_abs(values)
-    tol * if scale > 1.0 { scale } else { 1.0 }
+    let scale = 1.0f64
+    for v in values { scale = std.num.max(scale, v.abs()) }
+    tol * scale
 }
 
 priv fn check_within(actual: [f64], expected: [f64], tol: f64) fails { Failure } {
+    if actual.len() != expected.len() { fail .Mismatch }
     let bound = scaled_bound(expected, tol)
     for i in 0u64..actual.len() {
         if !((actual[i] - expected[i]).abs() <= bound) { fail .Mismatch }

@@ -24,10 +24,6 @@ priv fn download_values(ctx: cuda.Context, kind: cuda.Number, buf: cuda.Buffer, 
     out
 }
 
-priv fn scalar_bytes(kind: cuda.Number) -> u64 {
-    if is_single(kind) { 4 } else { 8 }
-}
-
 priv struct SingleCase {
     spec: mathdx.Gemm
     label: view str
@@ -67,7 +63,7 @@ priv fn exercise_single(mut ctx: cuda.Context, req: mathdx.GemmRequirements,
     fails { cuda.Error, mathdx.Error, Failure } {
     let spec = req.spec()
     let shape = req.launch(BATCH)?
-    let elem = components(spec.kind) * scalar_bytes(spec.kind)
+    let elem = spec.kind.element_bytes()
     let a = cuda.allocate(mut ctx, BATCH * spec.rows.to_u64() * spec.inner.to_u64() * elem)?
     defer cuda.free(mut ctx, a)?
     let b = cuda.allocate(mut ctx, BATCH * spec.inner.to_u64() * spec.columns.to_u64() * elem)?

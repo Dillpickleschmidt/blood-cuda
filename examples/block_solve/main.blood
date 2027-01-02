@@ -97,18 +97,11 @@ priv struct Prepared {
 }
 
 priv fn build_launch(target: mathdx.BlockTarget, gemm: mathdx.GemmRequirements,
-    cholesky: mathdx.CholeskyRequirements) -> cuda.Launch fails { Failure } {
-    let threads = gemm.threads()
-    if threads != cholesky.threads() { fail .IncompatibleLayout }
+    cholesky: mathdx.CholeskyRequirements) -> cuda.Launch fails { mathdx.Error, Failure } {
+    if gemm.threads() != cholesky.threads() { fail .IncompatibleLayout }
     let shared_bytes = gemm.shared_bytes().to_u64() + cholesky.shared_bytes().to_u64()
     if shared_bytes > target.max_shared_bytes.to_u64() { fail .IncompatibleLayout }
-    cuda.Launch {
-        grid_x: BATCH,
-        block_x: threads.x,
-        block_y: threads.y,
-        block_z: threads.z,
-        shared_bytes: shared_bytes.to_u32()
-    }
+    cuda.Launch { shared_bytes: shared_bytes.to_u32(), ..gemm.launch(BATCH.to_u64())? }
 }
 
 priv fn prepare(target: mathdx.BlockTarget) -> Prepared
@@ -155,7 +148,7 @@ priv fn max_solution_error(solutions: [f32]) -> f32 fails { Failure } {
         let want = (1 + i / n + i % n).to_f32()
         let err = (solutions[i] - want).abs()
         if !err.is_finite() || err > SOLVE_TOL * want { fail .SolutionMismatch }
-        if err > max_err { max_err = err }
+        max_err = std.num.max(max_err, err)
     }
     max_err
 }

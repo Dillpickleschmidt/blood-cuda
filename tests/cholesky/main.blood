@@ -62,8 +62,8 @@ priv fn build_batch(spec: mathdx.Cholesky, run_index: u64) -> BatchRefs {
             bad_minor: minors[slot]
         }
         let r = build_reference(p, spec.kind)
-        for v in r.a_input { a_host.push(v) }
-        for v in r.b_input { b_host.push(v) }
+        a_host.append_copy(r.a_input)
+        b_host.append_copy(r.b_input)
         problems.push(p)
         refs.push(r)
     }
