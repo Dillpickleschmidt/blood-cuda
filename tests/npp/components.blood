@@ -1,19 +1,6 @@
 /// Verify connected-component labeling, multi-stream isolation, and image graph replay.
 namespace test_npp
 
-@derive(Copy, Eq)
-priv struct Grid {
-    width: u64
-    height: u64
-    eight_way: bool
-}
-
-@derive(Copy, Eq)
-priv struct Cell {
-    row: u64
-    col: u64
-}
-
 priv struct GraphOutputs {
     mask: cuda.DeviceView<u8>
     small: cuda.DeviceView<u8>
@@ -27,60 +14,11 @@ priv struct FrameInputs {
     a: [u8; 16]
     b: [u8; 16]
     want_small: [u8; 4]
+    want_labels: [u32; 16]
     tag: str
 }
 
-priv fn uf_find(mut parent: [u64], x: u64) -> u64 {
-    let cur = x
-    while parent[cur] != cur { cur = parent[cur] }
-    let node = x
-    while parent[node] != cur {
-        let next = parent[node]
-        parent[node] = cur
-        node = next
-    }
-    cur
-}
-
-priv fn uf_union_if_equal(pixels: [u8], mut parent: [u64], a: u64, b: u64) {
-    if pixels[a] != pixels[b] { return }
-    let ra = uf_find(mut parent, a)
-    let rb = uf_find(mut parent, b)
-    if ra != rb { parent[rb] = ra }
-}
-
-priv fn link_diagonals(pixels: [u8], mut parent: [u64], grid: Grid, cell: Cell) {
-    let idx = cell.row * grid.width + cell.col
-    let below = idx + grid.width
-    if cell.col + 1 < grid.width { uf_union_if_equal(pixels, mut parent, idx, below + 1) }
-    if cell.col > 0 { uf_union_if_equal(pixels, mut parent, idx, below - 1) }
-}
-
-priv fn link_cell(pixels: [u8], mut parent: [u64], grid: Grid, cell: Cell) {
-    let idx = cell.row * grid.width + cell.col
-    if cell.col + 1 < grid.width { uf_union_if_equal(pixels, mut parent, idx, idx + 1) }
-    if cell.row + 1 < grid.height {
-        uf_union_if_equal(pixels, mut parent, idx, idx + grid.width)
-        if grid.eight_way { link_diagonals(pixels, mut parent, grid, cell) }
-    }
-}
-
-priv fn ref_components(pixels: [u8], grid: Grid) -> Vec<u64> {
-    let count = grid.width * grid.height
-    let parent: Vec<u64> = Vec.with_capacity(count)
-    for i in 0u64..count { parent.push(i) }
-    let p_mut = parent.view_of_mut()
-    for r in 0u64..grid.height {
-        for c in 0u64..grid.width {
-            link_cell(pixels, mut p_mut, grid, Cell { row: r, col: c })
-        }
-    }
-    let roots: Vec<u64> = Vec.with_capacity(count)
-    for i in 0u64..count { roots.push(uf_find(mut p_mut, i)) }
-    roots
-}
-
-priv fn check_partition_eq(gpu: [u32], host: [u64], label: str)
+priv fn check_partition_eq(gpu: [u32], host: [u32], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(gpu.len() == host.len(), "$label label count mismatch")?
     let n = gpu.len()
@@ -122,8 +60,8 @@ priv fn check_components_direct(mut ctx: cuda.Context, queue: cuda.Stream)
     defer cuda.release_owned(mut ctx, move bdst)?
 
     let mask: [u8; 20] = [
-        255, 255,   0,   0, 255,
-        255,   0,   0, 255,   0,
+         64, 255,   0,   0, 255,
+         64,   0,   0, 255,   0,
           0,   0,   0,   0,   0,
         255, 255,   0, 255, 255
     ]
@@ -137,21 +75,26 @@ priv fn check_components_direct(mut ctx: cuda.Context, queue: cuda.Stream)
     let opt8 = npp.Components { connectivity: .EightWay, scratch: slab.get_view() }
 
     let labels4 = run_label_check(target, src, dst, opt4)?
-    check_partition_eq(labels4, ref_components(mask, Grid { width: 5, height: 4, eight_way: false }),
-        "label_markers_uf 4-way")?
-    expect(labels4[4] != labels4[8], "4-way must split diagonal pixels (0,4) and (1,3)")?
+    check_partition_eq(labels4, [
+        1, 2, 0, 0, 3,
+        1, 0, 0, 4, 0,
+        0, 0, 0, 0, 0,
+        5, 5, 0, 6, 6
+    ], "4-way labels split diagonal neighbors")?
 
     let labels8 = run_label_check(target, src, dst, opt8)?
-    check_partition_eq(labels8, ref_components(mask, Grid { width: 5, height: 4, eight_way: true }),
-        "label_markers_uf 8-way")?
-    expect(labels8[4] == labels8[8], "8-way must merge diagonal pixels (0,4) and (1,3)")?
+    check_partition_eq(labels8, [
+        1, 2, 0, 0, 3,
+        1, 0, 0, 3, 0,
+        0, 0, 0, 0, 0,
+        4, 4, 0, 5, 5
+    ], "8-way labels join diagonal neighbors")?
 
     let zeros: [u8; 20] = [0; 20]
     pixels.upload(ctx, pack_pitched(zeros, src_spec, SRC_POISON))?
     cuda.sync(ctx)?
     let z_labels = run_label_check(target, src, dst, opt8)?
-    check_partition_eq(z_labels, ref_components(zeros, Grid { width: 5, height: 4, eight_way: true }),
-        "label_markers_uf all-zero")?
+    check_partition_eq(z_labels, [0u32; 20], "One region of zero-valued pixels")?
 }
 
 priv fn replay_frames() -> [FrameInputs; 2] {
@@ -165,6 +108,12 @@ priv fn replay_frames() -> [FrameInputs; 2] {
             ],
             b: [10; 16],
             want_small: [191, 0, 0, 191],
+            want_labels: [
+                1, 1, 0, 0,
+                1, 0, 0, 0,
+                0, 0, 0, 2,
+                0, 0, 2, 2
+            ],
             tag: "frame1",
         },
         FrameInputs {
@@ -176,6 +125,12 @@ priv fn replay_frames() -> [FrameInputs; 2] {
             ],
             b: [20; 16],
             want_small: [64, 191, 191, 0],
+            want_labels: [
+                0, 0, 1, 1,
+                0, 1, 1, 2,
+                1, 1, 2, 2,
+                1, 2, 2, 2
+            ],
             tag: "frame2",
         },
     ]
@@ -196,8 +151,7 @@ priv fn verify_frame(ctx: cuda.Context, outs: GraphOutputs, frame: FrameInputs)
 
     let got_lbl: [u32; 16] = [0; 16]
     outs.labels.download_u32(ctx, mut got_lbl)?
-    let grid = Grid { width: 4, height: 4, eight_way: true }
-    check_partition_eq(got_lbl, ref_components(want_mask, grid), "${frame.tag} labels")?
+    check_partition_eq(got_lbl, frame.want_labels, "${frame.tag} labels")?
 }
 
 priv fn check_images_graph(mut ctx: cuda.Context, queue: cuda.Stream)
@@ -260,33 +214,39 @@ priv fn check_images_graph(mut ctx: cuda.Context, queue: cuda.Stream)
     }?
 }
 
+priv fn check_stream_contexts(ctx: cuda.Context, queue_a: cuda.Stream, queue_b: cuda.Stream,
+    base: cuda.DeviceView<f32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let in_a = base.slice(0, 2)?
+    let out_a = base.slice(2, 2)?
+    let in_b = base.slice(4, 2)?
+    let out_b = base.slice(6, 2)?
+    in_a.upload_f32(ctx, [3.0, 5.0])?
+    in_b.upload_f32(ctx, [7.0, 11.0])?
+    cuda.sync(ctx)?
+    cuda.with_native_stream(ctx, queue_a) { sa =>
+        let ca = npp.context(sa)?
+        cuda.with_native_stream(ctx, queue_b) { sb =>
+            let cb = npp.context(sb)?
+            expect_ok(npp.mul_const_f32(ca, in_a, 2.0f32, out_a)?, "stream a")?
+            expect_ok(npp.mul_const_f32(cb, in_b, 3.0f32, out_b)?, "stream b")?
+        }?
+    }?
+    let ra: [f32; 2] = [0.0; 2]
+    let rb: [f32; 2] = [0.0; 2]
+    out_a.download_f32(ctx, mut ra)?
+    out_b.download_f32(ctx, mut rb)?
+    check_f32_slice(ra, [6.0, 10.0], "two-stream a")?
+    check_f32_slice(rb, [21.0, 33.0], "two-stream b")?
+}
+
 priv fn check_two_streams(mut ctx: cuda.Context, queue_a: cuda.Stream)
     needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, npp.Error, Failure } {
     cuda.with_stream(mut ctx) { mut inner, queue_b =>
         let buf = cuda.allocate_owned<f32>(mut inner, 8, [queue_a, queue_b, cuda.default_stream(inner)])?
         defer cuda.release_owned(mut inner, move buf)?
-        let base = buf.get_view()
-        let in_a = base.slice(0, 2)?
-        let out_a = base.slice(2, 2)?
-        let in_b = base.slice(4, 2)?
-        let out_b = base.slice(6, 2)?
-        in_a.upload_f32(inner, [3.0, 5.0])?
-        in_b.upload_f32(inner, [7.0, 11.0])?
-        cuda.sync(inner)?
-        cuda.with_native_stream(inner, queue_a) { sa =>
-            let ca = npp.context(sa)?
-            expect_ok(npp.mul_const_f32(ca, in_a, 2.0f32, out_a)?, "stream a")?
-        }?
-        cuda.with_native_stream(inner, queue_b) { sb =>
-            let cb = npp.context(sb)?
-            expect_ok(npp.mul_const_f32(cb, in_b, 3.0f32, out_b)?, "stream b")?
-        }?
-        let ra: [f32; 2] = [0.0; 2]
-        let rb: [f32; 2] = [0.0; 2]
-        out_a.download_f32(inner, mut ra)?
-        out_b.download_f32(inner, mut rb)?
-        check_f32_slice(ra, [6.0, 10.0], "two-stream a")?
-        check_f32_slice(rb, [21.0, 33.0], "two-stream b")?
+        check_stream_contexts(inner, queue_a, queue_b, buf.get_view())?
     }?
 }

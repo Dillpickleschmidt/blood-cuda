@@ -18,11 +18,6 @@ priv fn expect_ok(outcome: npp.Outcome, label: str) needs { std.sys.Stdio } fail
     expect(outcome == .Ok, "$label returned an unexpected warning")?
 }
 
-priv fn close_f32(a: f32, b: f32, tol: f32) -> bool {
-    let diff = if a >= b { a - b } else { b - a }
-    diff <= tol
-}
-
 priv fn pack_pitched(pixels: [u8], spec: npp.ImageSpec, fill: u8) -> Vec<u8> {
     let w = spec.width.to_u64()
     let h = spec.height.to_u64()
@@ -58,7 +53,7 @@ priv fn check_version_and_default_stream(mut ctx: cuda.Context, queue: cuda.Stre
     needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, npp.Error, Failure } {
     let ver = npp.version()?
-    expect(ver.major >= 13 && ver.minor >= 0 && ver.build >= 0, "Unexpected NPP version")?
+    expect(ver.major == 13 && ver.minor >= 0 && ver.build >= 0, "Unexpected NPP version")?
     let dev = cuda.device_info(0)?
     cuda.with_native_stream(ctx, queue) { stream =>
         let info = stream.info()?

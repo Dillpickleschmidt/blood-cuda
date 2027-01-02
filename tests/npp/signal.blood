@@ -5,7 +5,7 @@ priv fn check_f32_slice(actual: [f32], expected: [f32], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(actual.len() == expected.len(), "$label length mismatch")?
     for i in 0u64..expected.len() {
-        expect(close_f32(actual[i], expected[i], 1e-5f32), "$label mismatch at index $i")?
+        expect((actual[i] - expected[i]).abs() <= 1e-5f32, "$label mismatch at index $i")?
     }
 }
 
