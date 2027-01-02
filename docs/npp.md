@@ -43,7 +43,7 @@ The view ends at the last pixel of the last row. The input and output spans must
 
 ## Label connected regions
 
-[LabelMarkersUF](https://docs.nvidia.com/cuda/npp/image_filtering_functions.html#labelmarkersuf) labels adjacent pixels of equal value, including zeros.
+[LabelMarkersUF](https://docs.nvidia.com/cuda/npp/image_filtering_functions.html#label-markersuf) labels adjacent pixels of equal value, including zeros.
 Marker IDs can have gaps. Use `.FourWay` for shared edges or `.EightWay` to include diagonal neighbors.
 
 ```blood
