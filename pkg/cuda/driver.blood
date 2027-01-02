@@ -58,7 +58,12 @@ pub extern service Driver {
     @indirect priv fn download_f32(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
     @indirect priv fn upload_f64(fp: u64, dst: u64, @ptr src: [f64], bytes: u64) -> i32;
     @indirect priv fn download_f64(fp: u64, @ptr mut dst: [f64], src: u64, bytes: u64) -> i32;
-    @indirect priv fn words(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn upload_u32(fp: u64, dst: u64, @ptr src: [u32], bytes: u64) -> i32;
+    @indirect priv fn download_u32(fp: u64, @ptr mut dst: [u32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_u64(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn download_u64(fp: u64, @ptr mut dst: [u64], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_i32(fp: u64, dst: u64, @ptr src: [i32], bytes: u64) -> i32;
+    @indirect priv fn download_i32(fp: u64, @ptr mut dst: [i32], src: u64, bytes: u64) -> i32;
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;
     @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;

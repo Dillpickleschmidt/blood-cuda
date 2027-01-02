@@ -28,20 +28,6 @@ priv fn download_scalars(ctx: cuda.Context, buffer: cuda.Buffer, kind: cuda.Numb
     }
 }
 
-priv fn download_infos(ctx: cuda.Context, buffer: cuda.Buffer, count: u64)
-    -> Vec<i32> needs { cuda.Driver } fails { cuda.Error } {
-    let raw = std.bytes.Bytes.zeroed(count * 4)
-    {
-        let dst = raw.slice_mut(0, count * 4)
-        cuda.download(ctx, buffer, 0, mut dst)?
-    }
-    let out: Vec<i32> = Vec.with_capacity(count)
-    for i in 0u64..count {
-        out.push(std.bytes.load_u32_le(raw.view_of(), i * 4).to_i32())
-    }
-    out
-}
-
 priv fn minors_for_run(order: u32, run_index: u64) -> [i32; 4] {
     let n = order.to_i32()
     let mid = if n > 2 { n / 2 + 1 } else { n }
@@ -88,7 +74,7 @@ priv struct DeviceState {
     spec: mathdx.Cholesky
     a_buf: cuda.Buffer
     b_buf: cuda.Buffer
-    info_buf: cuda.Buffer
+    info_buf: cuda.DeviceView<i32>
     a_scalars: u64
     b_scalars: u64
 }
@@ -99,13 +85,14 @@ priv fn run_and_verify(target: cuda.Execution, state: DeviceState, run_index: u6
     let batch = build_batch(state.spec, run_index)
     upload_scalars(target.ctx, state.a_buf, state.spec.kind, batch.a_host)?
     upload_scalars(target.ctx, state.b_buf, state.spec.kind, batch.b_host)?
-    cuda.zero(target.ctx, state.info_buf)?
+    state.info_buf.upload_i32(target.ctx, [-1i32; 4])?
     cuda.sync(target.ctx)?
     submit(target)?
     cuda.finish(target.ctx, target.queue)?
     let got_a = download_scalars(target.ctx, state.a_buf, state.spec.kind, BATCH * state.a_scalars)?
     let got_b = download_scalars(target.ctx, state.b_buf, state.spec.kind, BATCH * state.b_scalars)?
-    let got_info = download_infos(target.ctx, state.info_buf, BATCH)?
+    let got_info = Vec.filled(BATCH, -1i32)
+    state.info_buf.download_i32(target.ctx, mut got_info)?
     let tol = if is_single(state.spec.kind) { 1e-4 } else { 1e-11 }
     for slot in 0u64..BATCH {
         let got = Actual {
@@ -130,10 +117,10 @@ priv fn exercise(mut ctx: cuda.Context, req: mathdx.CholeskyRequirements, kernel
     defer cuda.free(mut ctx, a_buf)?
     let b_buf = cuda.allocate(mut ctx, BATCH * b_scalars * width)?
     defer cuda.free(mut ctx, b_buf)?
-    let info_buf = cuda.allocate(mut ctx, BATCH * 4)?
-    defer cuda.free(mut ctx, info_buf)?
+    let info_buf = cuda.allocate_typed<i32>(mut ctx, BATCH)?
+    defer cuda.free(mut ctx, info_buf.raw())?
     let state = DeviceState { spec, a_buf, b_buf, info_buf, a_scalars, b_scalars }
-    let args: [cuda.Arg; 3] = [.Device(a_buf), .Device(b_buf), .Device(info_buf)]
+    let args: [cuda.Arg; 3] = [.Device(a_buf), .Device(b_buf), .Device(info_buf.raw())]
     cuda.with_stream(mut ctx) { current, queue =>
         let target = cuda.on(current, queue)
         run_and_verify(target, state, 0) { exec => kernel.dispatch_on(exec, shape, args)? }?

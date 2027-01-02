@@ -56,7 +56,10 @@ Raw buffer sizes and offsets are in **bytes**, including offsets for `upload_f32
 ## Typed views and scoped resources
 
 Use `cuda.allocate_typed<T>` or `cuda.device_view<T>` to count elements in
-`len()` and `slice(start, count)`. Call `data.raw()` for kernel arguments,
+`len()` and `slice(start, count)`. Use `upload` and `download` for `u8` slices.
+For `f32`, `f64`, `i32`, `u32`, and `u64`, add the type suffix to each method name.
+For example, use `labels.download_u32(ctx, mut values)?` to read a `DeviceView<u32>`.
+Call `data.raw()` for kernel arguments,
 asynchronous copies, or `cuda.free`. Free only the root allocation.
 [Typed FFTs](../tests/interop/scopes.blood) use two scalars per complex value.
 

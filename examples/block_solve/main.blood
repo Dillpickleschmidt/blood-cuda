@@ -142,9 +142,9 @@ priv fn prepare(target: mathdx.BlockTarget) -> Prepared
     Prepared { image, launch }
 }
 
-priv fn check_factorizations(infos: [u8]) fails { Failure } {
-    for batch in 0u64..BATCH.to_u64() {
-        if std.bytes.load_u32_le(infos, batch * 4) != 0 { fail .NonPositiveDefinite }
+priv fn check_factorizations(infos: [i32]) fails { Failure } {
+    for info in infos {
+        if info != 0 { fail .NonPositiveDefinite }
     }
 }
 
@@ -172,14 +172,14 @@ priv fn execute(mut ctx: cuda.Context, prepared: Prepared)
     let infos = cuda.allocate_typed<i32>(mut ctx, BATCH.to_u64())?
     defer cuda.free(mut ctx, infos.raw())?
     let values = Vec.filled(count, 0.0f32)
-    let status = Vec.filled(BATCH.to_u64() * 4, 0u8)
+    let status = Vec.filled(BATCH.to_u64(), 0i32)
     cuda.with_stream(mut ctx) { current, queue =>
         let target = cuda.on(current, queue)
         for seed in SEEDS {
             let args: [cuda.Arg; 3] = [.U64(seed), .Device(solutions.raw()), .Device(infos.raw())]
             kernel.dispatch_on(target, prepared.launch, args)?
             cuda.finish(current, queue)?
-            cuda.download(current, infos.raw(), 0, mut status)?
+            infos.download_i32(current, mut status)?
             check_factorizations(status)?
             solutions.download_f32(current, mut values)?
             let max_err = max_solution_error(values)?

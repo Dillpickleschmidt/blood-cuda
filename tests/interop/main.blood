@@ -133,6 +133,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
             try {
                 check_transfer(mut ctx, queue)?
                 check_views(mut ctx, queue)?
+                check_integer_views(mut ctx)?
                 check_stream(mut ctx, queue)?
                 check_reuse(mut ctx, queue)?
                 check_callbacks(mut ctx, queue)?

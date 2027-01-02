@@ -93,6 +93,11 @@ priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<f64>, out: cuda.Device
     needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
     cufft.forward_out(plan, data, out)?
 }'
+reject interop type_mismatch '
+priv fn wrong_status(ctx: cuda.Context, data: cuda.DeviceView<u32>) needs { cuda.Driver } fails { cuda.Error } {
+    let status = [-1i32]
+    data.download_i32(ctx, mut status)?
+}'
 reject interop trait_impl '
 priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<u32>)
     needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {

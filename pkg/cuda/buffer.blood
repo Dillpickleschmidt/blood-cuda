@@ -35,52 +35,52 @@ priv fn bounds(capacity: u64, offset: u64, count: u64, width: u64) fails { Error
     if offset > capacity || count > (capacity - offset) / width { fail .Bounds }
 }
 
+@derive(Copy)
+priv struct Transfer { ptr: u64, bytes: u64 }
+
+priv fn transfer_range<T>(ctx: Context, buffer: Buffer, offset: u64, data: [T])
+    -> Option<Transfer> fails { Error } {
+    let width = std.mem.size_of<T>()
+    let ptr = address(ctx, buffer)?
+    bounds(buffer.capacity, offset, data.len(), width)?
+    if data.is_empty() { return .None }
+    .Some(Transfer { ptr: ptr + offset, bytes: data.len() * width })
+}
+
 /// All offsets are in bytes, including for floating-point transfers.
 pub fn upload(ctx: Context, buffer: Buffer, offset: u64, src: [u8]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, src.len(), 1)?
-    if !src.is_empty() {
-        check(Driver.upload(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr + offset, src, src.len()))?
+    if transfer_range(ctx, buffer, offset, src)? is .Some(t) {
+        check(Driver.upload(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
     }
 }
 
 pub fn download(ctx: Context, buffer: Buffer, offset: u64, mut dst: [u8]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, dst.len(), 1)?
-    if !dst.is_empty() {
-        check(Driver.download(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, ptr + offset, dst.len()))?
+    if transfer_range(ctx, buffer, offset, dst)? is .Some(t) {
+        check(Driver.download(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
     }
 }
 
 pub fn upload_f32(ctx: Context, buffer: Buffer, offset: u64, src: [f32]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, src.len(), 4)?
-    if !src.is_empty() {
-        check(Driver.upload_f32(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr + offset, src, src.len() * 4))?
+    if transfer_range(ctx, buffer, offset, src)? is .Some(t) {
+        check(Driver.upload_f32(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
     }
 }
 
 pub fn download_f32(ctx: Context, buffer: Buffer, offset: u64, mut dst: [f32]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, dst.len(), 4)?
-    if !dst.is_empty() {
-        check(Driver.download_f32(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, ptr + offset, dst.len() * 4))?
+    if transfer_range(ctx, buffer, offset, dst)? is .Some(t) {
+        check(Driver.download_f32(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
     }
 }
 
 pub fn upload_f64(ctx: Context, buffer: Buffer, offset: u64, src: [f64]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, src.len(), 8)?
-    if !src.is_empty() {
-        check(Driver.upload_f64(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr + offset, src, src.len() * 8))?
+    if transfer_range(ctx, buffer, offset, src)? is .Some(t) {
+        check(Driver.upload_f64(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
     }
 }
 
 pub fn download_f64(ctx: Context, buffer: Buffer, offset: u64, mut dst: [f64]) needs { Driver } fails { Error } {
-    let ptr = address(ctx, buffer)?
-    bounds(buffer.capacity, offset, dst.len(), 8)?
-    if !dst.is_empty() {
-        check(Driver.download_f64(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, ptr + offset, dst.len() * 8))?
+    if transfer_range(ctx, buffer, offset, dst)? is .Some(t) {
+        check(Driver.download_f64(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
     }
 }
 
