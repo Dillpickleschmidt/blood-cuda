@@ -1,0 +1,203 @@
+/// Bind nvCOMP batched LZ4 native entry points, version queries, and status types.
+namespace nvcomp
+
+@derive(Copy)
+@repr(C)
+priv struct Properties {
+    version: u32 = 0
+    cudart_version: u32 = 0
+}
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct AlignmentRequirements {
+    input: u64 = 0
+    output: u64 = 0
+    temp: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct CompressOptions {
+    data_type: i32 = 0
+    bitshuffle_mode: i32 = 0
+    reserved: [u8; 56] = [0; 56]
+}
+
+priv const CUDA_BACKEND: i32 = 2
+
+@derive(Copy)
+@repr(C)
+priv struct DecompressOptions {
+    backend: i32 = CUDA_BACKEND
+    sort_before_hw_decompress: i32 = 0
+    data_type: i32 = 0
+    bitshuffle_mode: i32 = 0
+    reserved: [u8; 48] = [0; 48]
+}
+
+pub extern service Library {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn lookup(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(lib: u64) -> i32 = "dlclose";
+    @indirect priv fn properties(fp: u64, mut props: Properties) -> i32;
+    @indirect priv fn status_string(fp: u64, status: i32) -> Option<std.ffi.CStr>;
+    @indirect priv fn compress_alignments(fp: u64, move opts: CompressOptions, mut req: AlignmentRequirements) -> i32;
+    @indirect priv fn decompress_alignments(fp: u64, move opts: DecompressOptions, mut req: AlignmentRequirements) -> i32;
+    @indirect priv fn max_output_chunk_bytes(fp: u64, chunk_bytes: u64, move opts: CompressOptions, mut max_compressed: u64) -> i32;
+    @indirect priv fn compress_temp_bytes(fp: u64, chunk_count: u64, chunk_bytes: u64, move opts: CompressOptions,
+        mut temp_bytes: u64, total_bytes: u64, stream: u64) -> i32;
+    @indirect priv fn decompress_temp_bytes(fp: u64, chunk_count: u64, chunk_bytes: u64, move opts: DecompressOptions,
+        mut temp_bytes: u64, total_bytes: u64, stream: u64) -> i32;
+    @indirect priv fn compress_async(fp: u64, uncompressed_ptrs: u64, uncompressed_sizes: u64,
+        chunk_bytes: u64, chunk_count: u64, temp_ptr: u64, temp_bytes: u64,
+        compressed_ptrs: u64, compressed_sizes: u64, move opts: CompressOptions,
+        statuses: u64, stream: u64) -> i32;
+    @indirect priv fn decompress_async(fp: u64, compressed_ptrs: u64, compressed_sizes: u64,
+        output_capacities: u64, decompressed_sizes: u64, chunk_count: u64,
+        temp_ptr: u64, temp_bytes: u64, output_ptrs: u64, move opts: DecompressOptions,
+        statuses: u64, stream: u64) -> i32;
+}
+
+@derive(Eq)
+pub enum Error {
+    Unavailable
+    MissingSymbol(str)
+    Status(i32)
+    UnsupportedVersion(Version)
+    InvalidSpec
+    ChunkTooLarge(u64)
+    Overflow
+    InvalidAlignment
+    BufferTooSmall(u64)
+    Misaligned(u64)
+    Overlap
+    ScratchTooSmall(u64)
+    IncompatibleRequirements
+    InvalidChunkCount
+    InvalidChunkSize(u64)
+    InvalidChunkIndex
+}
+
+@derive(Copy, Eq)
+pub enum ChunkStatus {
+    Success
+    CannotDecompress
+    OutputBufferTooSmall
+    CannotCompress
+    ChunkSizeTooLarge
+    Alignment
+    Other(i32)
+}
+
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+    pub cudart_version: u32
+}
+
+priv const STATUS_SUCCESS: i32 = 0
+priv const STATUS_CANNOT_DECOMPRESS: i32 = 12
+priv const STATUS_OUTPUT_TOO_SMALL: i32 = 15
+priv const STATUS_ALIGNMENT: i32 = 17
+priv const STATUS_CHUNK_TOO_LARGE: i32 = 18
+priv const STATUS_CANNOT_COMPRESS: i32 = 19
+
+priv fn check(status: i32) fails { Error } {
+    if status != STATUS_SUCCESS { fail .Status(status) }
+}
+
+/// Convert a raw nvcompStatus_t code to a typed chunk status.
+pub fn ChunkStatus.from_raw(code: i32) -> ChunkStatus {
+    match code {
+        STATUS_SUCCESS => .Success,
+        STATUS_CANNOT_DECOMPRESS => .CannotDecompress,
+        STATUS_OUTPUT_TOO_SMALL => .OutputBufferTooSmall,
+        STATUS_ALIGNMENT => .Alignment,
+        STATUS_CHUNK_TOO_LARGE => .ChunkSizeTooLarge,
+        STATUS_CANNOT_COMPRESS => .CannotCompress,
+        _ => .Other(code),
+    }
+}
+
+/// Return the raw nvcompStatus_t integer code.
+pub fn ChunkStatus.raw(status: ChunkStatus) -> i32 {
+    match status {
+        .Success => STATUS_SUCCESS,
+        .CannotDecompress => STATUS_CANNOT_DECOMPRESS,
+        .OutputBufferTooSmall => STATUS_OUTPUT_TOO_SMALL,
+        .Alignment => STATUS_ALIGNMENT,
+        .ChunkSizeTooLarge => STATUS_CHUNK_TOO_LARGE,
+        .CannotCompress => STATUS_CANNOT_COMPRESS,
+        .Other(code) => code,
+    }
+}
+
+/// Return true if the chunk completed without an nvCOMP error.
+pub fn ChunkStatus.is_ok(status: ChunkStatus) -> bool { status is .Success }
+
+priv const RTLD_NOW: i32 = 2
+
+priv fn open_library() -> u64 needs { Library } fails { Error } {
+    let lib = Library.open(c"libnvcomp.so.6", RTLD_NOW)
+    if lib == 0 { fail .Unavailable }
+    lib
+}
+
+priv fn resolve(lib: u64, name: std.ffi.CStr) -> u64 needs { Library } fails { Error } {
+    let address = Library.lookup(lib, name)
+    if address == 0 { fail .MissingSymbol(name.to_str() ?? "") }
+    address
+}
+
+priv fn read_version(lib: u64) -> Version needs { Library } fails { Error } {
+    let props = Properties {}
+    check(Library.properties(resolve(lib, c"nvcompGetProperties")?, mut props))?
+    let raw = props.version
+    Version {
+        major: raw / 1000,
+        minor: (raw % 1000) / 100,
+        patch: raw % 100,
+        cudart_version: props.cudart_version,
+    }
+}
+
+priv linear struct Codec { raw: u64, version: Version }
+
+priv fn open_lz4() -> Codec needs { Library } fails { Error } {
+    let lib = open_library()?
+    errdefer { let _ = Library.close(lib) }
+    let ver = read_version(lib)?
+    if ver.major != 6 || ver.minor != 1 { fail .UnsupportedVersion(ver) }
+    Codec { raw: lib, version: ver }
+}
+
+priv fn close(move codec: Codec) needs { Library } {
+    let Codec { raw, version: _ } = codec
+    let _ = Library.close(raw)
+}
+
+/// Check nvCOMP 6.1 and read the CUDA Runtime version used to build it.
+/// # Errors
+/// Rejects a missing library or symbol, a failed query, or an incompatible version.
+pub fn version() -> Version needs { Library } fails { Error } {
+    let codec = open_lz4()?
+    defer close(move codec)
+    codec.version
+}
+
+/// Maximum number of input bytes in one nvCOMP 6.1 LZ4 chunk.
+pub const MAX_CHUNK_BYTES: u64 = 16777216
+
+/// Return the nvCOMP status description, or a numeric fallback if unavailable.
+pub fn describe_status(status: i32) -> str needs { Library } {
+    let .Ok(lib) = try open_library() else { return "nvCOMP status $status" }
+    defer { let _ = Library.close(lib) }
+    let fp = Library.lookup(lib, c"nvcompGetStatusString")
+    if fp != 0 && Library.status_string(fp, status) is .Some(text) {
+        if (try text.to_str()) is .Ok(message) { return message }
+    }
+    "nvCOMP status $status"
+}

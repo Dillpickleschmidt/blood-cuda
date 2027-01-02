@@ -1,0 +1,101 @@
+/// Verify NPP version, default and nondefault streams, signals, pitched images, graphs, and errors.
+namespace test_npp
+
+@derive(Copy, Eq)
+priv enum Failure { Mismatch }
+
+priv const PAD_SENTINEL: u8 = 165u8
+priv const SRC_POISON: u8 = 251u8
+
+priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
+    if !ok {
+        std.sys.Stdio.eprintln(message)
+        fail .Mismatch
+    }
+}
+
+priv fn expect_ok(outcome: npp.Outcome, label: str) needs { std.sys.Stdio } fails { Failure } {
+    expect(outcome == .Ok, "$label returned an unexpected warning")?
+}
+
+priv fn pack_pitched(pixels: [u8], spec: npp.ImageSpec, fill: u8) -> Vec<u8> {
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    let stride = spec.stride_bytes.to_u64()
+    let out: Vec<u8> = Vec.filled(h * stride, fill)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            out[r * stride + c] = pixels[r * w + c]
+        }
+    }
+    out
+}
+
+priv fn check_pitched(actual: [u8], expected: [u8], spec: npp.ImageSpec, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    let stride = spec.stride_bytes.to_u64()
+    for r in 0u64..h {
+        for c in 0u64..w {
+            let got = actual[r * stride + c]
+            let want = expected[r * w + c]
+            expect(got == want, "$label pixel ($r,$c) mismatch: got $got want $want")?
+        }
+        for c in w..stride {
+            let pad = actual[r * stride + c]
+            expect(pad == PAD_SENTINEL, "$label padding ($r,$c) clobbered: got $pad")?
+        }
+    }
+}
+
+priv fn check_version_and_default_stream(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let ver = npp.version()?
+    expect(ver.major == 13 && ver.minor >= 0 && ver.build >= 0, "Unexpected NPP version")?
+    let dev = cuda.device_info(0)?
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let info = stream.info()?
+        expect(info.device.ordinal == dev.ordinal && info.flags == 1u32,
+            "Nondefault stream info mismatch")?
+    }?
+    let def_queue = cuda.default_stream(ctx)
+    let buf = cuda.allocate_owned<f32>(mut ctx, 8, [def_queue])?
+    defer cuda.release_owned(mut ctx, move buf)?
+    let src = buf.get_view().slice(0, 4)?
+    let dst = buf.get_view().slice(4, 4)?
+    src.upload_f32(ctx, [-2.0, 0.5, 3.0, 4.0])?
+    cuda.with_native_stream(ctx, def_queue) { stream =>
+        let info = stream.info()?
+        expect(info.device.ordinal == dev.ordinal && info.flags == 0u32,
+            "Default stream info mismatch")?
+        let npp_ctx = npp.context(stream)?
+        expect_ok(npp.mul_const_f32(npp_ctx, src, 3.0f32, dst)?, "default stream mul_const")?
+    }?
+    let out: [f32; 4] = [0.0; 4]
+    dst.download_f32(ctx, mut out)?
+    check_f32_slice(out, [-6.0, 1.5, 9.0, 12.0], "default stream mul_const")?
+}
+
+/// # Errors
+/// Propagates CUDA, NPP, or Failure errors from any GPU check.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, npp.Error, Failure } {
+    // SAFETY: The stream scopes retain all device storage through the last NPP call.
+    provide { std.Unsafe, cuda.Driver, npp.Library } {
+        cuda.with_context(0) { mut ctx =>
+            cuda.with_stream(mut ctx) { mut ctx, queue =>
+                check_version_and_default_stream(mut ctx, queue)?
+                check_signals_direct(mut ctx, queue)?
+                check_signals_graph(mut ctx, queue)?
+                check_images_direct(mut ctx, queue)?
+                check_components_direct(mut ctx, queue)?
+                check_images_graph(mut ctx, queue)?
+                check_two_streams(mut ctx, queue)?
+                check_errors(mut ctx, queue)?
+            }?
+        }?
+        check_wrong_context()?
+        std.sys.Stdio.eprintln("GPU NPP checks passed")
+    }
+}

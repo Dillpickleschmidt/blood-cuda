@@ -103,7 +103,7 @@ pub fn write_global(ctx: Context, module: Module, name: std.ffi.CStr, words: [u6
     check(Driver.global_data(resolve(ctx, ctx.api.module_get_global_v2)?, mut ptr, mut bytes, module.handle, name))?
     if bytes == 0 || bytes % 8 != 0 { fail .BadGlobal }
     if bytes / 8 != words.len() { fail .BadGlobal }
-    check(Driver.words(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr, words, bytes))?
+    check(Driver.upload_u64(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, ptr, words, bytes))?
 }
 
 priv const MAX_ARG_BYTES: u64 = 32764

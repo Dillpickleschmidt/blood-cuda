@@ -1,0 +1,135 @@
+/// Bind NPP functions to the current CUDA stream.
+namespace npp
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct RawStreamContext {
+    stream: u64 = 0
+    device_id: i32 = 0
+    multiprocessor_count: i32 = 0
+    max_threads_per_mp: i32 = 0
+    max_threads_per_block: i32 = 0
+    shared_mem_per_block: u64 = 0
+    cc_major: i32 = 0
+    cc_minor: i32 = 0
+    stream_flags: u32 = 0
+    workspace: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Size { width: i32, height: i32 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { x: i32 = 0, y: i32 = 0, width: i32, height: i32 }
+
+pub extern service Library {
+    priv fn version() -> std.ffi.Ptr<Version> = "nppGetLibVersion";
+    priv fn mul_32f(src1: u64, src2: u64, dst: u64, len: u64, move ctx: RawStreamContext)
+        -> i32 = "nppsMul_32f_Ctx";
+    priv fn mul_c_32f(src: u64, factor: f32, dst: u64, len: u64, move ctx: RawStreamContext)
+        -> i32 = "nppsMulC_32f_Ctx";
+    priv fn threshold_lt_val_32f(src: u64, dst: u64, len: u64, level: f32, replacement: f32,
+        move ctx: RawStreamContext) -> i32 = "nppsThreshold_LTVal_32f_Ctx";
+    priv fn threshold_gt_val_32f(src: u64, dst: u64, len: u64, level: f32, replacement: f32,
+        move ctx: RawStreamContext) -> i32 = "nppsThreshold_GTVal_32f_Ctx";
+    priv fn resize_8u_c1(src: u64, src_step: i32, move src_size: Size, move src_roi: Rect,
+        dst: u64, dst_step: i32, move dst_size: Size, move dst_roi: Rect, mode: i32,
+        move ctx: RawStreamContext) -> i32 = "nppiResize_8u_C1R_Ctx";
+    priv fn compare_c_8u_c1(src: u64, src_step: i32, value: u8, dst: u64, dst_step: i32,
+        move roi: Size, op: CompareOp, move ctx: RawStreamContext) -> i32 = "nppiCompareC_8u_C1R_Ctx";
+    priv fn abs_diff_8u_c1(src1: u64, src1_step: i32, src2: u64, src2_step: i32,
+        dst: u64, dst_step: i32, move roi: Size, move ctx: RawStreamContext)
+        -> i32 = "nppiAbsDiff_8u_C1R_Ctx";
+    priv fn label_markers_uf_scratch(move roi: Size, mut bytes: i32) -> i32 =
+        "nppiLabelMarkersUFGetBufferSize_32u_C1R";
+    priv fn label_markers_uf_8u32u_c1(src: u64, src_step: i32, dst: u64, dst_step: i32,
+        move roi: Size, norm: Connectivity, scratch: u64, move ctx: RawStreamContext) -> i32 =
+        "nppiLabelMarkersUF_8u32u_C1R_Ctx";
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Status(i32)
+    VersionUnavailable
+    UnsupportedVersion(Version)
+    InvalidLayout
+    Overlap
+    ScratchTooSmall(u64)
+}
+
+/// Separate zero success from positive NPP warning codes.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Ok
+    Warning(i32)
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Version {
+    pub major: i32
+    pub minor: i32
+    pub build: i32
+}
+
+/// Borrow a stream and its NPP properties. The caller supplies scratch storage.
+@derive(Copy)
+pub struct Context {
+    priv stream: view cuda.NativeStream
+    priv raw: RawStreamContext
+}
+
+priv fn classify_status(status: i32) -> Outcome fails { Error } {
+    if status == 0 { return .Ok }
+    if status > 0 { return .Warning(status) }
+    fail .Status(status)
+}
+
+priv fn checked_i32(value: u32) -> i32 fails { Error } {
+    if value > std.i32.MAX.to_u32() { fail .InvalidLayout }
+    value.to_i32()
+}
+
+priv fn raw_context(stream_handle: u64, info: cuda.StreamInfo) -> RawStreamContext fails { Error } {
+    let lim = info.device.limits
+    let cc = info.device.compute_capability
+    RawStreamContext {
+        stream: stream_handle,
+        device_id: info.device.ordinal,
+        multiprocessor_count: checked_i32(lim.multiprocessor_count)?,
+        max_threads_per_mp: checked_i32(lim.max_threads_per_multiprocessor)?,
+        max_threads_per_block: checked_i32(lim.max_threads_per_block)?,
+        shared_mem_per_block: lim.max_shared_memory_per_block,
+        cc_major: checked_i32(cc.major)?,
+        cc_minor: checked_i32(cc.minor)?,
+        stream_flags: info.flags,
+        workspace: 0,
+    }
+}
+
+/// Read the version of the NPP core library.
+/// # Safety
+/// The NPP library owns the version record. Read it only while the library is loaded.
+/// # Errors
+/// Fails if NPP returns a null pointer.
+pub fn version() -> Version needs { Library, std.Unsafe } fails { Error } {
+    let ptr = Library.version()
+    if ptr.is_null() { fail .VersionUnavailable }
+    ptr.read()
+}
+
+/// Cache the device attributes and flags of a borrowed stream for a batch of NPP calls.
+/// # Safety
+/// Keep the CUDA context current until all calls on this stream finish.
+/// # Errors
+/// Rejects a different current context, an incompatible NPP version, or a device attribute
+/// outside the range of the NPP stream context.
+pub fn context(stream: cuda.NativeStream) -> Context
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let info = stream.info()?
+    let lib = version()?
+    if lib.major != 13 { fail .UnsupportedVersion(lib) }
+    Context { stream, raw: raw_context(stream.raw(), info)? }
+}

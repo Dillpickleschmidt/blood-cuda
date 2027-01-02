@@ -1,0 +1,34 @@
+/// Check CPU matrix products against fixed complex and real results.
+namespace test_gemm
+
+test "real column-major reference matches hand calculation" {
+    let target = mathdx.BlockTarget {
+        capability: cuda.ComputeCapability { major: 8, minor: 0 },
+        max_shared_bytes: 49152
+    }
+    let spec = mathdx.Gemm { target, rows: 2, columns: 2, inner: 3, kind: .Real64 }
+    let a = [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let b = [7.0f64, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let c = [0.5f64, -1.0, 2.0, 0.25]
+    let got = gemm_reference(spec, 1, GemmInputs { scalars: [2.0f64, -3.0], a, b, c })
+    let want = [150.5f64, 203.0, 200.0, 271.25]
+    for i in 0u64..4 {
+        std.test.assert_eq("Real GEMM entry $i must match", got[i], want[i])
+    }
+}
+
+test "complex column-major reference matches hand calculation" {
+    let target = mathdx.BlockTarget {
+        capability: cuda.ComputeCapability { major: 8, minor: 0 },
+        max_shared_bytes: 49152
+    }
+    let spec = mathdx.Gemm { target, rows: 2, columns: 2, inner: 2, kind: .Complex64 }
+    let a = [1.0f64, 2.0, 2.0, -1.0, 3.0, -1.0, -2.0, 3.0]
+    let b = [2.0f64, -1.0, -1.0, 4.0, 3.0, 4.0, -2.0, 1.0]
+    let c = [3.0f64, 2.0, 1.0, -1.0, -1.0, 3.0, 2.0, -4.0]
+    let got = gemm_reference(spec, 1, GemmInputs { scalars: [2.0f64, 1.0, 1.0, -1.0], a, b, c })
+    let want = [-1.0f64, 36.0, 1.0, -39.0, -33.0, 24.0, 23.0, -1.0]
+    for i in 0u64..8 {
+        std.test.assert_eq("Column-major complex product component $i", got[i], want[i])
+    }
+}

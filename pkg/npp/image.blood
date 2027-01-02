@@ -1,0 +1,223 @@
+/// Validate pitched 2D single-channel image views and run NPPI operations.
+namespace npp
+
+@derive(Copy)
+priv struct PixelKey {}
+
+/// Only u8 and u32 pixels are valid for single-channel image and label views.
+pub trait Pixel {
+    priv fn pixel_token(key: PixelKey) -> Self from {}
+}
+
+impl Pixel for u8 { fn pixel_token(_key: PixelKey) -> u8 { 0u8 } }
+impl Pixel for u32 { fn pixel_token(_key: PixelKey) -> u32 { 0u32 } }
+
+/// Dimensions and row stride in bytes. Zero stride selects a tightly packed layout.
+@derive(Copy, Eq)
+pub struct ImageSpec {
+    pub width: i32
+    pub height: i32
+    pub stride_bytes: i32 = 0
+}
+
+/// Validated pitched single-channel 2D image view over a typed CUDA device view.
+@derive(Copy)
+pub struct Image<T> {
+    priv data: cuda.DeviceView<T>
+    priv width: i32
+    priv height: i32
+    priv stride_bytes: i32
+}
+
+@derive(Copy, Eq)
+pub enum Interpolation {
+    Nearest
+    Linear
+}
+
+@derive(Copy, Eq)
+@repr(i32)
+pub enum CompareOp {
+    Less
+    LessEq
+    Eq
+    GreaterEq
+    Greater
+}
+
+/// Comparison operator and constant threshold for 8-bit image masks.
+@derive(Copy, Eq)
+pub struct Compare {
+    pub op: CompareOp
+    pub value: u8
+}
+
+/// FourWay uses 4-neighbor (nppiNormL1) and EightWay uses 8-neighbor (nppiNormInf) connectivity.
+@derive(Copy, Eq)
+@repr(i32)
+pub enum Connectivity {
+    EightWay
+    FourWay
+}
+
+/// Connectivity rule and caller-owned scratch view for connected-component labeling.
+@derive(Copy)
+pub struct Components {
+    pub connectivity: Connectivity = .EightWay
+    pub scratch: cuda.DeviceView<u8>
+}
+
+priv fn checked_stride(width: i32, stride_bytes: i32, elem_bytes: u64) -> (i32, u64)
+    fails { Error } {
+    if width <= 0 { fail .InvalidLayout }
+    let row_bytes = width.to_u64() * elem_bytes
+    if row_bytes > std.i32.MAX.to_u64() { fail .InvalidLayout }
+    let stride = if stride_bytes == 0 { row_bytes.to_i32() } else { stride_bytes }
+    if stride <= 0 { fail .InvalidLayout }
+    let stride_u64 = stride.to_u64()
+    if stride_u64 < row_bytes || stride_u64 % elem_bytes != 0 { fail .InvalidLayout }
+    (stride, row_bytes)
+}
+
+priv fn resolve_layout(spec: ImageSpec, elem_bytes: u64, buffer_bytes: u64) -> (i32, u64)
+    fails { Error } {
+    if spec.height <= 0 { fail .InvalidLayout }
+    let (stride, row_bytes) = checked_stride(spec.width, spec.stride_bytes, elem_bytes)?
+    let span_bytes = (spec.height - 1).to_u64() * stride.to_u64() + row_bytes
+    if span_bytes > buffer_bytes { fail .InvalidLayout }
+    (stride, span_bytes)
+}
+
+/// Validate dimensions, row byte stride, and storage bounds for a 2D image view.
+/// # Errors
+/// Fails with InvalidLayout on bad dimensions, stride, alignment, or short storage.
+pub fn image<T: Pixel + std.Copy>(data: cuda.DeviceView<T>, spec: ImageSpec) -> Image<T>
+    fails { Error } {
+    let elem = std.mem.size_of<T>()
+    let (stride_bytes, span_bytes) = resolve_layout(spec, elem, cuda.size(data.raw()))?
+    let bounded = data.slice(0, span_bytes / elem) catch { _ => fail .InvalidLayout }
+    Image<T> { data: bounded, width: spec.width, height: spec.height, stride_bytes }
+}
+
+pub fn Image.width<T>(img: Image<T>) -> i32 { img.width }
+pub fn Image.height<T>(img: Image<T>) -> i32 { img.height }
+pub fn Image.stride_bytes<T>(img: Image<T>) -> i32 { img.stride_bytes }
+pub fn Image.data<T>(img: Image<T>) -> cuda.DeviceView<T> { img.data }
+
+priv fn Image.size<T>(img: Image<T>) -> Size { Size { width: img.width, height: img.height } }
+
+priv fn Image.rect<T>(img: Image<T>) -> Rect { Rect { width: img.width, height: img.height } }
+
+priv fn check_same_dims<A, B>(a: Image<A>, b: Image<B>) fails { Error } {
+    if a.width != b.width || a.height != b.height { fail .InvalidLayout }
+}
+
+priv fn resolve_image_pair<A, B>(ctx: Context, src: Image<A>, dst: Image<B>) -> (u64, u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    ctx.stream.check_current()?
+    let sraw = src.data.raw()
+    let draw = dst.data.raw()
+    if cuda.overlaps(sraw, draw) { fail .Overlap }
+    (ctx.stream.device(sraw, cuda.size(sraw))?, ctx.stream.device(draw, cuda.size(draw))?)
+}
+
+priv fn check_label_dims(width: i32, height: i32) fails { Error } {
+    if width <= 0 || height <= 0 { fail .InvalidLayout }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > std.i32.MAX.to_u64() / std.mem.size_of<u32>() { fail .InvalidLayout }
+}
+
+/// Resize a single-channel 8-bit image with nearest-neighbor or linear interpolation.
+/// # Safety
+/// Keep both images valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, overlap, invalid buffers, or negative NPP status codes.
+pub fn resize_u8(ctx: Context, src: Image<u8>, dst: Image<u8>, mode: Interpolation) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let (src_ptr, dst_ptr) = resolve_image_pair(ctx, src, dst)?
+    let interpolation = match mode { .Nearest => 1i32, .Linear => 2i32 }
+    let status = Library.resize_8u_c1(src_ptr, src.stride_bytes, move src.size(), move src.rect(),
+        dst_ptr, dst.stride_bytes, move dst.size(), move dst.rect(),
+        interpolation, move ctx.raw)
+    classify_status(status)?
+}
+
+/// Compare each 8-bit pixel against rule.value and write 255 on true or 0 on false.
+/// # Safety
+/// Keep both images valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, mismatched dimensions, overlap, invalid buffers,
+/// or negative NPP status codes.
+pub fn compare_const_u8(ctx: Context, src: Image<u8>, dst: Image<u8>, rule: Compare) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    check_same_dims(src, dst)?
+    let (src_ptr, dst_ptr) = resolve_image_pair(ctx, src, dst)?
+    let status = Library.compare_c_8u_c1(src_ptr, src.stride_bytes, rule.value,
+        dst_ptr, dst.stride_bytes, move src.size(), rule.op, move ctx.raw)
+    classify_status(status)?
+}
+
+/// Compute the per-pixel absolute difference of two 8-bit images into a disjoint output image.
+/// # Safety
+/// Keep all images valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, mismatched dimensions, destination overlap, invalid buffers,
+/// or negative NPP status codes.
+pub fn abs_diff_u8(ctx: Context, src1: Image<u8>, src2: Image<u8>, dst: Image<u8>) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    ctx.stream.check_current()?
+    check_same_dims(src1, dst)?
+    check_same_dims(src2, dst)?
+    let r1 = src1.data.raw()
+    let r2 = src2.data.raw()
+    let rd = dst.data.raw()
+    if cuda.overlaps(rd, r1) || cuda.overlaps(rd, r2) { fail .Overlap }
+    let p1 = ctx.stream.device(r1, cuda.size(r1))?
+    let p2 = ctx.stream.device(r2, cuda.size(r2))?
+    let out = ctx.stream.device(rd, cuda.size(rd))?
+    let status = Library.abs_diff_8u_c1(p1, src1.stride_bytes, p2, src2.stride_bytes,
+        out, dst.stride_bytes, move src1.size(), move ctx.raw)
+    classify_status(status)?
+}
+
+/// Return at least one scratch byte for the label image.
+/// NPP returns an i32 byte count. The label image must also fit in that range.
+/// # Errors
+/// Fails on non-positive dimensions, sizes past NPP limits, or negative NPP status codes.
+pub fn label_markers_uf_scratch_bytes(width: i32, height: i32) -> u64
+    needs { Library } fails { Error } {
+    check_label_dims(width, height)?
+    let bytes = 0i32
+    let _ = classify_status(Library.label_markers_uf_scratch(move Size { width, height }, mut bytes))?
+    if bytes < 0 { fail .InvalidLayout }
+    std.num.max(bytes.to_u64(), 1u64)
+}
+
+/// Label connected equal-value regions in an 8-bit image into a tightly packed u32 label image.
+/// Each connected region of equal input pixels, including zero-valued pixels, gets one sparse
+/// u32 marker ID. Output stride must equal width * 4 bytes.
+/// # Safety
+/// Keep src, dst, and options.scratch valid until the owning stream drains.
+/// # Errors
+/// Rejects a different current context, invalid buffers, mismatched dimensions, a padded
+/// destination, overlap in active ranges, short scratch storage, and negative NPP status codes.
+pub fn label_markers_uf(ctx: Context, src: Image<u8>, dst: Image<u32>,
+    options: Components) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    ctx.stream.check_current()?
+    check_same_dims(src, dst)?
+    if dst.stride_bytes.to_u64() != dst.width.to_u64() * 4 { fail .InvalidLayout }
+    let need = label_markers_uf_scratch_bytes(src.width, src.height)?
+    let sraw = src.data.raw()
+    let draw = dst.data.raw()
+    if options.scratch.len() < need { fail .ScratchTooSmall(need) }
+    let scratch = options.scratch.slice(0, need)?.raw()
+    if cuda.any_overlap([sraw, draw, scratch]) { fail .Overlap }
+    let src_ptr = ctx.stream.device(sraw, cuda.size(sraw))?
+    let dst_ptr = ctx.stream.device(draw, cuda.size(draw))?
+    let scratch_ptr = ctx.stream.device(scratch, need)?
+    let status = Library.label_markers_uf_8u32u_c1(src_ptr, src.stride_bytes,
+        dst_ptr, dst.stride_bytes, move src.size(),
+        options.connectivity, scratch_ptr, move ctx.raw)
+    classify_status(status)?
+}

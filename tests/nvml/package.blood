@@ -1,0 +1,10 @@
+Package {
+    name: "test_nvml"
+    src: "."
+    entry: "test_nvml.main"
+    caps: [.Env]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "nvml", caps: [], allow_ffi: true }
+    ]
+}

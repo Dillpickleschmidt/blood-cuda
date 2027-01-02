@@ -1,0 +1,199 @@
+/// Exercise NVML error paths, lifecycle cleanup, and ABI compatibility with a fake library.
+namespace test_nvml
+
+priv const UUID0: str = "GPU-11111111-2222-3333-4444-555555555555"
+priv const UUID1: str = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+@derive(Copy, Eq)
+priv enum Failure {
+    ExpectedError,
+    WrongError,
+    WrongValue,
+    BodyAbort,
+    UnknownMode
+}
+
+priv fn expect_err<T>(result: Result<T, nvml.Error>, want: nvml.Error) fails { Failure } {
+    let .Err(got) = result else { fail .ExpectedError }
+    if got != want { fail .WrongError }
+}
+
+priv fn expect_eq<T: Eq>(got: T, want: T) fails { Failure } {
+    if got != want { fail .WrongValue }
+}
+
+priv fn check_init_failure(want: nvml.Error) needs { nvml.Library } fails { Failure } {
+    let result = try nvml.with_session { _ => () }
+    expect_err(result, want)?
+}
+
+priv fn check_body_failure() needs { nvml.Library } fails { Failure } {
+    let aborted = false
+    try {
+        nvml.with_session { session =>
+            expect_eq(session.device_count()?, 2u32)?
+            fail Failure.BodyAbort
+        }?
+    } catch {
+        Failure.BodyAbort => { aborted = true },
+        _ => fail .WrongError
+    }
+    if !aborted { fail .ExpectedError }
+}
+
+priv fn check_identifiers(session: nvml.Session, identity: nvml.DeviceIdentity)
+    needs { nvml.Library } fails { nvml.Error, Failure } {
+    let id: [u8; 16] = [
+        0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc,
+        0xdd, 0xdd, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee
+    ]
+    expect_eq(session.device_by_binary_uuid(id)?.identity()?, identity)?
+    expect_err(try session.device_by_binary_uuid([0; 16]), .NotFound)?
+    expect_err(try session.device_by_uuid("GPU-00000000-0000-0000-0000-000000000000"), .NotFound)?
+    expect_err(try session.device_by_uuid(""), .InvalidArgument)?
+    expect_err(try session.device_by_uuid("GPU-\0id"), .InvalidArgument)?
+}
+
+priv fn check_full_fake() needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        let versions = session.versions()?
+        expect_eq(versions, nvml.Versions { nvml: "13.620.85.02", driver: "620.85.02" })?
+        expect_eq(session.device_count()?, 2u32)?
+        let found = session.devices()?
+        expect_eq(found.len(), 2u64)?
+        expect_eq(found[0], nvml.DeviceIdentity { uuid: UUID0, name: "Fake RTX Alpha" })?
+        expect_eq(found[1], nvml.DeviceIdentity { uuid: UUID1, name: "Fake RTX Beta" })?
+
+        let dev0 = session.device_by_uuid(UUID0)?
+        expect_eq(dev0.identity()?, found[0])?
+        expect_eq(dev0.power()?, nvml.Power { milliwatts: 24500 })?
+        expect_eq(dev0.memory()?, nvml.Memory {
+            total: 17179869184, free: 16000000000, used: 760438784, reserved: .Some(419430400)
+        })?
+        expect_eq(dev0.temperature()?, nvml.Temperature { celsius: 41 })?
+        expect_eq(dev0.utilization()?, nvml.Utilization { gpu_percent: 12, memory_percent: 4 })?
+
+        let dev1 = session.device_by_uuid(UUID1)?
+        expect_eq(dev1.power()?, nvml.Power { milliwatts: 152000 })?
+        expect_eq(dev1.temperature()?, nvml.Temperature { celsius: 63 })?
+        expect_eq(dev1.utilization()?, nvml.Utilization { gpu_percent: 87, memory_percent: 52 })?
+
+        check_identifiers(session, found[1])?
+    }?
+}
+
+priv fn check_zero_devices() needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        expect_eq(session.device_count()?, 0u32)?
+        expect_eq(session.devices()?.len(), 0u64)?
+        expect_err(try session.device_by_uuid(UUID0), .NotFound)?
+    }?
+}
+
+priv fn check_unsupported_metric(mode: str) needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        let dev = session.device_by_uuid(UUID0)?
+        let _ = dev.identity()?
+        match mode {
+            "unsupported-power" => {
+                expect_err(try dev.power(), .NotSupported)?
+                expect_eq(dev.temperature()?, nvml.Temperature { celsius: 41 })?
+            },
+            "unsupported-memory" => {
+                expect_err(try dev.memory(), .NotSupported)?
+                expect_eq(dev.power()?, nvml.Power { milliwatts: 24500 })?
+            },
+            "unsupported-temperature" => {
+                expect_err(try dev.temperature(), .NotSupported)?
+                expect_eq(dev.power()?, nvml.Power { milliwatts: 24500 })?
+            },
+            "unsupported-utilization" | "unavailable-utilization" => {
+                expect_err(try dev.utilization(), .NotSupported)?
+                expect_eq(dev.power()?, nvml.Power { milliwatts: 24500 })?
+            },
+            _ => fail .UnknownMode
+        }
+    }?
+}
+
+priv fn check_legacy_compat() needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        let dev = session.device_by_uuid(UUID0)?
+        expect_eq(dev.memory()?, nvml.Memory {
+            total: 17179869184, free: 16000000000, used: 1179869184, reserved: .None
+        })?
+        expect_eq(dev.temperature()?, nvml.Temperature { celsius: 39 })?
+        expect_err(try session.device_by_binary_uuid([0; 16]), .MissingSymbol("nvmlDeviceGetHandleByUUIDV"))?
+    }?
+}
+
+priv fn check_metric_errors(mode: str) needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        let dev = session.device_by_uuid(UUID0)?
+        match mode {
+            "version-mismatch-metrics" => {
+                expect_err(try dev.memory(), .VersionMismatch)?
+                expect_err(try dev.temperature(), .VersionMismatch)?
+            },
+            "gpu-lost" => expect_err(try dev.power(), .GpuLost)?,
+            "bad-utilization" => expect_err(try dev.utilization(), .InvalidResponse)?,
+            "missing-power" => expect_err(try dev.power(), .MissingSymbol("nvmlDeviceGetPowerUsage"))?,
+            "missing-memory" => expect_err(try dev.memory(), .MissingSymbol("nvmlDeviceGetMemoryInfo"))?,
+            "missing-temp" => expect_err(try dev.temperature(), .MissingSymbol("nvmlDeviceGetTemperature"))?,
+            _ => fail .UnknownMode
+        }
+    }?
+}
+
+priv fn check_session_errors(mode: str) needs { nvml.Library } fails { nvml.Error, Failure } {
+    nvml.with_session { session =>
+        match mode {
+            "missing-count" => expect_err(try session.device_count(), .MissingSymbol("nvmlDeviceGetCount_v2"))?,
+            "no-permission" => expect_err(try session.devices(), .NoPermission)?,
+            "bad-unterminated" => expect_err(try session.versions(), .InvalidResponse)?,
+            "bad-null-handle" => {
+                expect_err(try session.devices(), .InvalidResponse)?
+                expect_err(try session.device_by_uuid(UUID0), .InvalidResponse)?
+            },
+            _ => fail .UnknownMode
+        }
+    }?
+}
+
+priv fn run_fake_case(mode: str) needs { nvml.Library } fails { nvml.Error, Failure } {
+    match mode {
+        "unavailable" => check_init_failure(.Unavailable)?,
+        "missing-init" => check_init_failure(.MissingSymbol("nvmlInit_v2"))?,
+        "missing-shutdown" => check_init_failure(.MissingSymbol("nvmlShutdown"))?,
+        "no-gpu" => check_init_failure(.DriverNotLoaded)?,
+        "gpu-not-found" => check_init_failure(.NotFound)?,
+        "init-version-mismatch" => check_init_failure(.VersionMismatch)?,
+        "init-unknown" => check_init_failure(.Status {
+            operation: "nvmlInit_v2", status: 999, message: "Unknown Error"
+        })?,
+        "shutdown-fail" => check_init_failure(.Status {
+            operation: "nvmlShutdown", status: 999, message: "Unknown Error"
+        })?,
+        "body-fail" | "body-and-shutdown-fail" => check_body_failure()?,
+        "full-fake" => check_full_fake()?,
+        "zero-devices" => check_zero_devices()?,
+        "legacy-compat" => check_legacy_compat()?,
+        "unsupported-power" | "unsupported-memory" | "unsupported-temperature"
+            | "unsupported-utilization" | "unavailable-utilization" =>
+            check_unsupported_metric(mode)?,
+        "version-mismatch-metrics" | "gpu-lost" | "bad-utilization"
+            | "missing-power" | "missing-memory" | "missing-temp" =>
+            check_metric_errors(mode)?,
+        "missing-count" | "no-permission" | "bad-unterminated" | "bad-null-handle" =>
+            check_session_errors(mode)?,
+        _ => fail .UnknownMode
+    }
+}
+
+/// # Errors
+/// A library call or a check failed.
+pub fn main() needs { std.sys.Env } fails { nvml.Error, Failure } {
+    let mode = std.sys.Env.var("NVML_TEST_MODE") ?? "full-fake"
+    // SAFETY: The test driver implements the NVML C interface.
+    provide { std.Unsafe, nvml.Library } { run_fake_case(mode)? }
+}

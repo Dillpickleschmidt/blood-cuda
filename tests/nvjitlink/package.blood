@@ -2,7 +2,7 @@ Package {
     name: "jit"
     src: "."
     entry: "jit.main"
-    caps: [.Stdio]
+    caps: [.Fs, .Stdio]
     ffi: Ffi {}
     deps: [
         Dep { name: "cuda", caps: [], allow_ffi: true },

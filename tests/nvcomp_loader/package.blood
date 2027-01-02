@@ -1,0 +1,8 @@
+Package {
+    name: "test_nvcomp_loader"
+    src: "."
+    entry: "test_nvcomp_loader.main"
+    caps: [.Env]
+    deps: [Dep { name: "nvcomp", caps: [], allow_ffi: true }]
+    ffi: Ffi { symbols: ["dlopen", "dlclose"] }
+}

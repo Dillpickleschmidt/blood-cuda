@@ -1,0 +1,242 @@
+/// Compute checked LZ4 batch dimensions, alignments, slot strides, and metadata offsets.
+namespace nvcomp
+
+priv const META_ALIGN: u64 = 8
+priv const WORD_BYTES: u64 = 8
+priv const STATUS_BYTES: u64 = 4
+priv const WORD_TABLES: u64 = 7
+
+/// Equal-sized chunk slot parameters for a batched LZ4 operation.
+@derive(Copy, Eq)
+pub struct Spec {
+    pub chunk_count: u64
+    pub chunk_bytes: u64
+}
+
+/// Minimum byte alignments required for batch storage and scratch buffers.
+@derive(Copy, Eq)
+pub struct Alignments {
+    pub uncompressed: u64
+    pub compressed: u64
+    pub compress_temp: u64
+    pub decompress_temp: u64
+}
+
+@derive(Copy, Eq)
+priv struct TempProfile {
+    device_ordinal: i32
+    comp_temp: u64
+    decomp_temp: u64
+}
+
+@derive(Copy, Eq)
+priv struct QueryValues {
+    max_compressed: u64
+    profile: TempProfile
+    align: Alignments
+}
+
+@derive(Eq)
+priv struct MetaOffsets {
+    uncompressed_ptrs: u64
+    compressed_ptrs: u64
+    decompressed_ptrs: u64
+    uncompressed_sizes: u64
+    compressed_sizes: u64
+    output_capacities: u64
+    decompressed_sizes: u64
+    compress_statuses: u64
+    decompress_statuses: u64
+    words_bytes: u64
+    status_bytes: u64
+    total_bytes: u64
+}
+
+/// Verified sizing and alignment requirements bound to one CUDA device for a batched LZ4 spec.
+@derive(Eq)
+pub struct Requirements {
+    priv profile: TempProfile
+    priv spec_value: Spec
+    priv max_compressed_chunk: u64
+    priv uncompressed_slot_stride: u64
+    priv compressed_slot_stride: u64
+    priv total_uncompressed: u64
+    priv total_compressed: u64
+    priv align: Alignments
+    priv meta: MetaOffsets
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_add(b) catch { _ => fail .Overflow }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_mul(b) catch { _ => fail .Overflow }
+}
+
+priv fn align_up(value: u64, align: u64) -> u64 fails { Error } {
+    if align.popcount() != 1 { fail .InvalidAlignment }
+    let rem = value % align
+    if rem == 0 { return value }
+    checked_add(value, align - rem)?
+}
+
+priv fn combine_alignments(enc: AlignmentRequirements, dec: AlignmentRequirements)
+    -> Alignments fails { Error } {
+    for size in [enc.input, enc.output, enc.temp, dec.input, dec.output, dec.temp] {
+        if size.popcount() != 1 { fail .InvalidAlignment }
+    }
+    Alignments {
+        uncompressed: std.num.max(enc.input, dec.output),
+        compressed: std.num.max(enc.output, dec.input),
+        compress_temp: enc.temp,
+        decompress_temp: dec.temp,
+    }
+}
+
+priv fn metadata_layout(spec: Spec) -> MetaOffsets fails { Error } {
+    let words = checked_mul(spec.chunk_count, WORD_BYTES)?
+    let statuses = checked_mul(spec.chunk_count, STATUS_BYTES)?
+    let status_stride = align_up(statuses, META_ALIGN)?
+    let status_base = checked_mul(WORD_TABLES, words)?
+    let second_status = checked_add(status_base, status_stride)?
+    let total = checked_add(second_status, status_stride)?
+    MetaOffsets {
+        uncompressed_ptrs: 0,
+        compressed_ptrs: words,
+        decompressed_ptrs: words * 2,
+        uncompressed_sizes: words * 3,
+        compressed_sizes: words * 4,
+        output_capacities: words * 5,
+        decompressed_sizes: words * 6,
+        compress_statuses: status_base,
+        decompress_statuses: second_status,
+        words_bytes: words,
+        status_bytes: statuses,
+        total_bytes: total,
+    }
+}
+
+priv fn validate_spec(spec: Spec) -> MetaOffsets fails { Error } {
+    if spec.chunk_count == 0 || spec.chunk_bytes == 0 { fail .InvalidSpec }
+    if spec.chunk_bytes > MAX_CHUNK_BYTES { fail .ChunkTooLarge(MAX_CHUNK_BYTES) }
+    let _ = checked_mul(spec.chunk_count, spec.chunk_bytes)?
+    metadata_layout(spec)?
+}
+
+priv fn build_requirements(spec: Spec, move meta: MetaOffsets, queried: QueryValues)
+    -> Requirements fails { Error } {
+    if queried.max_compressed == 0 { fail .InvalidSpec }
+    let align = queried.align
+    let uncompressed_stride = align_up(spec.chunk_bytes, align.uncompressed)?
+    let compressed_stride = align_up(queried.max_compressed, align.compressed)?
+    let total_uncompressed = checked_mul(spec.chunk_count, uncompressed_stride)?
+    let total_compressed = checked_mul(spec.chunk_count, compressed_stride)?
+    Requirements {
+        profile: queried.profile,
+        spec_value: spec,
+        max_compressed_chunk: queried.max_compressed,
+        uncompressed_slot_stride: uncompressed_stride,
+        compressed_slot_stride: compressed_stride,
+        total_uncompressed,
+        total_compressed,
+        align,
+        meta,
+    }
+}
+
+priv fn check_requirements_match(req: Requirements, actual: TempProfile) fails { Error } {
+    if actual.device_ordinal != req.profile.device_ordinal { fail .IncompatibleRequirements }
+    if actual.comp_temp > req.profile.comp_temp || actual.decomp_temp > req.profile.decomp_temp {
+        fail .IncompatibleRequirements
+    }
+}
+
+priv fn query_alignments(lib: u64) -> Alignments needs { Library } fails { Error } {
+    let enc = AlignmentRequirements {}
+    let dec = AlignmentRequirements {}
+    let compress_alignments = resolve(lib, c"nvcompBatchedLZ4CompressGetRequiredAlignments")?
+    check(Library.compress_alignments(compress_alignments, move CompressOptions {}, mut enc))?
+    let decompress_alignments = resolve(lib, c"nvcompBatchedLZ4DecompressGetRequiredAlignments")?
+    check(Library.decompress_alignments(decompress_alignments, move DecompressOptions {}, mut dec))?
+    combine_alignments(enc, dec)?
+}
+
+/// # Safety
+/// Call only with a live native stream whose context is current on the calling thread.
+/// # Errors
+/// Fails if the context is not current, byte totals overflow, or nvCOMP queries fail.
+priv fn query_stream_profile(lib: u64, stream: cuda.NativeStream, spec: Spec) -> TempProfile
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    stream.check_current()?
+    let total = checked_mul(spec.chunk_count, spec.chunk_bytes)?
+    let comp_temp = 0u64
+    let decomp_temp = 0u64
+    let compress_temp_bytes = resolve(lib, c"nvcompBatchedLZ4CompressGetTempSize")?
+    check(Library.compress_temp_bytes(compress_temp_bytes, spec.chunk_count, spec.chunk_bytes, move CompressOptions {},
+        mut comp_temp, total, stream.raw()))?
+    let decompress_temp_bytes = resolve(lib, c"nvcompBatchedLZ4DecompressGetTempSize")?
+    check(Library.decompress_temp_bytes(decompress_temp_bytes, spec.chunk_count, spec.chunk_bytes, move DecompressOptions {},
+        mut decomp_temp, total, stream.raw()))?
+    TempProfile { device_ordinal: stream.device_ordinal(), comp_temp, decomp_temp }
+}
+
+/// # Safety
+/// Call only with a live native stream whose context is current on the calling thread.
+/// # Errors
+/// Fails if the context is not current, a size query fails, or requirements differ.
+priv fn verify_requirements(lib: u64, stream: cuda.NativeStream, req: Requirements)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let actual = query_stream_profile(lib, stream, req.spec_value)?
+    check_requirements_match(req, actual)?
+}
+
+/// Query exact buffer sizes, scratch sizes, and alignments for spec on target.
+/// Call outside graph capture. The query waits for target.queue before it returns.
+/// Zero temporary scratch size is valid.
+/// # Safety
+/// Keep target.ctx current on the calling thread.
+/// # Errors
+/// Fails on invalid stream or context, zero counts, chunks larger than the LZ4 limit,
+/// size overflow, bad alignments, an unsupported nvCOMP version, or a native failure.
+pub fn query(target: cuda.Execution, spec: Spec) -> Requirements
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let meta = validate_spec(spec)?
+    let codec = open_lz4()?
+    defer close(move codec)
+    let lib = codec.raw
+    let align = query_alignments(lib)?
+    let max_compressed = 0u64
+    let max_output_chunk_bytes = resolve(lib, c"nvcompBatchedLZ4CompressGetMaxOutputChunkSize")?
+    check(Library.max_output_chunk_bytes(max_output_chunk_bytes, spec.chunk_bytes, move CompressOptions {}, mut max_compressed))?
+    let profile = cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        query_stream_profile(lib, stream, spec)?
+    }?
+    build_requirements(spec, move meta, QueryValues { max_compressed, profile, align })?
+}
+
+pub fn Requirements.spec(req: Requirements) -> Spec { req.spec_value }
+pub fn Requirements.max_compressed_chunk_bytes(req: Requirements) -> u64 { req.max_compressed_chunk }
+pub fn Requirements.uncompressed_stride(req: Requirements) -> u64 { req.uncompressed_slot_stride }
+pub fn Requirements.compressed_stride(req: Requirements) -> u64 { req.compressed_slot_stride }
+pub fn Requirements.uncompressed_bytes(req: Requirements) -> u64 { req.total_uncompressed }
+pub fn Requirements.compressed_bytes(req: Requirements) -> u64 { req.total_compressed }
+pub fn Requirements.compress_temp_bytes(req: Requirements) -> u64 { req.profile.comp_temp }
+pub fn Requirements.decompress_temp_bytes(req: Requirements) -> u64 { req.profile.decomp_temp }
+pub fn Requirements.alignments(req: Requirements) -> Alignments { req.align }
+
+/// Return the byte offset of chunk slot index inside the uncompressed or decompressed buffer.
+/// # Errors
+/// Fails with InvalidChunkIndex if index is not less than chunk_count.
+pub fn Requirements.uncompressed_offset(req: Requirements, index: u64) -> u64 fails { Error } {
+    if index >= req.spec_value.chunk_count { fail .InvalidChunkIndex }
+    index * req.uncompressed_slot_stride
+}
+
+/// Return the byte offset of chunk slot index inside the compressed buffer.
+/// # Errors
+/// Fails with InvalidChunkIndex if index is not less than chunk_count.
+pub fn Requirements.compressed_offset(req: Requirements, index: u64) -> u64 fails { Error } {
+    if index >= req.spec_value.chunk_count { fail .InvalidChunkIndex }
+    index * req.compressed_slot_stride
+}

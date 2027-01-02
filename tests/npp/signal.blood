@@ -1,0 +1,156 @@
+/// Verify direct, graph-replayed, and failure-path NPPS float32 vector operations.
+namespace test_npp
+
+priv fn check_f32_slice(actual: [f32], expected: [f32], label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(actual.len() == expected.len(), "$label length mismatch")?
+    for i in 0u64..expected.len() {
+        expect((actual[i] - expected[i]).abs() <= 1e-5f32, "$label mismatch at index $i")?
+    }
+}
+
+priv fn check_signals_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let n = 8u64
+    let storage = cuda.allocate_owned<f32>(mut ctx, n * 6, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move storage)?
+    let base = storage.get_view()
+    let a = base.slice(0, n)?
+    let b = base.slice(n, n)?
+    let prod = base.slice(n * 2, n)?
+    let sq = base.slice(n * 3, n)?
+    let scaled = base.slice(n * 4, n)?
+    let thr = base.slice(n * 5, n)?
+
+    let ha: [f32; 8] = [-3.0, -1.5, 0.0, 1.0, 2.0, 2.5, 4.0, -0.25]
+    let hb: [f32; 8] = [2.0, -4.0, 7.5, 1.0, -0.5, 2.0, 0.25, 8.0]
+    a.upload_f32(ctx, ha)?
+    b.upload_f32(ctx, hb)?
+    cuda.sync(ctx)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        expect_ok(npp.mul_f32(npp_ctx, a, b, prod)?, "mul_f32")?
+        expect_ok(npp.mul_f32(npp_ctx, a, a, sq)?, "mul_f32 square")?
+        expect_ok(npp.mul_const_f32(npp_ctx, prod, -2.5f32, scaled)?, "mul_const_f32")?
+        let lt = npp.Threshold { op: .Less, level: 1.0f32, replacement: -9.0f32 }
+        expect_ok(npp.threshold_replace_f32(npp_ctx, prod, thr, lt)?, "threshold_lt")?
+    }?
+
+    let out_prod: [f32; 8] = [0.0; 8]
+    let out_sq: [f32; 8] = [0.0; 8]
+    let out_scaled: [f32; 8] = [0.0; 8]
+    let out_lt: [f32; 8] = [0.0; 8]
+    prod.download_f32(ctx, mut out_prod)?
+    sq.download_f32(ctx, mut out_sq)?
+    scaled.download_f32(ctx, mut out_scaled)?
+    thr.download_f32(ctx, mut out_lt)?
+
+    check_f32_slice(out_prod, [-6.0, 6.0, 0.0, 1.0, -1.0, 5.0, 1.0, -2.0], "mul_f32")?
+    check_f32_slice(out_sq, [9.0, 2.25, 0.0, 1.0, 4.0, 6.25, 16.0, 0.0625], "mul_f32 square")?
+    check_f32_slice(out_scaled, [15.0, -15.0, 0.0, -2.5, 2.5, -12.5, -2.5, 5.0], "mul_const_f32")?
+    check_f32_slice(out_lt, [-9.0, 6.0, -9.0, 1.0, -9.0, 5.0, 1.0, -9.0], "threshold_lt")?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        let gt = npp.Threshold { op: .Greater, level: 1.0f32, replacement: 100.0f32 }
+        expect_ok(npp.threshold_replace_f32(npp_ctx, prod, thr, gt)?, "threshold_gt")?
+    }?
+    let out_gt: [f32; 8] = [0.0; 8]
+    thr.download_f32(ctx, mut out_gt)?
+    check_f32_slice(out_gt, [-6.0, 100.0, 0.0, 1.0, -1.0, 100.0, 1.0, -2.0], "threshold_gt")?
+}
+
+priv fn check_signals_graph(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let n = 6u64
+    let storage = cuda.allocate_owned<f32>(mut ctx, n * 5, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move storage)?
+    let base = storage.get_view()
+    let a = base.slice(0, n)?
+    let b = base.slice(n, n)?
+    let tmp = base.slice(n * 2, n)?
+    let scaled = base.slice(n * 3, n)?
+    let dst = base.slice(n * 4, n)?
+    let target = cuda.on(ctx, queue)
+    let rule = npp.Threshold { op: .Less, level: 1.0f32, replacement: -7.0f32 }
+
+    a.upload_f32(ctx, [4.0, -2.0, 1.0, 0.5, 6.0, 2.0])?
+    b.upload_f32(ctx, [1.5, -3.0, 2.0, 2.0, 0.5, 0.5])?
+    cuda.sync(ctx)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        cuda.with_graph(target, { _ =>
+            expect_ok(npp.mul_f32(npp_ctx, a, b, tmp)?, "graph mul")?
+            expect_ok(npp.mul_const_f32(npp_ctx, tmp, 0.5f32, scaled)?, "graph mul_c")?
+            expect_ok(npp.threshold_replace_f32(npp_ctx, scaled, dst, rule)?, "graph thr")?
+        }) { graph =>
+            graph.launch()?
+            cuda.finish(ctx, queue)?
+            let out1: [f32; 6] = [0.0; 6]
+            dst.download_f32(ctx, mut out1)?
+            check_f32_slice(out1, [3.0, 3.0, 1.0, -7.0, 1.5, -7.0], "graph signal run 1")?
+
+            a.upload_f32(ctx, [-1.0, 10.0, 0.0, 3.0, 4.0, -8.0])?
+            b.upload_f32(ctx, [2.0, 0.2, 5.0, 4.0, 1.0, -0.5])?
+            cuda.sync(ctx)?
+            graph.launch()?
+            cuda.finish(ctx, queue)?
+            let out2: [f32; 6] = [0.0; 6]
+            dst.download_f32(ctx, mut out2)?
+            check_f32_slice(out2, [-7.0, 1.0, -7.0, 6.0, 2.0, 2.0], "graph signal run 2")?
+        }?
+    }?
+}
+
+priv fn check_threshold_errors(npp_ctx: npp.Context, a: cuda.DeviceView<f32>,
+    short: cuda.DeviceView<f32>, empty: cuda.DeviceView<f32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let rule = npp.Threshold { op: .Less, level: 0.0f32, replacement: 0.0f32 }
+    for pair in [(empty, empty), (a, short)] {
+        let (x, out) = pair
+        let ok = try { let _ = npp.threshold_replace_f32(npp_ctx, x, out, rule)?; false }
+            catch { npp.Error.InvalidLayout => true, _ => ? }
+        expect(ok, "threshold must reject empty or mismatched views")?
+    }
+    let bad_ov = try { let _ = npp.threshold_replace_f32(npp_ctx, a, a, rule)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(bad_ov, "threshold must reject in-place alias")?
+}
+
+priv fn check_mul_overlap_errors(npp_ctx: npp.Context, a: cuda.DeviceView<f32>,
+    b: cuda.DeviceView<f32>, overlap: cuda.DeviceView<f32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    for dst in [a, overlap] {
+        let ov = try { let _ = npp.mul_f32(npp_ctx, a, b, dst)?; false }
+            catch { npp.Error.Overlap => true, _ => ? }
+        expect(ov, "mul_f32 must reject destination overlap")?
+    }
+    let bad_c = try { let _ = npp.mul_const_f32(npp_ctx, a, 2.0f32, overlap)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(bad_c, "mul_const_f32 must reject overlapping dst")?
+}
+
+priv fn check_signal_errors(npp_ctx: npp.Context, base: cuda.DeviceView<f32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let a = base.slice(0, 4)?
+    let b = base.slice(4, 4)?
+    let short = base.slice(0, 3)?
+    let empty = base.slice(0, 0)?
+    let overlap = base.slice(2, 4)?
+
+    for bad in [(empty, empty, empty), (a, short, b)] {
+        let (x, y, out) = bad
+        let ok = try { let _ = npp.mul_f32(npp_ctx, x, y, out)?; false }
+            catch { npp.Error.InvalidLayout => true, _ => ? }
+        expect(ok, "mul_f32 must reject empty or mismatched views")?
+    }
+    check_mul_overlap_errors(npp_ctx, a, b, overlap)?
+    check_threshold_errors(npp_ctx, a, short, empty)?
+}

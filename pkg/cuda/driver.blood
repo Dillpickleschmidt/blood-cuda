@@ -18,9 +18,11 @@ pub extern service Driver {
     @indirect priv fn error_string(fp: u64, status: i32, mut text: Option<std.ffi.CStr>) -> i32;
     @indirect priv fn device_count(fp: u64, mut count: i32) -> i32;
     @indirect priv fn device_name(fp: u64, @ptr mut name: [u8], len: i32, id: i32) -> i32;
+    @indirect priv fn device_uuid(fp: u64, @ptr mut uuid: [u8], id: i32) -> i32;
     @indirect priv fn device_total_mem(fp: u64, mut bytes: u64, id: i32) -> i32;
     @indirect priv fn device_attribute(fp: u64, mut value: i32, attrib: i32, id: i32) -> i32;
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
+    @indirect priv fn stream_flags(fp: u64, stream: u64, mut flags: u32) -> i32;
     @indirect priv fn stream_destroy(fp: u64, stream: u64) -> i32;
     @indirect priv fn stream_query(fp: u64, stream: u64) -> i32;
     @indirect priv fn stream_sync(fp: u64, stream: u64) -> i32;
@@ -56,7 +58,12 @@ pub extern service Driver {
     @indirect priv fn download_f32(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
     @indirect priv fn upload_f64(fp: u64, dst: u64, @ptr src: [f64], bytes: u64) -> i32;
     @indirect priv fn download_f64(fp: u64, @ptr mut dst: [f64], src: u64, bytes: u64) -> i32;
-    @indirect priv fn words(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn upload_u32(fp: u64, dst: u64, @ptr src: [u32], bytes: u64) -> i32;
+    @indirect priv fn download_u32(fp: u64, @ptr mut dst: [u32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_u64(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn download_u64(fp: u64, @ptr mut dst: [u64], src: u64, bytes: u64) -> i32;
+    @indirect priv fn upload_i32(fp: u64, dst: u64, @ptr src: [i32], bytes: u64) -> i32;
+    @indirect priv fn download_i32(fp: u64, @ptr mut dst: [i32], src: u64, bytes: u64) -> i32;
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn param_count(fp: u64, kernel: u64, mut count: u64) -> i32;
     @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;
@@ -187,6 +194,7 @@ pub linear struct Context {
     priv handle: u64
     priv destroy: u64
     priv current: u64
+    priv ordinal: i32
     priv owner: u64
     priv scopes: Vec<u64>
     priv buffers: Map<u64, std.cell.Cell<u64>>
@@ -204,27 +212,33 @@ priv fn init_driver() -> u64 needs { Driver } fails { Error } {
 pub fn open(ordinal: i32) -> Context needs { Driver } fails { Error } {
     let lib = init_driver()?
     errdefer { let _ = Driver.close(lib) }
-    let id: i32 = 0
-    check(Driver.device(symbol(lib, c"cuDeviceGet")?, mut id, ordinal))?
+    let id = device_id(lib, ordinal)?
     let destroy = symbol(lib, c"cuCtxDestroy_v2")?
     let current = symbol(lib, c"cuCtxGetCurrent")?
     let handle: u64 = 0
     check(Driver.create(symbol(lib, c"cuCtxCreate_v2")?, mut handle, 0, id))?
-    Context { api: functions(lib), lib, handle, destroy, current, owner: std.sync.next_unique_id(), scopes: Vec.new(), buffers: Map.new() }
+    Context {
+        api: functions(lib), lib, handle, destroy, current, ordinal,
+        owner: std.sync.next_unique_id(), scopes: Vec.new(), buffers: Map.new(),
+    }
 }
 
 /// Consume the context, releasing its modules and outstanding allocations.
 pub fn close(move ctx: Context) -> i32 needs { Driver } {
-    let Context { api: _, lib, handle, destroy, current: _, owner: _, scopes: _, buffers: _ } = ctx
+    let Context { api: _, lib, handle, destroy, current: _, ordinal: _, owner: _, scopes: _, buffers: _ } = ctx
     let status = Driver.destroy(destroy, handle)
     let _ = Driver.close(lib)
     status
 }
 
-priv fn resolve(ctx: Context, fp: u64) -> u64 needs { Driver } fails { Error } {
+priv fn check_current(ctx: Context) needs { Driver } fails { Error } {
     let active: u64 = 0
     check(Driver.current(ctx.current, mut active))?
     if active != ctx.handle { fail .WrongContext }
+}
+
+priv fn resolve(ctx: Context, fp: u64) -> u64 needs { Driver } fails { Error } {
+    check_current(ctx)?
     if fp == 0 { fail .MissingSymbol }
     fp
 }

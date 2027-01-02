@@ -1,0 +1,11 @@
+Package {
+    name: "telemetry"
+    src: "."
+    entry: "telemetry.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "nvml", caps: [], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "test_gemm"
+    src: "."
+    entry: "test_gemm.main"
+    caps: [.Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "mathdx", caps: [], allow_ffi: true },
+        Dep { name: "nvrtc", caps: [], allow_ffi: true },
+        Dep { name: "nvjitlink", caps: [], allow_ffi: true }
+    ]
+}

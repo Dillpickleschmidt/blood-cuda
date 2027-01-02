@@ -70,6 +70,22 @@ value unchanged. A result of zero does not clear the data. A null
 callback returns `BadCallback`. The callbacks cannot propagate Blood
 failures across the C ABI. Handle errors inside the callback.
 
+## Read pinned memory in Blood
+
+Use `cuda.inspect_pinned` for a synchronous Blood callback. It waits for the
+stream and lends the host address and byte count. Read within that range.
+Keep the data unchanged and discard the address before the callback returns.
+The callback can return an owned value or fail. Both paths restore access.
+
+```blood
+let first = cuda.inspect_pinned(ctx, host) { ptr, bytes =>
+    if bytes < 8 { fail cuda.Error.Bounds }
+    std.ffi.Ptr.from_raw<u64>(ptr).read()
+}?
+```
+
+Use a buffer aligned for the type you read. Provide `std.Unsafe` and `cuda.Driver`.
+
 ## Fill pinned memory from native code
 
 Use `cuda.fill_pinned` to let a native function write directly into a
@@ -131,6 +147,13 @@ cuda.with_native_stream(ctx, queue) { stream =>
 }?
 ```
 
+Use `stream.device_ordinal()` to read the device number without a driver query.
+Call `stream.info()?` before a batch to read the device properties and the `cuStreamGetFlags` bitmask.
+If a callback can switch contexts, call `stream.check_current()?` before each native call.
+Both methods fail with `cuda.Error.WrongContext` if the stream's context is not current on this thread.
+
+The callback can return a result, such as the [CUB scratch size](cub.md#run-a-batch).
+It cannot return a plan that borrows the stream.
 The scope borrows the context. This prevents `free` and `close` during
 the call. `stream.device` checks the allocation and the requested byte
 count. The scope waits for the stream on success and on ordinary failure.
@@ -143,6 +166,22 @@ retain a raw address or stream handle. Stay within the checked range.
 Use only the supplied stream. Order work on other streams with
 [events](streams.md). The library cannot enforce these rules in native code.
 A Blood trap skips deferred cleanup.
+
+## Build a native adapter
+
+For [CUB](cub.md), set `CUDA_HOME` to the CUDA Toolkit directory and run the following commands from the repository root.
+The default target is the local GPU. To build for a different GPU, set `CUDA_ARCH` to its `nvcc` target, such as `sm_90`.
+
+```sh
+sh tools/build-native.sh cub build
+export LIBRARY_PATH="$PWD/build:$CUDA_HOME/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood build test_cub.main --release -o build/test_cub
+./build/test_cub
+```
+
+Build each adapter once for the Toolkit and target you use. Only packages that import the binding link the adapter.
+See [NVTX](nvtx.md) for the header-only tracing library.
 
 ## Add a math package
 
@@ -318,8 +357,11 @@ sh tests/toolkit.sh solver
 sh tests/toolkit.sh joint
 sh tests/toolkit.sh rtc
 sh tests/toolkit.sh jit
+sh tests/toolkit.sh cub
+sh tests/toolkit.sh npp
 ```
 
+For [nvCOMP](nvcomp.md#verify), set `NVCOMP_ROOT` and run `sh tests/toolkit.sh nvcomp`.
 The `jit` suite links and runs both CUBIN and PTX images. For [cuFFTDx](cufftdx.md), run `sh tests/cufftdx/run.sh`.
 The `interop` suite checks graph replay with kernels, pinned transfers, and cuFFT.
 The [joint test](../tests/joint/main.blood) captures a matrix product and a real
@@ -333,7 +375,8 @@ sh tests/toolkit.sh interop compute-sanitizer --tool memcheck --leak-check full 
 
 ### Known cuFFT diagnostic
 
-With cuFFT 12.5.0.65 on an RTX 3080 Laptop GPU, the full leak check reports
+With cuFFT 12.5.0.65 on an RTX 3080 Laptop GPU and an RTX 5070 Ti, the full leak check reports
 6,967,984 bytes for single precision and 4,335,936 bytes for double precision.
-A native C program reports the same two allocations after it creates and
-destroys the same 49 plan configurations once or 20 times each.
+Native C programs report the same two allocations after they create and destroy
+49 plan configurations on the laptop GPU or 78 on the RTX 5070 Ti.
+The total stays the same after 20 repetitions.

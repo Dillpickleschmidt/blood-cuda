@@ -1,0 +1,333 @@
+/// Scope reusable batched LZ4 storage, private metadata tables, and async stream operations.
+namespace nvcomp
+
+/// Caller-owned device buffers and verified requirements for one batched LZ4 scope.
+/// When decompressed is None, decompress writes into uncompressed.
+pub struct Storage {
+    pub requirements: view Requirements
+    pub uncompressed: cuda.DeviceView<u8>
+    pub compressed: cuda.DeviceView<u8>
+    pub decompressed: Option<cuda.DeviceView<u8>> = .None
+}
+
+@derive(Copy)
+priv struct Region {
+    ptr: u64
+    range: cuda.Buffer
+}
+
+priv struct BoundStorage {
+    uncompressed: Region
+    compressed: Region
+    decompressed: Region
+}
+
+priv struct MetaViews {
+    uncompressed_sizes: cuda.Buffer
+    compressed_sizes: cuda.Buffer
+    decompressed_sizes: cuda.Buffer
+    compress_statuses: cuda.Buffer
+    decompress_statuses: cuda.Buffer
+}
+
+@derive(Copy)
+priv struct ScratchArea {
+    ptr: u64
+    bytes: u64
+}
+
+/// Reusable batched LZ4 handle bound to fixed chunk slots and one CUDA stream scope.
+pub struct Batch {
+    priv compress_fn: u64
+    priv decompress_fn: u64
+    priv stream: view cuda.NativeStream
+    priv target: cuda.Execution
+    priv req: view Requirements
+    priv storage: view BoundStorage
+    priv meta_ptr: u64
+    priv views: view MetaViews
+    priv size_stage: cuda.Pinned
+    priv status_stage: cuda.Pinned
+}
+
+priv fn validate_region(ctx: cuda.Context, data: cuda.DeviceView<u8>, bytes: u64, align: u64)
+    -> Region fails { cuda.Error, Error } {
+    let raw = data.raw()
+    let ptr = cuda.address(ctx, raw)?
+    if data.len() < bytes { fail .BufferTooSmall(bytes) }
+    if ptr % align != 0 { fail .Misaligned(align) }
+    if bytes > std.u64.MAX - ptr { fail .Overflow }
+    let range = cuda.slice(raw, 0, bytes)?
+    Region { ptr, range }
+}
+
+priv fn bind_storage(ctx: cuda.Context, storage: Storage) -> BoundStorage fails { cuda.Error, Error } {
+    let req = storage.requirements
+    let uncompressed = validate_region(ctx, storage.uncompressed, req.total_uncompressed, req.align.uncompressed)?
+    let compressed = validate_region(ctx, storage.compressed, req.total_compressed, req.align.compressed)?
+    if storage.decompressed is .Some(dst) {
+        let decompressed = validate_region(ctx, dst, req.total_uncompressed, req.align.uncompressed)?
+        if cuda.any_overlap([uncompressed.range, compressed.range, decompressed.range]) { fail .Overlap }
+        return BoundStorage { uncompressed, compressed, decompressed }
+    }
+    if cuda.overlaps(uncompressed.range, compressed.range) { fail .Overlap }
+    BoundStorage { uncompressed, compressed, decompressed: uncompressed }
+}
+
+priv fn meta_views(metadata: cuda.Buffer, meta: MetaOffsets) -> MetaViews fails { cuda.Error } {
+    MetaViews {
+        uncompressed_sizes: cuda.slice(metadata, meta.uncompressed_sizes, meta.words_bytes)?,
+        compressed_sizes: cuda.slice(metadata, meta.compressed_sizes, meta.words_bytes)?,
+        decompressed_sizes: cuda.slice(metadata, meta.decompressed_sizes, meta.words_bytes)?,
+        compress_statuses: cuda.slice(metadata, meta.compress_statuses, meta.status_bytes)?,
+        decompress_statuses: cuda.slice(metadata, meta.decompress_statuses, meta.status_bytes)?,
+    }
+}
+
+/// # Safety
+/// The pinned address must span the complete aligned metadata layout.
+priv fn fill_tables(ptr: u64, req: Requirements, storage: BoundStorage) needs { std.Unsafe } {
+    let words = std.ffi.MutPtr.from_raw<u64>(ptr)
+    let meta = req.meta
+    for i in 0u64..req.spec_value.chunk_count {
+        let raw = i * req.uncompressed_slot_stride
+        let packed = i * req.compressed_slot_stride
+        words.write_at(meta.uncompressed_ptrs / WORD_BYTES + i, storage.uncompressed.ptr + raw)
+        words.write_at(meta.compressed_ptrs / WORD_BYTES + i, storage.compressed.ptr + packed)
+        words.write_at(meta.decompressed_ptrs / WORD_BYTES + i, storage.decompressed.ptr + raw)
+        words.write_at(meta.uncompressed_sizes / WORD_BYTES + i, req.spec_value.chunk_bytes)
+        words.write_at(meta.output_capacities / WORD_BYTES + i, req.spec_value.chunk_bytes)
+        words.write_at(meta.compressed_sizes / WORD_BYTES + i, 0)
+        words.write_at(meta.decompressed_sizes / WORD_BYTES + i, 0)
+    }
+    for i in (meta.compress_statuses / WORD_BYTES)..(meta.total_bytes / WORD_BYTES) {
+        words.write_at(i, 0)
+    }
+}
+
+priv fn validate_sizes(sizes: [u64], expected_count: u64, max_bytes: u64) fails { Error } {
+    if sizes.len() != expected_count { fail .InvalidChunkCount }
+    for size in sizes {
+        if size > max_bytes { fail .InvalidChunkSize(max_bytes) }
+    }
+}
+
+/// # Safety
+/// Use the batch staging buffer only for its table of u64 chunk sizes.
+/// # Errors
+/// Rejects a different current context, invalid chunk sizes, or a failed transfer.
+priv fn write_sizes(batch: Batch, dst: cuda.Buffer, sizes: [u64], max_bytes: u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    batch.stream.check_current()?
+    validate_sizes(sizes, batch.req.spec_value.chunk_count, max_bytes)?
+    cuda.fill_pinned(batch.target.ctx, batch.size_stage) { ptr, bytes =>
+        let words = std.ffi.MutPtr.from_raw<u64>(ptr)
+        for i in 0u64..sizes.len() { words.write_at(i, sizes[i]) }
+        bytes
+    }?
+    cuda.upload_async(batch.target.ctx, dst, batch.size_stage)?
+}
+
+/// # Safety
+/// Use u64 for a size table and i32 for a status table. Match stage to the table.
+/// # Errors
+/// Propagates download and stream failures.
+priv fn read_table<S: std.Copy, T: std.Copy>(batch: Batch, src: cuda.Buffer, stage: cuda.Pinned,
+    convert: S -> T) -> Vec<T>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    cuda.download_async(batch.target.ctx, stage, src)?
+    cuda.inspect_pinned(batch.target.ctx, stage) { ptr, bytes =>
+        let values = std.ffi.Ptr.from_raw<S>(ptr)
+        let count = bytes / std.mem.size_of<S>()
+        let out = Vec.with_capacity<T>(count)
+        for i in 0u64..count { out.push(convert(values.read_at(i))) }
+        out
+    }?
+}
+
+priv fn check_scratch_overlap(batch: Batch, range: cuda.Buffer) fails { Error } {
+    if cuda.overlaps(range, batch.storage.uncompressed.range) { fail .Overlap }
+    if cuda.overlaps(range, batch.storage.compressed.range) { fail .Overlap }
+    if cuda.overlaps(range, batch.storage.decompressed.range) {
+        fail .Overlap
+    }
+}
+
+/// # Safety
+/// Use the returned device address only within its byte count on batch.stream.
+/// # Errors
+/// Fails if scratch is missing, short, misaligned, invalid, or overlaps batch storage.
+priv fn prepare_scratch(batch: Batch, scratch: Option<cuda.DeviceView<u8>>,
+    required: u64, align: u64) -> ScratchArea needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    batch.stream.check_current()?
+    if required == 0 { return ScratchArea { ptr: 0, bytes: 0 } }
+    let .Some(buf) = scratch else { fail .ScratchTooSmall(required) }
+    let raw = buf.raw()
+    let ptr = try { batch.stream.device(raw, required)? }
+        catch { cuda.Error.Bounds => fail .ScratchTooSmall(required), _ => ? }
+    if ptr % align != 0 { fail .Misaligned(align) }
+    let used = cuda.slice(raw, 0, required)?
+    check_scratch_overlap(batch, used)?
+    ScratchArea { ptr, bytes: required }
+}
+
+/// Allocate private pointer and metadata tables once outside capture and run body on queue.
+/// All setup transfers and stream work run on queue without touching the default stream.
+/// # Safety
+/// Keep ctx current on the calling thread and keep storage buffers exclusive to queue
+/// until the callback returns and GPU work finishes.
+/// After an error, confirm stream completion before reusing buffers.
+/// # Errors
+/// Rejects wrong contexts, invalid streams, incompatible requirements, short, misaligned,
+/// expired, or overlapping storage, native query failures, callback failures, or cleanup errors.
+pub fn with_batch(mut ctx: cuda.Context, queue: cuda.Stream, storage: Storage,
+    body: (cuda.Execution, Batch) -> () fails E)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let req = storage.requirements
+    let bound = bind_storage(ctx, storage)?
+    let codec = open_lz4()?
+    defer close(move codec)
+    let lib = codec.raw
+    let compress_fn = resolve(lib, c"nvcompBatchedLZ4CompressAsync")?
+    let decompress_fn = resolve(lib, c"nvcompBatchedLZ4DecompressAsync")?
+    let metadata = cuda.allocate(mut ctx, req.meta.total_bytes)?
+    defer cuda.free(mut ctx, metadata)?
+    let meta_ptr = cuda.address(ctx, metadata)?
+    if meta_ptr % META_ALIGN != 0 { fail .Misaligned(META_ALIGN) }
+    if req.meta.total_bytes > std.u64.MAX - meta_ptr { fail .Overflow }
+    let views = meta_views(metadata, req.meta)?
+    cuda.with_pinned(mut ctx, queue, req.meta.total_bytes) { current, host =>
+        cuda.fill_pinned(current, host) { ptr, bytes =>
+            fill_tables(ptr, req, bound)
+            bytes
+        }?
+        cuda.upload_async(current, metadata, host)?
+    }?
+    cuda.with_pinned(mut ctx, queue, req.meta.words_bytes) { mut c1, size_stage =>
+        cuda.with_pinned(mut c1, queue, req.meta.status_bytes) { c2, status_stage =>
+            let target = cuda.on(c2, queue)
+            cuda.with_native_stream(c2, queue) { stream =>
+                verify_requirements(lib, stream, req)?
+                let batch = Batch {
+                    compress_fn, decompress_fn, stream, target, req, storage: bound, meta_ptr, views,
+                    size_stage, status_stage,
+                }
+                body(target, batch)?
+            }?
+        }?
+    }?
+}
+
+pub fn Batch.spec(batch: Batch) -> Spec { batch.req.spec_value }
+pub fn Batch.requirements(batch: Batch) -> view Requirements { batch.req }
+
+/// Upload per-chunk uncompressed byte counts on the batch stream before compression.
+/// Each entry must be at most spec().chunk_bytes. Call outside CUDA graph capture.
+/// # Safety
+/// Keep the batch context current until the size transfer completes.
+/// # Errors
+/// Fails on wrong context, wrong slice length, oversize chunk entry, or a CUDA transfer error.
+pub fn Batch.set_uncompressed_sizes(batch: Batch, sizes: [u64])
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    write_sizes(batch, batch.views.uncompressed_sizes, sizes, batch.req.spec_value.chunk_bytes)?
+}
+
+/// Upload per-chunk compressed byte counts on the batch stream before independent decompression.
+/// Each entry must be at most requirements().max_compressed_chunk_bytes(). Call outside graph capture.
+/// # Safety
+/// Keep the batch context current until the size transfer completes.
+/// # Errors
+/// Fails on wrong context, wrong slice length, oversize chunk entry, or a CUDA transfer error.
+pub fn Batch.set_compressed_sizes(batch: Batch, sizes: [u64])
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    write_sizes(batch, batch.views.compressed_sizes, sizes, batch.req.max_compressed_chunk)?
+}
+
+/// Wait for the batch stream and return per-chunk compressed byte counts.
+/// # Safety
+/// Read results only outside graph capture on the current batch context.
+/// # Errors
+/// Fails on wrong context or if stream synchronization or download fails.
+pub fn Batch.compressed_sizes(batch: Batch) -> Vec<u64>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    read_table<u64, u64>(batch, batch.views.compressed_sizes, batch.size_stage) { n => n }?
+}
+
+/// Wait for the batch stream and return per-chunk decompressed byte counts.
+/// # Safety
+/// Read results only outside graph capture on the current batch context.
+/// # Errors
+/// Fails on wrong context or if stream synchronization or download fails.
+pub fn Batch.decompressed_sizes(batch: Batch) -> Vec<u64>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    read_table<u64, u64>(batch, batch.views.decompressed_sizes, batch.size_stage) { n => n }?
+}
+
+/// Wait for the batch stream and return per-chunk compression statuses.
+/// # Safety
+/// Read results only outside graph capture on the current batch context.
+/// # Errors
+/// Fails on wrong context or if stream synchronization or download fails.
+pub fn Batch.compress_statuses(batch: Batch) -> Vec<ChunkStatus>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    read_table<i32, ChunkStatus>(batch, batch.views.compress_statuses, batch.status_stage) { code =>
+        ChunkStatus.from_raw(code)
+    }?
+}
+
+/// Wait for the batch stream and return per-chunk decompression statuses.
+/// # Safety
+/// Read results only outside graph capture on the current batch context.
+/// # Errors
+/// Fails on wrong context or if stream synchronization or download fails.
+pub fn Batch.decompress_statuses(batch: Batch) -> Vec<ChunkStatus>
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    read_table<i32, ChunkStatus>(batch, batch.views.decompress_statuses, batch.status_stage) { code =>
+        ChunkStatus.from_raw(code)
+    }?
+}
+
+/// Queue asynchronous batched raw-block LZ4 compression on the batch stream.
+/// Use this operation in graph capture. The binding queues work without host waits or copies.
+/// # Safety
+/// Keep the batch context current and keep storage and scratch exclusive to the stream until GPU work finishes.
+/// # Errors
+/// Fails on wrong context, missing, short, misaligned, expired, or overlapping scratch, or an nvCOMP error.
+pub fn compress(batch: Batch, scratch: Option<cuda.DeviceView<u8>> = .None)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let req = batch.req
+    let base = batch.meta_ptr
+    let work = prepare_scratch(batch, scratch, req.profile.comp_temp, req.align.compress_temp)?
+    check(Library.compress_async(batch.compress_fn,
+        base + req.meta.uncompressed_ptrs, base + req.meta.uncompressed_sizes,
+        req.spec_value.chunk_bytes, req.spec_value.chunk_count,
+        work.ptr, work.bytes,
+        base + req.meta.compressed_ptrs, base + req.meta.compressed_sizes,
+        move CompressOptions {}, base + req.meta.compress_statuses, batch.stream.raw()
+    ))?
+}
+
+/// Queue asynchronous batched raw-block LZ4 decompression on the CUDA backend.
+/// Use this operation in graph capture. The binding queues work without host waits or copies.
+/// A zero scratch requirement ignores the scratch argument.
+/// # Safety
+/// Supply only trusted, valid raw LZ4 bitstreams whose compressed lengths match compressed_sizes
+/// and whose decompressed output fits within spec().chunk_bytes per chunk.
+/// nvCOMP can write past the output slot before it reports an overflow.
+/// Never use chunk status to validate untrusted input.
+/// Keep the batch context current and keep storage and scratch exclusive to the stream until GPU work finishes.
+/// # Errors
+/// Fails on wrong context, missing, short, misaligned, expired, or overlapping scratch, or an nvCOMP error.
+pub fn decompress(batch: Batch, scratch: Option<cuda.DeviceView<u8>> = .None)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let req = batch.req
+    let base = batch.meta_ptr
+    let work = prepare_scratch(batch, scratch, req.profile.decomp_temp, req.align.decompress_temp)?
+    check(Library.decompress_async(batch.decompress_fn,
+        base + req.meta.compressed_ptrs, base + req.meta.compressed_sizes,
+        base + req.meta.output_capacities, base + req.meta.decompressed_sizes,
+        req.spec_value.chunk_count, work.ptr, work.bytes,
+        base + req.meta.decompressed_ptrs, move DecompressOptions {}, base + req.meta.decompress_statuses,
+        batch.stream.raw()
+    ))?
+}

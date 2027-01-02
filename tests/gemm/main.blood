@@ -1,0 +1,269 @@
+/// Verify cuBLASDx GEMM queries, error handling, direct dispatch, graph replay, and composition on GPU.
+namespace test_gemm
+
+priv const BATCH: u64 = 3
+
+priv fn upload_values(ctx: cuda.Context, kind: cuda.Number, buf: cuda.Buffer, values: [f64])
+    needs { cuda.Driver } fails { cuda.Error } {
+    if is_single(kind) {
+        cuda.upload_f32(ctx, buf, 0, [x.to_f32() for x in values])?
+    } else {
+        cuda.upload_f64(ctx, buf, 0, values)?
+    }
+}
+
+priv fn download_values(ctx: cuda.Context, kind: cuda.Number, buf: cuda.Buffer, count: u64)
+    -> Vec<f64> needs { cuda.Driver } fails { cuda.Error } {
+    if is_single(kind) {
+        let raw: Vec<f32> = Vec.filled(count, 0.0f32)
+        cuda.download_f32(ctx, buf, 0, mut raw)?
+        return [x.to_f64() for x in raw]
+    }
+    let out: Vec<f64> = Vec.filled(count, 0.0f64)
+    cuda.download_f64(ctx, buf, 0, mut out)?
+    out
+}
+
+priv struct SingleCase {
+    spec: mathdx.Gemm
+    label: view str
+    a: cuda.Buffer
+    b: cuda.Buffer
+    c: cuda.Buffer
+    s: cuda.Buffer
+}
+
+priv fn check_single_run(target: cuda.Execution, item: SingleCase, run: u32,
+    fire: cuda.Execution -> () fails E)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure, E } {
+    let spec = item.spec
+    let m = spec.rows.to_u64()
+    let n = spec.columns.to_u64()
+    let k = spec.inner.to_u64()
+    let seed = (run.to_u64() + 1) * 1009 + m * 17 + n * 31 + k * 53
+    let ha = fill_data(spec.kind, BATCH * m * k, seed)
+    let hb = fill_data(spec.kind, BATCH * k * n, seed + 17)
+    let hc = fill_data(spec.kind, BATCH * m * n, seed + 37)
+    let hs = run_scalars(spec.kind, run)
+    upload_values(target.ctx, spec.kind, item.a, ha)?
+    upload_values(target.ctx, spec.kind, item.b, hb)?
+    upload_values(target.ctx, spec.kind, item.c, hc)?
+    upload_values(target.ctx, spec.kind, item.s, hs)?
+    cuda.sync(target.ctx)?
+    fire(target)?
+    cuda.finish(target.ctx, target.queue)?
+    let actual = download_values(target.ctx, spec.kind, item.c, hc.len())?
+    let expected = gemm_reference(spec, BATCH, GemmInputs { scalars: hs, a: ha, b: hb, c: hc })
+    compare_outputs(spec.kind, actual, expected, "${item.label} run $run")?
+}
+
+priv fn exercise_single(mut ctx: cuda.Context, req: mathdx.GemmRequirements,
+    kernel: cuda.BoundKernel, label: str)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, Failure } {
+    let spec = req.spec()
+    let shape = req.launch(BATCH)?
+    let elem = spec.kind.element_bytes()
+    let a = cuda.allocate(mut ctx, BATCH * spec.rows.to_u64() * spec.inner.to_u64() * elem)?
+    defer cuda.free(mut ctx, a)?
+    let b = cuda.allocate(mut ctx, BATCH * spec.inner.to_u64() * spec.columns.to_u64() * elem)?
+    defer cuda.free(mut ctx, b)?
+    let c = cuda.allocate(mut ctx, BATCH * spec.rows.to_u64() * spec.columns.to_u64() * elem)?
+    defer cuda.free(mut ctx, c)?
+    let s = cuda.allocate(mut ctx, 2 * elem)?
+    defer cuda.free(mut ctx, s)?
+    let item = SingleCase { spec, label, a, b, c, s }
+    let args: [cuda.Arg; 4] = [.Device(a), .Device(b), .Device(c), .Device(s)]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        check_single_run(target, item, 0) { exec => kernel.dispatch_on(exec, shape, args)? }?
+        cuda.with_graph(target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
+            for run in 1u32..3 {
+                check_single_run(target, item, run) { _ => graph.launch()? }?
+            }
+        }?
+    }?
+    std.sys.Stdio.eprintln("PASS $label (block=${req.threads().x}x${req.threads().y}x${req.threads().z}, shared=${req.shared_bytes()}B)")
+}
+
+priv fn verify_case(mut ctx: cuda.Context, spec: mathdx.Gemm, label: str,
+    output: nvjitlink.Output = .Cubin)
+    needs { cuda.Driver, std.Unsafe, mathdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, mathdx.Error, Failure } {
+    let req = spec.query()?
+    let code = spec.generate()?
+    if req != code.requirements() || req.spec() != spec { fail .Contract }
+    if code.lto_ir().is_empty() { fail .Contract }
+    if spec.threads is .Some(n) && req.threads().x != n { fail .Contract }
+    let kernel = prepare_single(ctx, code, output)?
+    exercise_single(mut ctx, req, kernel, label)?
+}
+
+priv struct ChainCase {
+    first: mathdx.Gemm
+    second: mathdx.Gemm
+    a: cuda.Buffer
+    b: cuda.Buffer
+    c: cuda.Buffer
+    e: cuda.Buffer
+    d: cuda.Buffer
+    s: cuda.Buffer
+}
+
+priv fn check_chain_run(target: cuda.Execution, chain: ChainCase, run: u32,
+    fire: cuda.Execution -> () fails E)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure, E } {
+    let s1 = chain.first
+    let s2 = chain.second
+    let seed = (run.to_u64() + 1) * 4099
+    let ha = fill_data(s1.kind, BATCH * s1.rows.to_u64() * s1.inner.to_u64(), seed)
+    let hb = fill_data(s1.kind, BATCH * s1.inner.to_u64() * s1.columns.to_u64(), seed + 13)
+    let hc = fill_data(s1.kind, BATCH * s1.rows.to_u64() * s1.columns.to_u64(), seed + 29)
+    let he = fill_data(s2.kind, BATCH * s2.inner.to_u64() * s2.columns.to_u64(), seed + 47)
+    let hd = fill_data(s2.kind, BATCH * s2.rows.to_u64() * s2.columns.to_u64(), seed + 71)
+    let sc1 = run_scalars(s1.kind, run)
+    let sc2 = run_scalars(s2.kind, (run + 1) % 3)
+    let hs = [sc1[0], sc1[1], sc2[0], sc2[1]]
+    upload_values(target.ctx, s1.kind, chain.a, ha)?
+    upload_values(target.ctx, s1.kind, chain.b, hb)?
+    upload_values(target.ctx, s1.kind, chain.c, hc)?
+    upload_values(target.ctx, s2.kind, chain.e, he)?
+    upload_values(target.ctx, s2.kind, chain.d, hd)?
+    upload_values(target.ctx, s1.kind, chain.s, hs)?
+    cuda.sync(target.ctx)?
+    fire(target)?
+    cuda.finish(target.ctx, target.queue)?
+    let actual = download_values(target.ctx, s2.kind, chain.d, hd.len())?
+    let mid = gemm_reference(s1, BATCH, GemmInputs { scalars: sc1, a: ha, b: hb, c: hc })
+    let expected = gemm_reference(s2, BATCH, GemmInputs { scalars: sc2, a: mid, b: he, c: hd })
+    compare_outputs(s2.kind, actual, expected, "chain run $run")?
+}
+
+priv fn verify_chain(mut ctx: cuda.Context, target: mathdx.BlockTarget)
+    needs { cuda.Driver, std.Unsafe, mathdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, mathdx.Error, Failure } {
+    let s1 = mathdx.Gemm { target, rows: 5, columns: 4, inner: 3, kind: .Real32, threads: .Some(64) }
+    let s2 = mathdx.Gemm { target, rows: 5, columns: 6, inner: 4, kind: .Real32, threads: .Some(64) }
+    let c1 = s1.generate()?
+    let c2 = s2.generate()?
+    let r1 = c1.requirements()
+    let r2 = c2.requirements()
+    let total_shared = r1.shared_bytes() + r2.shared_bytes()
+    if r1.threads() != r2.threads() || total_shared > target.max_shared_bytes { fail .Contract }
+    let shape = cuda.Launch { shared_bytes: total_shared, ..r1.launch(BATCH)? }
+    let kernel = prepare_chain(ctx, c1, c2)?
+    let a = cuda.allocate(mut ctx, BATCH * s1.rows.to_u64() * s1.inner.to_u64() * 4)?
+    defer cuda.free(mut ctx, a)?
+    let b = cuda.allocate(mut ctx, BATCH * s1.inner.to_u64() * s1.columns.to_u64() * 4)?
+    defer cuda.free(mut ctx, b)?
+    let c = cuda.allocate(mut ctx, BATCH * s1.rows.to_u64() * s1.columns.to_u64() * 4)?
+    defer cuda.free(mut ctx, c)?
+    let e = cuda.allocate(mut ctx, BATCH * s2.inner.to_u64() * s2.columns.to_u64() * 4)?
+    defer cuda.free(mut ctx, e)?
+    let d = cuda.allocate(mut ctx, BATCH * s2.rows.to_u64() * s2.columns.to_u64() * 4)?
+    defer cuda.free(mut ctx, d)?
+    let s = cuda.allocate(mut ctx, 4 * 4)?
+    defer cuda.free(mut ctx, s)?
+    let chain = ChainCase { first: s1, second: s2, a, b, c, e, d, s }
+    let args: [cuda.Arg; 6] = [.Device(a), .Device(b), .Device(c), .Device(e), .Device(d), .Device(s)]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let exec_target = cuda.on(current, queue)
+        check_chain_run(exec_target, chain, 0) { exec => kernel.dispatch_on(exec, shape, args)? }?
+        cuda.with_graph(exec_target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
+            for run in 1u32..3 {
+                check_chain_run(exec_target, chain, run) { _ => graph.launch()? }?
+            }
+        }?
+    }?
+    std.sys.Stdio.eprintln("PASS chain_two_gemms (shared=${total_shared}B)")
+}
+
+priv fn reject_invalid(target: mathdx.BlockTarget) needs { mathdx.Library } fails { Failure } {
+    let base = mathdx.Gemm { target, rows: 8, columns: 8, inner: 8 }
+    let bad_major = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 0, minor: 0 }, ..target }
+    let bad_minor = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 8, minor: 10 }, ..target }
+    for spec in [
+        mathdx.Gemm { rows: 0, ..base },
+        mathdx.Gemm { columns: 0, ..base },
+        mathdx.Gemm { inner: 0, ..base },
+        mathdx.Gemm { threads: .Some(0), ..base },
+        mathdx.Gemm { threads: .Some(1025), ..base },
+        mathdx.Gemm { target: bad_major, ..base },
+        mathdx.Gemm { target: bad_minor, ..base }
+    ] {
+        if !((try spec.query()) is .Err(.InvalidSpec)) { fail .Support }
+    }
+}
+
+priv fn reject_unsupported(target: mathdx.BlockTarget) needs { mathdx.Library } fails { Failure } {
+    let tight = mathdx.BlockTarget { max_shared_bytes: 256, ..target }
+    let over_budget = mathdx.Gemm { target: tight, rows: 8, columns: 8, inner: 8 }
+    if !((try over_budget.query()) is .Err(.Unsupported)) { fail .Support }
+    let overflow = mathdx.Gemm { target, rows: 70000, columns: 1, inner: 70000 }
+    if !((try overflow.query()) is .Err(.Unsupported)) { fail .Support }
+    let low_threads = mathdx.Gemm { target, rows: 8, columns: 8, inner: 8, threads: .Some(16) }
+    match try low_threads.query() {
+        .Err(.Status { status: 3, log, .. }) => if log.is_empty() { fail .Support },
+        _ => fail .Support
+    }
+    let old_sm = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 6, minor: 0 }, ..target }
+    let legacy = mathdx.Gemm { target: old_sm, rows: 8, columns: 8, inner: 8 }
+    if !((try legacy.query()) is .Err(.Status { .. })) { fail .Support }
+}
+
+priv fn check_batch(req: mathdx.GemmRequirements) fails { Failure, mathdx.Error } {
+    let shape = req.launch(BATCH)?
+    if [shape.grid_x, shape.grid_y, shape.grid_z] != [BATCH.to_u32(), 1, 1] { fail .Contract }
+    if shape.shared_bytes != req.shared_bytes() { fail .Contract }
+    for count in [0u64, std.u64.MAX] {
+        if !((try req.launch(count)) is .Err(.InvalidBatch)) { fail .Contract }
+    }
+}
+
+priv fn check_names(req: mathdx.GemmRequirements)
+    needs { nvrtc.Library } fails { Failure, mathdx.Error, nvrtc.Error } {
+    for bad in ["", "1Gemm", "bad-name", "class", "and", "blood_mathdx_gemm_detail", "float", req.symbol().to_owned()] {
+        if !((try req.cuda_header(bad)) is .Err(.InvalidIdentifier)) { fail .Contract }
+    }
+    for alias in ["Storage", "rows", "execute"] {
+        let headers = [nvrtc.Header { name: "alias.cuh", source: req.cuda_header(alias)? }]
+        let _ = nvrtc.compile_lto("""
+            #include "alias.cuh"
+            static_assert(${alias}::rows == 7 && ${alias}::columns == 3 && ${alias}::inner == 5, "Bad dims");
+            static_assert(sizeof(${alias}::Storage) == 304, "Bad padded storage size");
+            """, "alias.cu", [], headers)?
+    }
+}
+
+priv fn run_all(mut ctx: cuda.Context, target: mathdx.BlockTarget)
+    needs { cuda.Driver, std.Unsafe, mathdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, mathdx.Error, Failure } {
+    reject_invalid(target)?
+    reject_unsupported(target)?
+    let padded = mathdx.Gemm { target, rows: 7, columns: 3, inner: 5, kind: .Real32, threads: .Some(32) }
+    let req = padded.query()?
+    if req.shared_bytes() != 304 { fail .Contract }
+    check_batch(req)?
+    check_names(req)?
+    verify_case(mut ctx, mathdx.Gemm { target, rows: 8, columns: 8, inner: 8 }, "f32_8x8x8_default")?
+    verify_case(mut ctx, padded, "f32_7x3x5_t32_ptx", .Ptx)?
+    verify_case(mut ctx, mathdx.Gemm { target, rows: 13, columns: 9, inner: 7, kind: .Real64, threads: .Some(64) }, "f64_13x9x7_t64")?
+    verify_case(mut ctx, mathdx.Gemm { target, rows: 7, columns: 5, inner: 9, kind: .Complex32, threads: .Some(32) }, "c32_7x5x9_t32")?
+    verify_case(mut ctx, mathdx.Gemm { target, rows: 6, columns: 4, inner: 5, kind: .Complex64 }, "c64_6x4x5_default")?
+    verify_chain(mut ctx, target)?
+}
+
+/// # Errors
+/// Propagates CUDA, mathdx, NVRTC, nvJitLink, or assertion failures.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, mathdx.Error, Failure } {
+    // SAFETY: Each buffer is sized for the full batch and stays live until the stream finishes.
+    provide { std.Unsafe, cuda.Driver, mathdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let info = cuda.device_info(0)?
+        let target = mathdx.BlockTarget.from_device(info)
+        let ver = mathdx.version()?
+        std.sys.Stdio.eprintln("libmathdx ${ver.major}.${ver.minor}.${ver.patch} on SM ${target.capability.major}.${target.capability.minor}")
+        cuda.with_context(0) { mut ctx => run_all(mut ctx, target)? }?
+        std.sys.Stdio.eprintln("All cuBLASDx GEMM GPU checks passed")
+    }
+}

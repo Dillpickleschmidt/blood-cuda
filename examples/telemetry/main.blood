@@ -1,0 +1,42 @@
+/// Read independent NVML metrics for the device selected by its CUDA ordinal.
+namespace telemetry
+
+@derive(Copy)
+priv enum Error { Usage }
+
+priv fn ordinal() -> i32 needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.arg(1) is .Some(_) { fail .Usage }
+    let .Some(text) = std.sys.Env.arg(0) else { return 0 }
+    try { std.num.parse_i32(text)? } catch { _ => fail .Usage }
+}
+
+priv fn write(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))?
+}
+
+priv fn metric<T: Show>(name: str, result: Result<T, nvml.Error>)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match result {
+        .Ok(value) => write("$value")?,
+        .Err(error) => write("$name unavailable ($error)")?,
+    }
+}
+
+/// # Errors
+/// The ordinal is invalid, the lookup fails, or the output is unavailable.
+pub fn main() needs { std.sys.Env, std.sys.Stdio }
+    fails { Error, cuda.Error, nvml.Error, std.sys.IoError } {
+    // SAFETY: The NVIDIA driver exports the CUDA and NVML C interfaces.
+    provide { std.Unsafe, cuda.Driver, nvml.Library } {
+        let uuid = cuda.device_uuid(ordinal()?)?
+        nvml.with_session { session =>
+            let device = session.device_by_binary_uuid(uuid)?
+            let id = device.identity()?
+            write("${id.uuid} ${id.name}")?
+            metric("Memory", try device.memory())?
+            metric("Power", try device.power())?
+            metric("Temperature", try device.temperature())?
+            metric("Utilization", try device.utilization())?
+        }?
+    }
+}

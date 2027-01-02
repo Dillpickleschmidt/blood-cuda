@@ -1,0 +1,19 @@
+/// Emit NVTX3 markers and scoped same-thread ranges.
+namespace nvtx
+
+pub shareable extern service Library {
+    priv fn mark(label: std.ffi.CStr) = "blood_nvtx_mark";
+    priv fn push(label: std.ffi.CStr) = "blood_nvtx_range_push";
+    priv fn pop() = "blood_nvtx_range_pop";
+}
+
+/// Emit an NVTX marker on the current thread.
+pub fn mark(label: std.ffi.CStr) needs { Library } { Library.mark(label) }
+
+/// Close the range on this thread before returning the result or failure from body.
+pub fn with_range<T: ?Discard>(label: std.ffi.CStr, body: () -> T fails E) -> T
+    needs { Library } fails E {
+    Library.push(label)
+    defer Library.pop()
+    body()?
+}

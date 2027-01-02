@@ -1,0 +1,9 @@
+Package {
+    name: "nvml"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect"]
+    }
+}

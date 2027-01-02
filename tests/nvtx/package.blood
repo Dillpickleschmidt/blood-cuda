@@ -1,0 +1,10 @@
+Package {
+    name: "test_nvtx"
+    src: "."
+    entry: "test_nvtx.main"
+    caps: [.Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "nvtx", caps: [], allow_ffi: true }
+    ]
+}

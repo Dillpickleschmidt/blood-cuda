@@ -1,0 +1,409 @@
+/// Exercise nvCOMP validation failures, wrong-context guards, overlap checks, and cleanup.
+namespace test_nvcomp
+
+priv struct TestBuffers {
+    uncompressed: cuda.DeviceView<u8>
+    compressed: cuda.DeviceView<u8>
+    decompressed: cuda.DeviceView<u8>
+    scratch: Option<cuda.DeviceView<u8>>
+    decomp_scratch: Option<cuda.DeviceView<u8>>
+}
+
+@derive(Eq)
+priv enum Outcome {
+    Ran
+    Nvcomp(nvcomp.Error)
+    Cuda(cuda.Error)
+}
+
+priv fn alloc_opt(mut ctx: cuda.Context, bytes: u64) -> Option<cuda.DeviceView<u8>>
+    needs { cuda.Driver } fails { cuda.Error } {
+    if bytes == 0 { return .None }
+    .Some(cuda.allocate_typed<u8>(mut ctx, bytes)?)
+}
+
+priv fn alloc_buffers(mut ctx: cuda.Context, req: nvcomp.Requirements) -> TestBuffers
+    needs { cuda.Driver } fails { cuda.Error } {
+    let uncompressed = cuda.allocate_typed<u8>(mut ctx, req.uncompressed_bytes())?
+    errdefer { let _ = try cuda.free(mut ctx, uncompressed.raw()) }
+    let compressed = cuda.allocate_typed<u8>(mut ctx, req.compressed_bytes())?
+    errdefer { let _ = try cuda.free(mut ctx, compressed.raw()) }
+    let decompressed = cuda.allocate_typed<u8>(mut ctx, req.uncompressed_bytes())?
+    errdefer { let _ = try cuda.free(mut ctx, decompressed.raw()) }
+    let scratch = alloc_opt(mut ctx, req.compress_temp_bytes())?
+    errdefer { if scratch is .Some(b) { let _ = try cuda.free(mut ctx, b.raw()) } }
+    let decomp_scratch = alloc_opt(mut ctx, req.decompress_temp_bytes())?
+    TestBuffers { uncompressed, compressed, decompressed, scratch, decomp_scratch }
+}
+
+priv fn free_buffers(mut ctx: cuda.Context, bufs: TestBuffers) needs { cuda.Driver } fails { cuda.Error } {
+    if bufs.decomp_scratch is .Some(buf) { cuda.free(mut ctx, buf.raw())? }
+    if bufs.scratch is .Some(buf) { cuda.free(mut ctx, buf.raw())? }
+    cuda.free(mut ctx, bufs.decompressed.raw())?
+    cuda.free(mut ctx, bufs.compressed.raw())?
+    cuda.free(mut ctx, bufs.uncompressed.raw())?
+}
+
+priv fn query_outcome(target: cuda.Execution, spec: nvcomp.Spec) -> Outcome
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe } fails { cuda.Error, nvcomp.Error } {
+    try {
+        let _ = nvcomp.query(target, spec)?
+        .Ran
+    } catch {
+        nvcomp.Error.InvalidSpec => .Nvcomp(.InvalidSpec),
+        nvcomp.Error.ChunkTooLarge(limit) => .Nvcomp(.ChunkTooLarge(limit)),
+        cuda.Error.WrongContext => .Cuda(.WrongContext),
+        cuda.Error.InvalidStream => .Cuda(.InvalidStream),
+        _ => ?
+    }
+}
+
+priv fn batch_outcome(mut ctx: cuda.Context, queue: cuda.Stream, storage: nvcomp.Storage) -> Outcome
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe } fails { cuda.Error, nvcomp.Error } {
+    try {
+        nvcomp.with_batch(mut ctx, queue, storage) { _, _ => }?
+        .Ran
+    } catch {
+        nvcomp.Error.BufferTooSmall(n) => .Nvcomp(.BufferTooSmall(n)),
+        nvcomp.Error.Misaligned(a) => .Nvcomp(.Misaligned(a)),
+        nvcomp.Error.Overlap => .Nvcomp(.Overlap),
+        cuda.Error.InvalidBuffer => .Cuda(.InvalidBuffer),
+        cuda.Error.WrongContext => .Cuda(.WrongContext),
+        cuda.Error.InvalidStream => .Cuda(.InvalidStream),
+        _ => ?
+    }
+}
+
+priv fn codec_outcome(batch: nvcomp.Batch, mode: CodecMode, scratch: Option<cuda.DeviceView<u8>>)
+    -> Outcome needs { cuda.Driver, nvcomp.Library, std.Unsafe } fails { cuda.Error, nvcomp.Error } {
+    try {
+        if mode is .Compress { nvcomp.compress(batch, scratch)? }
+        else { nvcomp.decompress(batch, scratch)? }
+        .Ran
+    } catch {
+        nvcomp.Error.ScratchTooSmall(n) => .Nvcomp(.ScratchTooSmall(n)),
+        nvcomp.Error.Misaligned(a) => .Nvcomp(.Misaligned(a)),
+        nvcomp.Error.Overlap => .Nvcomp(.Overlap),
+        cuda.Error.InvalidBuffer => .Cuda(.InvalidBuffer),
+        cuda.Error.WrongContext => .Cuda(.WrongContext),
+        _ => ?
+    }
+}
+
+priv fn check_bad_specs(target: cuda.Execution)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let max_chunk = nvcomp.MAX_CHUNK_BYTES
+    expect(max_chunk > 0, "LZ4 max chunk bytes must be positive")?
+    expect(query_outcome(target, nvcomp.Spec { chunk_count: 0, chunk_bytes: 64 })? ==
+        .Nvcomp(.InvalidSpec), "Zero chunk count must fail with InvalidSpec")?
+    expect(query_outcome(target, nvcomp.Spec { chunk_count: 2, chunk_bytes: 0 })? ==
+        .Nvcomp(.InvalidSpec), "Zero chunk bytes must fail with InvalidSpec")?
+    expect(query_outcome(target, nvcomp.Spec { chunk_count: 1, chunk_bytes: max_chunk + 1 })? ==
+        .Nvcomp(.ChunkTooLarge(max_chunk)), "Oversize chunk must fail with ChunkTooLarge")?
+}
+
+priv fn check_misaligned_storage(mut ctx: cuda.Context, queue: cuda.Stream,
+    req: nvcomp.Requirements, base: nvcomp.Storage)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let align = req.alignments()
+    if align.uncompressed > 1 {
+        let wide = cuda.allocate_typed<u8>(mut ctx, req.uncompressed_bytes() + align.uncompressed)?
+        defer cuda.free(mut ctx, wide.raw())?
+        let bad = wide.slice(1, req.uncompressed_bytes())?
+        expect(batch_outcome(mut ctx, queue, nvcomp.Storage { uncompressed: bad, ..base })? ==
+            .Nvcomp(.Misaligned(align.uncompressed)), "Misaligned uncompressed buffer must fail")?
+        expect(batch_outcome(mut ctx, queue, nvcomp.Storage { decompressed: .Some(bad), ..base })? ==
+            .Nvcomp(.Misaligned(align.uncompressed)), "Misaligned decompressed buffer must fail")?
+    }
+    if align.compressed > 1 {
+        let wide = cuda.allocate_typed<u8>(mut ctx, req.compressed_bytes() + align.compressed)?
+        defer cuda.free(mut ctx, wide.raw())?
+        let bad = wide.slice(1, req.compressed_bytes())?
+        expect(batch_outcome(mut ctx, queue, nvcomp.Storage { compressed: bad, ..base })? ==
+            .Nvcomp(.Misaligned(align.compressed)), "Misaligned compressed buffer must fail")?
+    }
+}
+
+priv fn check_storage_bounds(mut ctx: cuda.Context, queue: cuda.Stream, req: nvcomp.Requirements,
+    bufs: TestBuffers) needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let base = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+        decompressed: .Some(bufs.decompressed),
+    }
+    let short_u = bufs.uncompressed.slice(0, req.uncompressed_bytes() - 1)?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage { uncompressed: short_u, ..base })? ==
+        .Nvcomp(.BufferTooSmall(req.uncompressed_bytes())), "Short uncompressed buffer must fail")?
+    let short_c = bufs.compressed.slice(0, req.compressed_bytes() - 1)?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage { compressed: short_c, ..base })? ==
+        .Nvcomp(.BufferTooSmall(req.compressed_bytes())), "Short compressed buffer must fail")?
+    let short_d = bufs.decompressed.slice(0, req.uncompressed_bytes() - 1)?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage { decompressed: .Some(short_d), ..base })? ==
+        .Nvcomp(.BufferTooSmall(req.uncompressed_bytes())), "Short decompressed buffer must fail")?
+
+    let freed = cuda.allocate_typed<u8>(mut ctx, req.uncompressed_bytes())?
+    cuda.free(mut ctx, freed.raw())?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage { uncompressed: freed, ..base })? ==
+        .Cuda(.InvalidBuffer), "Freed storage buffer must fail with InvalidBuffer")?
+    check_misaligned_storage(mut ctx, queue, req, base)?
+}
+
+priv fn check_overlaps(mut ctx: cuda.Context, queue: cuda.Stream, req: nvcomp.Requirements)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let u_len = req.uncompressed_bytes()
+    let c_len = req.compressed_bytes()
+    let align_c = req.alignments().compressed
+    let c_start = ((u_len + align_c - 1) / align_c) * align_c
+    let arena = cuda.allocate_typed<u8>(mut ctx, c_start + c_len + align_c)?
+    defer cuda.free(mut ctx, arena.raw())?
+    let u_view = arena.slice(0, u_len)?
+    let c_overlap = arena.slice(align_c, c_len)?
+    let c_clean = arena.slice(c_start, c_len)?
+
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage {
+        requirements: req, uncompressed: u_view, compressed: c_overlap,
+    })? == .Nvcomp(.Overlap), "Overlapping uncompressed/compressed must fail")?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage {
+        requirements: req, uncompressed: u_view, compressed: c_clean, decompressed: .Some(u_view),
+    })? == .Nvcomp(.Overlap), "Separate decompressed aliasing uncompressed must fail")?
+    expect(batch_outcome(mut ctx, queue, nvcomp.Storage {
+        requirements: req, uncompressed: u_view, compressed: c_clean, decompressed: .Some(c_clean),
+    })? == .Nvcomp(.Overlap), "Separate decompressed aliasing compressed must fail")?
+}
+
+priv fn check_compress_scratch(batch: nvcomp.Batch, bufs: TestBuffers,
+    freed: cuda.DeviceView<u8>, wide_sc: Option<cuda.DeviceView<u8>>)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = batch.requirements()
+    let need = req.compress_temp_bytes()
+    if need == 0 { return }
+    expect(codec_outcome(batch, .Compress, .Some(freed))? == .Cuda(.InvalidBuffer),
+        "Expired compress scratch must fail with InvalidBuffer")?
+    expect(codec_outcome(batch, .Compress, .None)? == .Nvcomp(.ScratchTooSmall(need)),
+        "Missing compress scratch must fail with ScratchTooSmall")?
+    let .Some(sc) = bufs.scratch else { fail .Mismatch }
+    expect(codec_outcome(batch, .Compress, .Some(sc.slice(0, need - 1)?))? ==
+        .Nvcomp(.ScratchTooSmall(need)), "Short compress scratch must fail with ScratchTooSmall")?
+    if wide_sc is .Some(wide) {
+        expect(codec_outcome(batch, .Compress, .Some(wide.slice(1, need)?))? ==
+            .Nvcomp(.Misaligned(req.alignments().compress_temp)),
+            "Misaligned compress scratch must fail with Misaligned")?
+    }
+}
+
+priv fn check_decompress_scratch(batch: nvcomp.Batch, freed: cuda.DeviceView<u8>)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let need = batch.requirements().decompress_temp_bytes()
+    if need == 0 { return }
+    expect(codec_outcome(batch, .Decompress, .Some(freed))? == .Cuda(.InvalidBuffer),
+        "Expired decompress scratch must fail with InvalidBuffer")?
+    expect(codec_outcome(batch, .Decompress, .None)? == .Nvcomp(.ScratchTooSmall(need)),
+        "Missing decompress scratch must fail with ScratchTooSmall")?
+}
+
+priv fn set_sizes_dir(batch: nvcomp.Batch, mode: CodecMode, sizes: [u64])
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, nvcomp.Error } {
+    if mode is .Compress { batch.set_uncompressed_sizes(sizes)? }
+    else { batch.set_compressed_sizes(sizes)? }
+}
+
+priv fn check_size_guards(batch: nvcomp.Batch, mode: CodecMode, limit: u64)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, nvcomp.Error, Failure } {
+    let bad_count = try { set_sizes_dir(batch, mode, [16])?; false }
+        catch { nvcomp.Error.InvalidChunkCount => true, _ => ? }
+    expect(bad_count, "Wrong chunk size count must fail")?
+    let too_big = try { set_sizes_dir(batch, mode, [limit + 1, 0])?; false }
+        catch { nvcomp.Error.InvalidChunkSize(m) => m == limit, _ => ? }
+    expect(too_big, "Oversize chunk byte count must fail")?
+}
+
+priv fn check_runtime_guards(mut ctx: cuda.Context, queue: cuda.Stream, req: nvcomp.Requirements,
+    bufs: TestBuffers) needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let freed = cuda.allocate_typed<u8>(mut ctx, 64)?
+    cuda.free(mut ctx, freed.raw())?
+    let align = req.alignments().compress_temp
+    let wide_sc = alloc_opt(mut ctx, if req.compress_temp_bytes() > 0 && align > 1 {
+        req.compress_temp_bytes() + align
+    } else { 0 })?
+    defer { if wide_sc is .Some(b) { cuda.free(mut ctx, b.raw())? } }
+    let shared = cuda.allocate_typed<u8>(mut ctx, std.num.max(req.uncompressed_bytes(),
+        req.compress_temp_bytes()))?
+    defer cuda.free(mut ctx, shared.raw())?
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: shared,
+        compressed: bufs.compressed,
+        decompressed: .Some(bufs.decompressed),
+    }
+    nvcomp.with_batch(mut ctx, queue, storage) { _, batch =>
+        check_size_guards(batch, .Compress, req.spec().chunk_bytes)?
+        check_size_guards(batch, .Decompress, req.max_compressed_chunk_bytes())?
+        if req.compress_temp_bytes() != 0 {
+            expect(codec_outcome(batch, .Compress, .Some(shared))? == .Nvcomp(.Overlap),
+                "Scratch cannot overwrite the compression input")?
+        }
+        check_compress_scratch(batch, bufs, freed, wide_sc)?
+        check_decompress_scratch(batch, freed)?
+    }?
+}
+
+priv fn check_wrong_context_writes(batch: nvcomp.Batch)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, nvcomp.Error, Failure } {
+    let set_u = try { batch.set_uncompressed_sizes([1024, 512])?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(set_u, "set_uncompressed_sizes must fail with WrongContext")?
+    let set_c = try { batch.set_compressed_sizes([64, 64])?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(set_c, "set_compressed_sizes must fail with WrongContext")?
+}
+
+priv fn check_wrong_context_reads(batch: nvcomp.Batch)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let get_s = try { let _ = batch.compressed_sizes()?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(get_s, "compressed_sizes must fail with WrongContext")?
+    let get_st = try { let _ = batch.compress_statuses()?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(get_st, "compress_statuses must fail with WrongContext")?
+}
+
+priv fn assert_wrong_context_in_batch(target: cuda.Execution, batch: nvcomp.Batch,
+    bufs: TestBuffers) needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    expect(codec_outcome(batch, .Compress, bufs.scratch)? == .Cuda(.WrongContext),
+        "compress must fail with WrongContext when another context is current")?
+    expect(codec_outcome(batch, .Decompress, bufs.decomp_scratch)? == .Cuda(.WrongContext),
+        "decompress must fail with WrongContext when another context is current")?
+    check_wrong_context_writes(batch)?
+    check_wrong_context_reads(batch)?
+    expect(query_outcome(target, batch.spec())? == .Cuda(.WrongContext),
+        "query must fail with WrongContext when another context is current")?
+}
+
+priv fn make_small_pair(req: nvcomp.Requirements) -> Vec<u8> fails { nvcomp.Error } {
+    let raw = std.bytes.Bytes.zeroed(req.uncompressed_bytes())
+    let off0 = req.uncompressed_offset(0)?
+    let off1 = req.uncompressed_offset(1)?
+    {
+        let s0 = raw.slice_mut(off0, off0 + 1024)
+        fill_compressible(mut s0, 29)
+        let s1 = raw.slice_mut(off1, off1 + 512)
+        fill_incompressible(mut s1, 0xabcdef01)
+    }
+    raw.into_vec()
+}
+
+priv fn verify_post_nested_reuse(target: cuda.Execution, batch: nvcomp.Batch,
+    bufs: TestBuffers, src: [u8])
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = batch.requirements()
+    let again = nvcomp.query(target, req.spec())?
+    expect(again == req, "query must succeed and match after nested context closes")?
+    nvcomp.compress(batch, bufs.scratch)?
+    nvcomp.decompress(batch, bufs.decomp_scratch)?
+    assert_all_ok(batch.compress_statuses()?, 2, "Post-nested compress")?
+    assert_all_ok(batch.decompress_statuses()?, 2, "Post-nested decompress")?
+    let dec_sizes = batch.decompressed_sizes()?
+    expect(dec_sizes[0] == 1024 && dec_sizes[1] == 512, "Post-nested decompressed sizes must match")?
+    let out: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
+    {
+        let dst = out.view_of_mut()
+        cuda.download(target.ctx, bufs.decompressed.raw(), 0, mut dst)?
+    }
+    let off0 = req.uncompressed_offset(0)?
+    let off1 = req.uncompressed_offset(1)?
+    expect(std.bytes.eq(src[off0..off0 + 1024], out[off0..off0 + 1024]), "Post-nested chunk 0 mismatch")?
+    expect(std.bytes.eq(src[off1..off1 + 512], out[off1..off1 + 512]), "Post-nested chunk 1 mismatch")?
+}
+
+priv fn check_nested_context_and_reuse(mut ctx: cuda.Context, queue: cuda.Stream,
+    req: nvcomp.Requirements, bufs: TestBuffers)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let src = make_small_pair(req)?
+    cuda.upload(ctx, bufs.uncompressed.raw(), 0, src)?
+    cuda.sync(ctx)?
+
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+        decompressed: .Some(bufs.decompressed),
+    }
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        batch.set_uncompressed_sizes([1024, 512])?
+        cuda.with_context(0) { _ => assert_wrong_context_in_batch(target, batch, bufs)? }?
+        verify_post_nested_reuse(target, batch, bufs, src)?
+    }?
+
+    cuda.with_context(0) { _ =>
+        expect(batch_outcome(mut ctx, queue, storage)? == .Cuda(.WrongContext),
+            "with_batch must fail with WrongContext when ctx is not current")?
+        expect(query_outcome(cuda.on(ctx, queue), req.spec())? == .Cuda(.WrongContext),
+            "query must fail with WrongContext when ctx is not current")?
+    }?
+    nvcomp.with_batch(mut ctx, queue, storage) { _, batch =>
+        batch.set_uncompressed_sizes([1024, 512])?
+        nvcomp.compress(batch, bufs.scratch)?
+        nvcomp.decompress(batch, bufs.decomp_scratch)?
+        assert_all_ok(batch.decompress_statuses()?, 2, "Reused batch after nested with_batch")?
+    }?
+}
+
+priv fn check_stream_and_cleanup(mut ctx: cuda.Context, req: nvcomp.Requirements, bufs: TestBuffers)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+    }
+    let expired: Option<cuda.Stream> = .None
+    cuda.with_stream(mut ctx) { mut current, scoped =>
+        expired = .Some(scoped)
+        let failed = try {
+            nvcomp.with_batch(mut current, scoped, storage) { _, batch =>
+                nvcomp.compress(batch, bufs.scratch)?
+                fail .Expected
+            }?
+            false
+        } catch { Failure.Expected => true, _ => ? }
+        expect(failed, "Callback error inside with_batch must propagate")?
+        expect(cuda.stream_ready(current, scoped)?, "Failed batch scope must drain stream before returning")?
+    }?
+    let .Some(old) = expired else { fail .Mismatch }
+    expect(query_outcome(cuda.on(ctx, old), req.spec())? == .Cuda(.InvalidStream),
+        "Expired stream must fail query")?
+    expect(batch_outcome(mut ctx, old, storage)? == .Cuda(.InvalidStream),
+        "Expired stream must fail with_batch")?
+    let foreign: Option<cuda.Stream> = .None
+    cuda.with_context(0) { mut other => foreign = .Some(cuda.stream(other)?) }?
+    let .Some(foreign_queue) = foreign else { fail .Mismatch }
+    expect(query_outcome(cuda.on(ctx, foreign_queue), req.spec())? == .Cuda(.WrongContext),
+        "Foreign stream must fail query with WrongContext")?
+    expect(batch_outcome(mut ctx, foreign_queue, storage)? == .Cuda(.WrongContext),
+        "Foreign stream must fail with_batch with WrongContext")?
+}
+
+priv fn check_negative(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, nvcomp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    check_bad_specs(cuda.on(ctx, queue))?
+    let req = nvcomp.query(cuda.on(ctx, queue), nvcomp.Spec { chunk_count: 2, chunk_bytes: 1024 })?
+    let bufs = alloc_buffers(mut ctx, req)?
+    defer free_buffers(mut ctx, bufs)?
+    check_storage_bounds(mut ctx, queue, req, bufs)?
+    check_overlaps(mut ctx, queue, req)?
+    check_runtime_guards(mut ctx, queue, req, bufs)?
+    check_nested_context_and_reuse(mut ctx, queue, req, bufs)?
+    check_stream_and_cleanup(mut ctx, req, bufs)?
+}

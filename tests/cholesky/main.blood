@@ -1,0 +1,267 @@
+/// Verify mathdx.Cholesky validation, headers, direct execution, and graph replay on GPU.
+namespace test_cholesky
+
+@derive(Copy)
+priv enum Failure { Contract, Support, Mismatch, InfoMismatch }
+
+priv const BATCH: u64 = 4
+
+priv fn upload_scalars(ctx: cuda.Context, buffer: cuda.Buffer, kind: cuda.Number, values: [f64])
+    needs { cuda.Driver } fails { cuda.Error } {
+    if is_single(kind) {
+        cuda.upload_f32(ctx, buffer, 0, [v.to_f32() for v in values])?
+    } else {
+        cuda.upload_f64(ctx, buffer, 0, values)?
+    }
+}
+
+priv fn download_scalars(ctx: cuda.Context, buffer: cuda.Buffer, kind: cuda.Number, count: u64)
+    -> Vec<f64> needs { cuda.Driver } fails { cuda.Error } {
+    if is_single(kind) {
+        let raw = Vec.filled(count, 0.0f32)
+        cuda.download_f32(ctx, buffer, 0, mut raw)?
+        [v.to_f64() for v in raw]
+    } else {
+        let raw = Vec.filled(count, 0.0f64)
+        cuda.download_f64(ctx, buffer, 0, mut raw)?
+        raw
+    }
+}
+
+priv fn minors_for_run(order: u32, run_index: u64) -> [i32; 4] {
+    let n = order.to_i32()
+    let mid = if n > 2 { n / 2 + 1 } else { n }
+    if run_index == 0 {
+        [0, 1, 0, n]
+    } else if run_index == 1 {
+        [mid, 0, 0, 1]
+    } else {
+        [0, 0, mid, 0]
+    }
+}
+
+priv struct BatchRefs {
+    problems: Vec<Problem>
+    refs: Vec<Reference>
+    a_host: Vec<f64>
+    b_host: Vec<f64>
+}
+
+priv fn build_batch(spec: mathdx.Cholesky, run_index: u64) -> BatchRefs {
+    let minors = minors_for_run(spec.order, run_index)
+    let problems: Vec<Problem> = Vec.with_capacity(BATCH)
+    let refs: Vec<Reference> = Vec.with_capacity(BATCH)
+    let a_host: Vec<f64> = []
+    let b_host: Vec<f64> = []
+    for slot in 0u64..BATCH {
+        let p = Problem {
+            order: spec.order.to_u64(),
+            rhs: spec.right_hand_sides.to_u64(),
+            complex: is_complex(spec.kind),
+            seed: run_index * 100 + slot * 13 + spec.order.to_u64(),
+            bad_minor: minors[slot]
+        }
+        let r = build_reference(p, spec.kind)
+        a_host.append_copy(r.a_input)
+        b_host.append_copy(r.b_input)
+        problems.push(p)
+        refs.push(r)
+    }
+    BatchRefs { problems, refs, a_host, b_host }
+}
+
+priv struct DeviceState {
+    spec: mathdx.Cholesky
+    a_buf: cuda.Buffer
+    b_buf: cuda.Buffer
+    info_buf: cuda.DeviceView<i32>
+    a_scalars: u64
+    b_scalars: u64
+}
+
+priv fn run_and_verify(target: cuda.Execution, state: DeviceState, run_index: u64,
+    submit: cuda.Execution -> () fails E)
+    needs { cuda.Driver } fails { cuda.Error, Failure, E } {
+    let batch = build_batch(state.spec, run_index)
+    upload_scalars(target.ctx, state.a_buf, state.spec.kind, batch.a_host)?
+    upload_scalars(target.ctx, state.b_buf, state.spec.kind, batch.b_host)?
+    state.info_buf.upload_i32(target.ctx, [-1i32; 4])?
+    cuda.sync(target.ctx)?
+    submit(target)?
+    cuda.finish(target.ctx, target.queue)?
+    let got_a = download_scalars(target.ctx, state.a_buf, state.spec.kind, BATCH * state.a_scalars)?
+    let got_b = download_scalars(target.ctx, state.b_buf, state.spec.kind, BATCH * state.b_scalars)?
+    let got_info = Vec.filled(BATCH, -1i32)
+    state.info_buf.download_i32(target.ctx, mut got_info)?
+    let tol = if is_single(state.spec.kind) { 1e-4 } else { 1e-11 }
+    for slot in 0u64..BATCH {
+        let got = Actual {
+            a: got_a[(slot * state.a_scalars)..((slot + 1) * state.a_scalars)],
+            b: got_b[(slot * state.b_scalars)..((slot + 1) * state.b_scalars)],
+            info: got_info[slot],
+            tol
+        }
+        verify_batch_item(batch.problems[slot], batch.refs[slot], got)?
+    }
+}
+
+priv fn exercise(mut ctx: cuda.Context, req: mathdx.CholeskyRequirements, kernel: cuda.BoundKernel)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, mathdx.Error, Failure } {
+    let spec = req.spec()
+    let shape = req.launch(BATCH)?
+    let elems = scalars_per_value(spec.kind)
+    let a_scalars = spec.order.to_u64() * spec.order.to_u64() * elems
+    let b_scalars = spec.order.to_u64() * spec.right_hand_sides.to_u64() * elems
+    let width = scalar_bytes(spec.kind)
+    let a_buf = cuda.allocate(mut ctx, BATCH * a_scalars * width)?
+    defer cuda.free(mut ctx, a_buf)?
+    let b_buf = cuda.allocate(mut ctx, BATCH * b_scalars * width)?
+    defer cuda.free(mut ctx, b_buf)?
+    let info_buf = cuda.allocate_typed<i32>(mut ctx, BATCH)?
+    defer cuda.free(mut ctx, info_buf.raw())?
+    let state = DeviceState { spec, a_buf, b_buf, info_buf, a_scalars, b_scalars }
+    let args: [cuda.Arg; 3] = [.Device(a_buf), .Device(b_buf), .Device(info_buf.raw())]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        run_and_verify(target, state, 0) { exec => kernel.dispatch_on(exec, shape, args)? }?
+        cuda.with_graph(target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
+            for replay in 1u64..3u64 {
+                run_and_verify(target, state, replay) { _ => graph.launch()? }?
+            }
+        }?
+    }?
+}
+
+priv struct Case {
+    spec: mathdx.Cholesky
+    label: str
+    expected_shared: u32
+    output: nvjitlink.Output = .Cubin
+}
+
+priv fn verify_case(mut ctx: cuda.Context, item: Case)
+    needs { cuda.Driver, std.Unsafe, mathdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    let req = item.spec.query()?
+    let code = item.spec.generate()?
+    if req != code.requirements() || req.spec() != item.spec { fail .Contract }
+    if req.shared_bytes() != item.expected_shared { fail .Contract }
+    if req.factor_symbol() == req.solve_symbol() { fail .Contract }
+    if code.lto_ir().is_empty() || code.fatbin().is_empty() { fail .Contract }
+    if (try cuda.validate_fatbin(code.fatbin())) is .Err(_) { fail .Contract }
+    let kernel = prepare_kernel(ctx, code, item.output)?
+    exercise(mut ctx, req, kernel)?
+    let t = req.threads()
+    let s = item.spec
+    std.sys.Stdio.eprintln("PASS ${item.label} order=${s.order} rhs=${s.right_hand_sides} block=${t.x}x${t.y}x${t.z} smem=${req.shared_bytes()} ir=${code.lto_ir().len()} fatbin=${code.fatbin().len()}")
+}
+
+priv fn reject_invalid(target: mathdx.BlockTarget) needs { mathdx.Library } fails { Failure } {
+    let base = mathdx.Cholesky { target, order: 8 }
+    let bad_cap = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 0, minor: 0 }, ..target }
+    let bad_minor = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 8, minor: 10 }, ..target }
+    for spec in [
+        mathdx.Cholesky { order: 0, ..base },
+        mathdx.Cholesky { right_hand_sides: 0, ..base },
+        mathdx.Cholesky { threads: .Some(0), ..base },
+        mathdx.Cholesky { threads: .Some(1025), ..base },
+        mathdx.Cholesky { target: bad_cap, ..base },
+        mathdx.Cholesky { target: bad_minor, ..base },
+    ] {
+        if !((try spec.query()) is .Err(.InvalidSpec)) { fail .Support }
+    }
+}
+
+priv fn reject_unsupported(target: mathdx.BlockTarget) needs { mathdx.Library } fails { Failure } {
+    let tight = mathdx.BlockTarget { max_shared_bytes: 16, ..target }
+    if !((try mathdx.Cholesky { target: tight, order: 8 }.query()) is .Err(.Unsupported)) {
+        fail .Support
+    }
+    let bad_threads = mathdx.Cholesky { target, order: 8, threads: .Some(31) }
+    if !((try bad_threads.query()) is .Err(.Status { .. })) { fail .Support }
+    let legacy = mathdx.BlockTarget { capability: cuda.ComputeCapability { major: 6, minor: 0 }, ..target }
+    if !((try mathdx.Cholesky { target: legacy, order: 8 }.query()) is .Err(.Status { .. })) {
+        fail .Support
+    }
+}
+
+priv fn check_batch(req: mathdx.CholeskyRequirements) fails { Failure, mathdx.Error } {
+    let launch = req.launch(4)?
+    let t = req.threads()
+    if launch.grid_x != 4 || launch.block_x != t.x { fail .Contract }
+    if launch.shared_bytes != req.shared_bytes() { fail .Contract }
+    for count in [0u64, std.u64.MAX] {
+        if !((try req.launch(count)) is .Err(.InvalidBatch)) { fail .Contract }
+    }
+}
+
+priv fn check_headers(target: mathdx.BlockTarget)
+    needs { mathdx.Library, nvrtc.Library } fails { Failure, mathdx.Error, nvrtc.Error } {
+    let req_a = mathdx.Cholesky { target, order: 3, right_hand_sides: 1, kind: .Real32 }.query()?
+    let req_b = mathdx.Cholesky { target, order: 4, right_hand_sides: 2, kind: .Complex64 }.query()?
+    check_batch(req_a)?
+    for bad in ["", "1Cholesky", "bad-name", "float", "blood_mathdx_cholesky_detail",
+        req_a.factor_symbol().to_owned(), req_a.solve_symbol().to_owned()] {
+        if !((try req_a.cuda_header(bad)) is .Err(.InvalidIdentifier)) { fail .Contract }
+    }
+    let headers = [
+        nvrtc.Header { name: "order.cuh", source: req_a.cuda_header("order")? },
+        nvrtc.Header { name: "other.cuh", source: req_b.cuda_header("OtherCholesky")? }
+    ]
+    let _ = nvrtc.compile_lto("""
+        #include "order.cuh"
+        #include "other.cuh"
+        static_assert(order::order == 3 && order::shared_bytes == 80, "Bad real alias");
+        static_assert(OtherCholesky::order == 4 && OtherCholesky::right_hand_sides == 2, "Bad complex alias");
+        static_assert(sizeof(order::Storage) == 80, "Bad padded real Storage size");
+        static_assert(sizeof(OtherCholesky::Storage) == 400, "Bad complex Storage size");
+        """, "aliases.cu", [], headers)?
+}
+
+priv fn run_all(mut ctx: cuda.Context, target: mathdx.BlockTarget)
+    needs { cuda.Driver, std.Unsafe, mathdx.Library, nvrtc.Library, nvjitlink.Library, std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    reject_invalid(target)?
+    reject_unsupported(target)?
+    check_headers(target)?
+    verify_case(mut ctx, Case {
+        spec: mathdx.Cholesky { target, order: 3, right_hand_sides: 1, kind: .Real32 },
+        label: "real32_odd", expected_shared: 80
+    })?
+    verify_case(mut ctx, Case {
+        spec: mathdx.Cholesky { target, order: 8, right_hand_sides: 3, kind: .Real64, threads: .Some(64) },
+        label: "real64_multi_rhs", expected_shared: 720
+    })?
+    verify_case(mut ctx, Case {
+        spec: mathdx.Cholesky { target, order: 6, right_hand_sides: 2, kind: .Complex32 },
+        label: "complex32_multi_rhs", expected_shared: 400
+    })?
+    verify_case(mut ctx, Case {
+        spec: mathdx.Cholesky { target, order: 32, right_hand_sides: 2, kind: .Complex64 },
+        label: "complex64_common_dim", expected_shared: 17424
+    })?
+    verify_case(mut ctx, Case {
+        spec: mathdx.Cholesky { target, order: 64, right_hand_sides: 4, kind: .Real64 },
+        label: "real64_common_dim", expected_shared: 34832
+    })?
+    if target.max_shared_bytes >= 66576 {
+        verify_case(mut ctx, Case {
+            spec: mathdx.Cholesky { target, order: 64, right_hand_sides: 1, kind: .Complex64 },
+            label: "complex64_optin_smem", expected_shared: 66576
+        })?
+    }
+}
+
+/// # Errors
+/// Fails when libmathdx, NVRTC, nvJitLink, CUDA, or any numeric or contract assertion fails.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    // SAFETY: Buffers stay allocated across each direct launch and graph replay until the stream finishes.
+    provide { std.Unsafe, cuda.Driver, mathdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let info = cuda.device_info(0)?
+        let target = mathdx.BlockTarget.from_device(info)
+        let version = mathdx.version()?
+        std.sys.Stdio.eprintln("libmathdx ${version.major}.${version.minor}.${version.patch} on SM ${target.capability.major}.${target.capability.minor}")
+        cuda.with_context(0) { mut ctx => run_all(mut ctx, target)? }?
+    }
+}

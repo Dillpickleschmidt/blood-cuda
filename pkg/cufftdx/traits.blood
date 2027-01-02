@@ -85,7 +85,7 @@ priv fn decode_symbol(move out: std.bytes.Bytes) -> str fails { Error } {
     if out.byte(size - 1) != 0 { fail .InvalidTraits }
     out.truncate(size - 1)
     let name = out.into_str_lossy()
-    if !identifier(name) { fail .InvalidTraits }
+    if !cuda.is_cpp17_identifier(name) { fail .InvalidTraits }
     name
 }
 

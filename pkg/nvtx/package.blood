@@ -1,0 +1,13 @@
+Package {
+    name: "nvtx"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_nvtx_mark",
+            "blood_nvtx_range_push",
+            "blood_nvtx_range_pop"
+        ]
+        linux: Link { libs: ["blood_nvtx", "dl"] }
+    }
+}

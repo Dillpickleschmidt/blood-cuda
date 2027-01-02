@@ -1,0 +1,54 @@
+/// Own the generated device code after the descriptor and compiler close.
+namespace mathdx
+
+pub struct Generated<T> {
+    priv layout: T
+    priv ir: Vec<u8>
+}
+
+pub fn Generated.requirements<T>(code: Generated<T>) -> view T { code.layout }
+
+pub fn Generated.lto_ir<T>(code: Generated<T>) -> [u8] { code.ir.view_of() }
+
+pub fn Generated.into_lto_ir<T>(move code: Generated<T>) -> Vec<u8> { code.ir }
+
+priv const TARGET_SM: i32 = 1
+
+priv fn read_code(lib: Handle, handle: i64, op: str) -> Vec<u8> needs { Library } fails { Error } {
+    let count = resolve(lib, "${op}Size")?
+    let read = resolve(lib, op)?
+    let bytes = std.ffi.CSize.from_u64(0)
+    check(lib, "${op}Size", Library.size(count, handle, mut bytes))?
+    let size = bytes.to_u64()
+    if size == 0 || size > std.i64.MAX.to_u64() { fail .InvalidCode }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    check(lib, op, Library.read(read, handle, bytes, mut dst))?
+    out.into_vec()
+}
+
+priv fn finalize(d: Descriptor, code: i64, second: Option<Descriptor>) needs { Library } fails { Error } {
+    let op = "${prefix(d.family)}FinalizeCode"
+    if second is .Some(other) {
+        let both = "${op}s"
+        let fp = resolve(d.lib, both)?
+        let count = std.ffi.CSize.from_u64(2)
+        check(d.lib, both, Library.finalize_many(fp, code, count, [d.raw, other.raw]))?
+    } else {
+        let fp = resolve(d.lib, op)?
+        check(d.lib, op, Library.finalize(fp, code, d.raw))?
+    }
+}
+
+priv fn compile(d: Descriptor, second: Option<Descriptor> = .None) -> Vec<u8> needs { Library } fails { Error } {
+    let lib = d.lib
+    let release = resolve(lib, "commondxDestroyCode")?
+    let create = resolve(lib, "commondxCreateCode")?
+    let set = resolve(lib, "commondxSetCodeOptionInt64")?
+    let code = 0i64
+    check(lib, "commondxCreateCode", Library.create(create, mut code))?
+    defer check(lib, "commondxDestroyCode", Library.destroy(release, code))?
+    check(lib, "commondxSetCodeOptionInt64", Library.set(set, code, TARGET_SM, d.sm))?
+    finalize(d, code, second)?
+    read_code(lib, code, "commondxGetCodeLTOIR")?
+}

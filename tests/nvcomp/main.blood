@@ -1,0 +1,316 @@
+/// Verify nvCOMP batched LZ4 compression, decompression, liblz4 interop, and graph replay on device 0.
+namespace test_nvcomp
+
+priv const CHUNK_COUNT: u64 = 4
+priv const CHUNK_BYTES: u64 = 65536
+
+priv struct BatchPayload {
+    data: Vec<u8>
+    sizes: [u64; 4]
+}
+
+priv struct ReplayEnv {
+    ctx: view cuda.Context
+    input: cuda.Pinned
+    output: cuda.Pinned
+    compressed: cuda.DeviceView<u8>
+}
+
+priv fn make_batch_payload(req: nvcomp.Requirements, seed_a: u8, seed_b: u32,
+    partial_len: u64) -> BatchPayload fails { nvcomp.Error } {
+    let bytes = std.bytes.Bytes.zeroed(req.uncompressed_bytes())
+    let off0 = req.uncompressed_offset(0)?
+    let off1 = req.uncompressed_offset(1)?
+    let off2 = req.uncompressed_offset(2)?
+    {
+        let s0 = bytes.slice_mut(off0, off0 + CHUNK_BYTES)
+        fill_compressible(mut s0, seed_a)
+        let s1 = bytes.slice_mut(off1, off1 + CHUNK_BYTES)
+        fill_incompressible(mut s1, seed_b)
+        let s2 = bytes.slice_mut(off2, off2 + partial_len)
+        fill_compressible(mut s2, seed_a.wrapping_add(9))
+    }
+    BatchPayload { data: bytes.into_vec(), sizes: [CHUNK_BYTES, CHUNK_BYTES, partial_len, 0] }
+}
+
+priv fn assert_all_ok(statuses: [nvcomp.ChunkStatus], count: u64, label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(statuses.len() == count, "$label must return one status per chunk")?
+    for i in 0u64..statuses.len() {
+        expect(statuses[i].is_ok(), "$label chunk $i failed with status ${statuses[i].raw()}")?
+    }
+}
+
+priv fn assert_chunks_match(req: nvcomp.Requirements, payload: BatchPayload, actual: [u8])
+    needs { std.sys.Stdio } fails { nvcomp.Error, Failure } {
+    for i in 0u64..CHUNK_COUNT {
+        let off = req.uncompressed_offset(i)?
+        let len = payload.sizes[i]
+        expect(std.bytes.eq(payload.data[off..off + len], actual[off..off + len]),
+            "Batch chunk $i mismatch")?
+    }
+}
+
+priv fn verify_compressed_with_lz4(env: ReplayEnv, req: nvcomp.Requirements,
+    comp_sizes: [u64], payload: BatchPayload)
+    needs { cuda.Driver, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    for idx in 0u64..CHUNK_COUNT {
+        let block: Vec<u8> = Vec.filled(comp_sizes[idx], 0)
+        {
+            let dst = block.view_of_mut()
+            cuda.download(env.ctx, env.compressed.raw(), req.compressed_offset(idx)?, mut dst)?
+        }
+        let decoded = host_lz4(.Decompress, block, CHUNK_BYTES)?
+        let off = req.uncompressed_offset(idx)?
+        let len = payload.sizes[idx]
+        expect(std.bytes.eq(payload.data[off..off + len], decoded),
+            "Batch liblz4 decoded bytes must match chunk $idx")?
+    }
+}
+
+priv fn check_roundtrip_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, nvcomp.Library, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = nvcomp.query(cuda.on(ctx, queue), nvcomp.Spec { chunk_count: CHUNK_COUNT, chunk_bytes: CHUNK_BYTES })?
+    let bufs = alloc_buffers(mut ctx, req)?
+    defer free_buffers(mut ctx, bufs)?
+    let host_in = cuda.pin(mut ctx, queue, req.uncompressed_bytes())?
+    defer cuda.unpin(mut ctx, host_in)?
+    let host_out = cuda.pin(mut ctx, queue, req.uncompressed_bytes())?
+    defer cuda.unpin(mut ctx, host_out)?
+
+    let payload = make_batch_payload(req, 5, 0x12345678, 1337)?
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+        decompressed: .Some(bufs.decompressed),
+    }
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        cuda.stage(target.ctx, host_in, payload.data)?
+        cuda.upload_async(target.ctx, bufs.uncompressed.raw(), host_in)?
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        batch.set_uncompressed_sizes(payload.sizes)?
+        nvcomp.compress(batch, bufs.scratch)?
+        nvcomp.decompress(batch, bufs.decomp_scratch)?
+        expect(std.perf.heap_allocs() == allocs, "A size update and two codec calls must use the prepared storage")?
+        expect(std.perf.buffer_copies() == copies, "A size update and two codec calls must avoid Blood buffer copies")?
+
+        let comp_sizes = batch.compressed_sizes()?
+        let dec_sizes = batch.decompressed_sizes()?
+        assert_all_ok(batch.compress_statuses()?, CHUNK_COUNT, "Direct compress")?
+        assert_all_ok(batch.decompress_statuses()?, CHUNK_COUNT, "Direct decompress")?
+        expect(comp_sizes[0] < CHUNK_BYTES / 4, "Compressible chunk must shrink")?
+        expect(comp_sizes[1] <= req.max_compressed_chunk_bytes(),
+            "Incompressible chunk must stay within max compressed chunk size")?
+        expect(comp_sizes[3] <= req.max_compressed_chunk_bytes(),
+            "Empty chunk must stay within max compressed chunk size")?
+        for i in 0u64..CHUNK_COUNT {
+            expect(dec_sizes[i] == payload.sizes[i], "Decompressed byte count must match input chunk $i")?
+        }
+
+        cuda.download_async(target.ctx, host_out, bufs.decompressed.raw())?
+        let output: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
+        {
+            let dst = output.view_of_mut()
+            cuda.read_staged(target.ctx, host_out, mut dst)?
+        }
+        assert_chunks_match(req, payload, output)?
+        let env = ReplayEnv {
+            ctx: target.ctx, input: host_in, output: host_out, compressed: bufs.compressed,
+        }
+        verify_compressed_with_lz4(env, req, comp_sizes, payload)?
+    }?
+}
+
+priv fn check_independent_ops(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, nvcomp.Library, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = nvcomp.query(cuda.on(ctx, queue), nvcomp.Spec { chunk_count: 2, chunk_bytes: 8192 })?
+    let uncompressed = cuda.allocate_typed<u8>(mut ctx, req.uncompressed_bytes())?
+    defer cuda.free(mut ctx, uncompressed.raw())?
+    let compressed = cuda.allocate_typed<u8>(mut ctx, req.compressed_bytes())?
+    defer cuda.free(mut ctx, compressed.raw())?
+    let decomp_scratch = alloc_opt(mut ctx, req.decompress_temp_bytes())?
+    defer { if decomp_scratch is .Some(b) { cuda.free(mut ctx, b.raw())? } }
+
+    let src0: Vec<u8> = Vec.filled(8192, 0)
+    let src1: Vec<u8> = Vec.filled(3000, 0)
+    {
+        let d0 = src0.view_of_mut()
+        fill_compressible(mut d0, 42)
+        let d1 = src1.view_of_mut()
+        fill_incompressible(mut d1, 0xdeadbeef)
+    }
+    let c0 = host_lz4(.Compress, src0, req.max_compressed_chunk_bytes())?
+    let c1 = host_lz4(.Compress, src1, req.max_compressed_chunk_bytes())?
+    cuda.upload(ctx, compressed.raw(), req.compressed_offset(0)?, c0)?
+    cuda.upload(ctx, compressed.raw(), req.compressed_offset(1)?, c1)?
+    cuda.sync(ctx)?
+
+    let storage = nvcomp.Storage { requirements: req, uncompressed, compressed }
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        batch.set_compressed_sizes([c0.len(), c1.len()])?
+        nvcomp.decompress(batch, decomp_scratch)?
+        assert_all_ok(batch.decompress_statuses()?, 2, "Independent decompress")?
+        let dec_sizes = batch.decompressed_sizes()?
+        expect(dec_sizes[0] == 8192 && dec_sizes[1] == 3000, "Independent decompress lengths must match")?
+        let out0: Vec<u8> = Vec.filled(8192, 0)
+        let out1: Vec<u8> = Vec.filled(3000, 0)
+        {
+            let d0 = out0.view_of_mut()
+            cuda.download(target.ctx, uncompressed.raw(), req.uncompressed_offset(0)?, mut d0)?
+            let d1 = out1.view_of_mut()
+            cuda.download(target.ctx, uncompressed.raw(), req.uncompressed_offset(1)?, mut d1)?
+        }
+        expect(std.bytes.eq(src0, out0), "Independent decompress chunk 0 mismatch")?
+        expect(std.bytes.eq(src1, out1), "Independent decompress chunk 1 mismatch")?
+    }?
+}
+
+priv fn replay_case(batch: nvcomp.Batch, graph: cuda.Graph, env: ReplayEnv, payload: BatchPayload)
+    needs { cuda.Driver, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = batch.requirements()
+    cuda.stage(env.ctx, env.input, payload.data)?
+    batch.set_uncompressed_sizes(payload.sizes)?
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    graph.launch()?
+    expect(std.perf.heap_allocs() == allocs, "Batch graph launch must not allocate")?
+    expect(std.perf.buffer_copies() == copies, "Batch graph launch must not copy buffers")?
+    let output: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
+    {
+        let dst = output.view_of_mut()
+        cuda.read_staged(env.ctx, env.output, mut dst)?
+    }
+    assert_all_ok(batch.compress_statuses()?, CHUNK_COUNT, "Batch compress")?
+    assert_all_ok(batch.decompress_statuses()?, CHUNK_COUNT, "Batch decompress")?
+    let comp_sizes = batch.compressed_sizes()?
+    let dec_sizes = batch.decompressed_sizes()?
+    for i in 0u64..CHUNK_COUNT {
+        expect(dec_sizes[i] == payload.sizes[i], "Batch decompressed size mismatch on chunk $i")?
+    }
+    assert_chunks_match(req, payload, output)?
+    verify_compressed_with_lz4(env, req, comp_sizes, payload)?
+}
+
+priv fn check_graph_replay(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, nvcomp.Library, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = nvcomp.query(cuda.on(ctx, queue), nvcomp.Spec { chunk_count: CHUNK_COUNT, chunk_bytes: CHUNK_BYTES })?
+    let bufs = alloc_buffers(mut ctx, req)?
+    defer free_buffers(mut ctx, bufs)?
+    let host_in = cuda.pin(mut ctx, queue, req.uncompressed_bytes())?
+    defer cuda.unpin(mut ctx, host_in)?
+    let host_out = cuda.pin(mut ctx, queue, req.uncompressed_bytes())?
+    defer cuda.unpin(mut ctx, host_out)?
+
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+        decompressed: .Some(bufs.decompressed),
+    }
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        let env = ReplayEnv {
+            ctx: target.ctx, input: host_in, output: host_out, compressed: bufs.compressed,
+        }
+        cuda.with_graph(target, { _ =>
+            cuda.upload_async(target.ctx, bufs.uncompressed.raw(), host_in)?
+            nvcomp.compress(batch, bufs.scratch)?
+            nvcomp.decompress(batch, bufs.decomp_scratch)?
+            cuda.download_async(target.ctx, host_out, bufs.decompressed.raw())?
+        }) { graph =>
+            graph.upload()?
+            let p1 = make_batch_payload(req, 11, 0x11112222, 4096)?
+            replay_case(batch, graph, env, p1)?
+            let p2 = make_batch_payload(req, 99, 0x77778888, 777)?
+            replay_case(batch, graph, env, p2)?
+        }?
+    }?
+}
+
+priv fn check_compress_only_and_inplace(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, nvcomp.Library, Lz4Ref, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, nvcomp.Error, Failure } {
+    let req = nvcomp.query(cuda.on(ctx, queue), nvcomp.Spec { chunk_count: 2, chunk_bytes: 4096 })?
+    let bufs = alloc_buffers(mut ctx, req)?
+    defer free_buffers(mut ctx, bufs)?
+
+    let src: Vec<u8> = []
+    let off0 = req.uncompressed_offset(0)?
+    let off1 = req.uncompressed_offset(1)?
+    {
+        let raw = std.bytes.Bytes.zeroed(req.uncompressed_bytes())
+        let s0 = raw.slice_mut(off0, off0 + 4096)
+        fill_compressible(mut s0, 73)
+        let s1 = raw.slice_mut(off1, off1 + 2048)
+        fill_incompressible(mut s1, 0x55aa1234)
+        src = raw.into_vec()
+    }
+    cuda.upload(ctx, bufs.uncompressed.raw(), 0, src)?
+    cuda.sync(ctx)?
+
+    let storage = nvcomp.Storage {
+        requirements: req,
+        uncompressed: bufs.uncompressed,
+        compressed: bufs.compressed,
+    }
+    let comp_sizes: Vec<u64> = []
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        batch.set_uncompressed_sizes([4096, 2048])?
+        nvcomp.compress(batch, bufs.scratch)?
+        assert_all_ok(batch.compress_statuses()?, 2, "Compress-only")?
+        comp_sizes = batch.compressed_sizes()?
+        let c0: Vec<u8> = Vec.filled(comp_sizes[0], 0)
+        {
+            let d0 = c0.view_of_mut()
+            cuda.download(target.ctx, bufs.compressed.raw(), req.compressed_offset(0)?, mut d0)?
+        }
+        let dec0 = host_lz4(.Decompress, c0, 4096)?
+        expect(std.bytes.eq(src[off0..off0 + 4096], dec0), "Compress-only liblz4 check failed")?
+    }?
+
+    let sentinel: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0xaa)
+    cuda.upload(ctx, bufs.uncompressed.raw(), 0, sentinel)?
+    cuda.sync(ctx)?
+    nvcomp.with_batch(mut ctx, queue, storage) { target, batch =>
+        batch.set_compressed_sizes(comp_sizes)?
+        nvcomp.decompress(batch, bufs.decomp_scratch)?
+        assert_all_ok(batch.decompress_statuses()?, 2, "In-place decompress")?
+        let dec_sizes = batch.decompressed_sizes()?
+        expect(dec_sizes[0] == 4096 && dec_sizes[1] == 2048, "In-place decompress sizes must match")?
+        let out: Vec<u8> = Vec.filled(req.uncompressed_bytes(), 0)
+        {
+            let dst = out.view_of_mut()
+            cuda.download(target.ctx, bufs.uncompressed.raw(), 0, mut dst)?
+        }
+        expect(std.bytes.eq(src[off0..off0 + 4096], out[off0..off0 + 4096]), "In-place chunk 0 mismatch")?
+        expect(std.bytes.eq(src[off1..off1 + 2048], out[off1..off1 + 2048]), "In-place chunk 1 mismatch")?
+    }?
+}
+
+/// # Errors
+/// Fails if any CUDA, nvCOMP, liblz4 reference, or assertion check fails.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, nvcomp.Error, Failure } {
+    provide { std.Unsafe, cuda.Driver, nvcomp.Library, Lz4Ref } {
+        let ver = nvcomp.version()?
+        expect(ver.major == 6 && ver.minor == 1, "Expected nvCOMP 6.1")?
+        let status_text = nvcomp.describe_status(0)
+        expect(!status_text.is_empty(), "Status string for success must be non-empty")?
+        std.sys.Stdio.eprintln("nvCOMP ${ver.major}.${ver.minor}.${ver.patch} (cudart ${ver.cudart_version})")
+
+        cuda.with_context(0) { mut ctx =>
+            let queue = cuda.stream(ctx)?
+            check_roundtrip_direct(mut ctx, queue)?
+            check_independent_ops(mut ctx, queue)?
+            check_compress_only_and_inplace(mut ctx, queue)?
+            check_graph_replay(mut ctx, queue)?
+            check_negative(mut ctx, queue)?
+        }?
+        std.sys.Stdio.eprintln("nvCOMP batched LZ4 checks passed")
+    }
+}

@@ -16,6 +16,8 @@ deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
 
 Use `cuda.device_count()` and `cuda.device_info(ordinal)` to check the
 [available devices and launch limits](../pkg/cuda/device.blood) before you open a context.
+Use `cuda.device_uuid(ordinal)?` for the 16-byte device or MIG instance UUID.
+Match devices by UUID across APIs because device order can differ.
 
 This entry point uploads four floats and releases the context on return,
 including when an operation fails. Replace `myapp` with your app's namespace.
@@ -54,7 +56,10 @@ Raw buffer sizes and offsets are in **bytes**, including offsets for `upload_f32
 ## Typed views and scoped resources
 
 Use `cuda.allocate_typed<T>` or `cuda.device_view<T>` to count elements in
-`len()` and `slice(start, count)`. Call `data.raw()` for kernel arguments,
+`len()` and `slice(start, count)`. Use `upload` and `download` for `u8` slices.
+For `f32`, `f64`, `i32`, `u32`, and `u64`, add the type suffix to each method name.
+For example, use `labels.download_u32(ctx, mut values)?` to read a `DeviceView<u32>`.
+Call `data.raw()` for kernel arguments,
 asynchronous copies, or `cuda.free`. Free only the root allocation.
 [Typed FFTs](../tests/interop/scopes.blood) use two scalars per complex value.
 
@@ -125,7 +130,17 @@ let module = image.load(ctx)?
 
 `compile_lto` adds `-dlto`. The linker borrows the inputs and returns an owned CUBIN.
 Pass `.Ptx` as the third argument to get PTX. Read `image.log` for messages.
-`nvjitlink.link` rejects options with the prefixes `-arch`, `-lto`, `-ptx`, or `-r`,
+
+To link a device library, add its complete version 1 fatbin to a program.
+The linker checks the fatbin header and payload length. Use only trusted code.
+
+```blood
+let libraries = [nvjitlink.Fatbin { name: "device.fatbin", data: bytes }]
+let program = nvjitlink.Program { ir: inputs, libraries }
+let linked = program.link(target)?
+```
+
+`nvjitlink.link` and `Program.link` reject options with the prefixes `-arch`, `-lto`, `-ptx`, or `-r`,
 as well as `-Xptxas=-c` and `-Xptxas=--compile-only`.
 For example, nvJitLink 13.5 treats `-rdc=false` as a request for relocatable output.
 On failure, `nvjitlink.Error.Link` contains the status and the available error log.
@@ -134,7 +149,7 @@ The linker can leave external calls in PTX. The driver rejects unresolved calls 
 `Image.load` and `cuda.load_cubin` require `std.Unsafe`. Load only trusted images.
 For a saved CUBIN, call `cuda.load_cubin(ctx, bytes)`.
 It checks the CUDA ELF header, and the driver takes no length. Supply the complete file.
-See the [link test](../tests/nvjitlink/main.blood) and the [cuFFTDx guide](cufftdx.md).
+See the [link test](../tests/nvjitlink/main.blood), the [cuFFTDx guide](cufftdx.md), and the [device math example](mathdx.md).
 
 ## Launch a kernel in Blood
 

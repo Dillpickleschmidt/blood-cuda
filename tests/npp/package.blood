@@ -1,0 +1,11 @@
+Package {
+    name: "test_npp"
+    src: "."
+    entry: "test_npp.main"
+    caps: [.Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "npp", caps: [], allow_ffi: true }
+    ]
+}

@@ -63,3 +63,39 @@ pub fn DeviceView.upload_f64(data: DeviceView<f64>, ctx: Context, src: [f64]) ne
 pub fn DeviceView.download_f64(data: DeviceView<f64>, ctx: Context, mut dst: [f64]) needs { Driver } fails { Error } {
     download_f64(ctx, data.buffer, 0, mut dst)?
 }
+
+pub fn DeviceView.upload_u32(data: DeviceView<u32>, ctx: Context, src: [u32]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, src)? is .Some(t) {
+        check(Driver.upload_u32(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
+    }
+}
+
+pub fn DeviceView.download_u32(data: DeviceView<u32>, ctx: Context, mut dst: [u32]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, dst)? is .Some(t) {
+        check(Driver.download_u32(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
+    }
+}
+
+pub fn DeviceView.upload_u64(data: DeviceView<u64>, ctx: Context, src: [u64]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, src)? is .Some(t) {
+        check(Driver.upload_u64(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
+    }
+}
+
+pub fn DeviceView.download_u64(data: DeviceView<u64>, ctx: Context, mut dst: [u64]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, dst)? is .Some(t) {
+        check(Driver.download_u64(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
+    }
+}
+
+pub fn DeviceView.upload_i32(data: DeviceView<i32>, ctx: Context, src: [i32]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, src)? is .Some(t) {
+        check(Driver.upload_i32(resolve(ctx, ctx.api.memcpy_hto_d_v2)?, t.ptr, src, t.bytes))?
+    }
+}
+
+pub fn DeviceView.download_i32(data: DeviceView<i32>, ctx: Context, mut dst: [i32]) needs { Driver } fails { Error } {
+    if transfer_range(ctx, data.buffer, 0, dst)? is .Some(t) {
+        check(Driver.download_i32(resolve(ctx, ctx.api.memcpy_dto_h_v2)?, mut dst, t.ptr, t.bytes))?
+    }
+}

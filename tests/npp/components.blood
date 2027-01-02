@@ -1,0 +1,239 @@
+/// Verify connected-component labeling, multi-stream isolation, and image graph replay.
+namespace test_npp
+
+priv struct GraphOutputs {
+    mask: cuda.DeviceView<u8>
+    small: cuda.DeviceView<u8>
+    labels: cuda.DeviceView<u32>
+    spec: npp.ImageSpec
+    small_spec: npp.ImageSpec
+    rule: npp.Compare
+}
+
+priv struct FrameInputs {
+    a: [u8; 16]
+    b: [u8; 16]
+    want_small: [u8; 4]
+    tag: str
+}
+
+priv fn check_partition_eq(gpu: [u32], host: [u8], label: str)
+    needs { std.sys.Stdio } fails { Failure } {
+    expect(gpu.len() == host.len(), "$label label count mismatch")?
+    let n = gpu.len()
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            let same_gpu = gpu[i] == gpu[j]
+            let same_host = host[i] == host[j]
+            expect(same_gpu == same_host, "$label partition mismatch at ($i,$j)")?
+        }
+    }
+}
+
+priv fn run_label_check(target: cuda.Execution, src: npp.Image<u8>,
+    dst: npp.Image<u32>, opt: npp.Components) -> Vec<u32>
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        expect_ok(npp.label_markers_uf(npp_ctx, src, dst, opt)?, "label_markers_uf")?
+    }?
+    let labels = Vec.filled(dst.data().len(), 0u32)
+    let result = labels.view_of_mut()
+    dst.data().download_u32(target.ctx, mut result)?
+    labels
+}
+
+priv fn check_components_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let src_spec = npp.ImageSpec { width: 5, height: 4, stride_bytes: 8 }
+    let dst_spec = npp.ImageSpec { width: 5, height: 4 }
+    let need = npp.label_markers_uf_scratch_bytes(5, 4)?
+    expect(need > 0, "label_markers_uf_scratch_bytes must be positive")?
+
+    let slab = cuda.allocate_owned<u8>(mut ctx, need + 32, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move slab)?
+    let pixels = slab.get_view().slice(need, 32)?
+    let bdst = cuda.allocate_owned<u32>(mut ctx, 20, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bdst)?
+
+    let mask: [u8; 20] = [
+         64, 255,   0,   0, 255,
+         64,   0,   0, 255,   0,
+          0,   0,   0,   0,   0,
+        255, 255,   0, 255, 255
+    ]
+    pixels.upload(ctx, pack_pitched(mask, src_spec, SRC_POISON))?
+    cuda.sync(ctx)?
+
+    let target = cuda.on(ctx, queue)
+    let src = npp.image(pixels, src_spec)?
+    let dst = npp.image(bdst.get_view(), dst_spec)?
+    let opt4 = npp.Components { connectivity: .FourWay, scratch: slab.get_view() }
+    let opt8 = npp.Components { connectivity: .EightWay, scratch: slab.get_view() }
+
+    let labels4 = run_label_check(target, src, dst, opt4)?
+    check_partition_eq(labels4, [
+        1, 2, 0, 0, 3,
+        1, 0, 0, 4, 0,
+        0, 0, 0, 0, 0,
+        5, 5, 0, 6, 6
+    ], "4-way labels split diagonal neighbors")?
+
+    let labels8 = run_label_check(target, src, dst, opt8)?
+    check_partition_eq(labels8, [
+        1, 2, 0, 0, 3,
+        1, 0, 0, 3, 0,
+        0, 0, 0, 0, 0,
+        4, 4, 0, 5, 5
+    ], "8-way labels join diagonal neighbors")?
+
+    let zeros: [u8; 20] = [0; 20]
+    pixels.upload(ctx, pack_pitched(zeros, src_spec, SRC_POISON))?
+    cuda.sync(ctx)?
+    let z_labels = run_label_check(target, src, dst, opt8)?
+    check_partition_eq(z_labels, zeros, "One region of zero-valued pixels")?
+}
+
+priv fn replay_frames() -> [FrameInputs; 2] {
+    [
+        FrameInputs {
+            a: [
+                40, 40, 10, 10,
+                40, 40, 10, 10,
+                10, 10, 45, 45,
+                10, 10, 45, 45
+            ],
+            b: [10; 16],
+            want_small: [255, 0, 0, 255],
+            tag: "frame1",
+        },
+        FrameInputs {
+            a: [
+                10, 10, 50, 50,
+                10, 10, 50, 50,
+                50, 50, 50, 50,
+                50, 50, 50, 50
+            ],
+            b: [20; 16],
+            want_small: [0, 255, 255, 255],
+            tag: "frame2",
+        },
+    ]
+}
+
+priv fn verify_frame(ctx: cuda.Context, outs: GraphOutputs, frame: FrameInputs)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let want_mask = ref_compare(ref_abs_diff(frame.a, frame.b), outs.rule)
+    let got_mask = Vec.filled(28, 0u8)
+    let gm_mut = got_mask.view_of_mut()
+    outs.mask.download(ctx, mut gm_mut)?
+    check_pitched(got_mask, want_mask, outs.spec, "${frame.tag} mask")?
+
+    let got_small = Vec.filled(10, 0u8)
+    let gs_mut = got_small.view_of_mut()
+    outs.small.download(ctx, mut gs_mut)?
+    check_pitched(got_small, frame.want_small, outs.small_spec, "${frame.tag} resize")?
+
+    let got_lbl: [u32; 16] = [0; 16]
+    outs.labels.download_u32(ctx, mut got_lbl)?
+    check_partition_eq(got_lbl, want_mask, "${frame.tag} has one 8-connected region per value")?
+}
+
+priv fn check_images_graph(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let spec = npp.ImageSpec { width: 4, height: 4, stride_bytes: 7 }
+    let out_small = npp.ImageSpec { width: 2, height: 2, stride_bytes: 5 }
+    let need = npp.label_markers_uf_scratch_bytes(4, 4)?
+
+    let ba = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move ba)?
+    let bb = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bb)?
+    let bdiff = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bdiff)?
+    let bmask = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bmask)?
+    let bres = cuda.allocate_owned<u8>(mut ctx, 10, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bres)?
+    let blbl = cuda.allocate_owned<u32>(mut ctx, 16, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move blbl)?
+    let bwork = cuda.allocate_owned<u8>(mut ctx, need, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bwork)?
+
+    bdiff.get_view().upload(ctx, Vec.filled(28, PAD_SENTINEL))?
+    bmask.get_view().upload(ctx, Vec.filled(28, PAD_SENTINEL))?
+    bres.get_view().upload(ctx, Vec.filled(10, PAD_SENTINEL))?
+
+    let a = npp.image(ba.get_view(), spec)?
+    let b = npp.image(bb.get_view(), spec)?
+    let diff = npp.image(bdiff.get_view(), spec)?
+    let mask = npp.image(bmask.get_view(), spec)?
+    let small = npp.image(bres.get_view(), out_small)?
+    let labels = npp.image(blbl.get_view(), npp.ImageSpec { width: 4, height: 4 })?
+    let rule = npp.Compare { op: .GreaterEq, value: 20u8 }
+    let comp = npp.Components { connectivity: .EightWay, scratch: bwork.get_view() }
+    let outs = GraphOutputs {
+        mask: bmask.get_view(), small: bres.get_view(), labels: blbl.get_view(),
+        spec, small_spec: out_small, rule
+    }
+    let frames = replay_frames()
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        cuda.with_graph(cuda.on(ctx, queue), { _ =>
+            expect_ok(npp.abs_diff_u8(npp_ctx, a, b, diff)?, "graph abs_diff")?
+            expect_ok(npp.compare_const_u8(npp_ctx, diff, mask, rule)?, "graph compare")?
+            expect_ok(npp.resize_u8(npp_ctx, mask, small, .Linear)?, "graph resize")?
+            expect_ok(npp.label_markers_uf(npp_ctx, mask, labels, comp)?, "graph label")?
+        }) { graph =>
+            for frame in frames {
+                ba.get_view().upload(ctx, pack_pitched(frame.a, spec, SRC_POISON))?
+                bb.get_view().upload(ctx, pack_pitched(frame.b, spec, 13u8))?
+                cuda.sync(ctx)?
+                graph.launch()?
+                cuda.finish(ctx, queue)?
+                verify_frame(ctx, outs, frame)?
+            }
+        }?
+    }?
+}
+
+priv fn check_stream_contexts(ctx: cuda.Context, queue_a: cuda.Stream, queue_b: cuda.Stream,
+    base: cuda.DeviceView<f32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let in_a = base.slice(0, 2)?
+    let out_a = base.slice(2, 2)?
+    let in_b = base.slice(4, 2)?
+    let out_b = base.slice(6, 2)?
+    in_a.upload_f32(ctx, [3.0, 5.0])?
+    in_b.upload_f32(ctx, [7.0, 11.0])?
+    cuda.sync(ctx)?
+    cuda.with_native_stream(ctx, queue_a) { sa =>
+        let ca = npp.context(sa)?
+        cuda.with_native_stream(ctx, queue_b) { sb =>
+            let cb = npp.context(sb)?
+            expect_ok(npp.mul_const_f32(ca, in_a, 2.0f32, out_a)?, "stream a")?
+            expect_ok(npp.mul_const_f32(cb, in_b, 3.0f32, out_b)?, "stream b")?
+        }?
+    }?
+    let ra: [f32; 2] = [0.0; 2]
+    let rb: [f32; 2] = [0.0; 2]
+    out_a.download_f32(ctx, mut ra)?
+    out_b.download_f32(ctx, mut rb)?
+    check_f32_slice(ra, [6.0, 10.0], "two-stream a")?
+    check_f32_slice(rb, [21.0, 33.0], "two-stream b")?
+}
+
+priv fn check_two_streams(mut ctx: cuda.Context, queue_a: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    cuda.with_stream(mut ctx) { mut inner, queue_b =>
+        let buf = cuda.allocate_owned<f32>(mut inner, 8, [queue_a, queue_b, cuda.default_stream(inner)])?
+        defer cuda.release_owned(mut inner, move buf)?
+        check_stream_contexts(inner, queue_a, queue_b, buf.get_view())?
+    }?
+}

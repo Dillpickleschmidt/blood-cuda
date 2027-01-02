@@ -1,0 +1,115 @@
+/// Scope reusable CUB sum and flagged-select plans to a live CUDA native stream.
+namespace cub
+
+/// Pair the input sequence and u8 selection flags for flagged compaction.
+@derive(Copy)
+pub struct FlaggedInput<T> {
+    pub values: cuda.DeviceView<T>
+    pub flags: cuda.DeviceView<u8>
+}
+
+/// Pair the compacted output buffer and GPU scalar count for flagged compaction.
+@derive(Copy)
+pub struct SelectOutput<T> {
+    pub values: cuda.DeviceView<T>
+    pub count: cuda.DeviceView<u64>
+}
+
+/// Reusable device-wide sum reduction or prefix scan plan bound to one native stream scope.
+@derive(Copy)
+pub struct SumPlan<T> {
+    priv stream: view cuda.NativeStream
+    priv op: SumOp
+    priv count: u64
+    priv scratch_bytes: u64
+}
+
+/// Reusable device-wide flagged selection plan bound to one native stream scope.
+@derive(Copy)
+pub struct SelectPlan<T> {
+    priv stream: view cuda.NativeStream
+    priv count: u64
+    priv scratch_bytes: u64
+}
+
+pub fn SumPlan.op<T>(plan: SumPlan<T>) -> SumOp { plan.op }
+pub fn SumPlan.count<T>(plan: SumPlan<T>) -> u64 { plan.count }
+pub fn SumPlan.scratch_bytes<T>(plan: SumPlan<T>) -> u64 { plan.scratch_bytes }
+
+pub fn SelectPlan.count<T>(plan: SelectPlan<T>) -> u64 { plan.count }
+pub fn SelectPlan.scratch_bytes<T>(plan: SelectPlan<T>) -> u64 { plan.scratch_bytes }
+
+/// Query temporary storage on the caller stream and return a scoped sum reduction or scan plan.
+/// # Safety
+/// Keep the stream context current on the calling thread for the native stream scope.
+/// # Errors
+/// Rejects non-current contexts, counts outside 1..=MAX_SUM_COUNT, and CUDA Runtime failures.
+pub fn sum<T: Element>(stream: cuda.NativeStream, op: SumOp, count: u64) -> SumPlan<T>
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    stream.check_current()?
+    validate_count(count, MAX_SUM_COUNT)?
+    let bytes = 0u64
+    check(Library.sum(op, T.kind(), 0, mut bytes, 0, 0,
+        count.to_i32(), stream.raw()))?
+    SumPlan<T> { stream, op, count, scratch_bytes: std.num.max(bytes, 1u64) }
+}
+
+/// Query temporary storage on the caller stream and return a scoped flagged-select plan.
+/// # Safety
+/// Keep the stream context current on the calling thread for the native stream scope.
+/// # Errors
+/// Rejects non-current contexts, counts outside 1..=MAX_SELECT_COUNT, and CUDA Runtime failures.
+pub fn select_flagged<T: Element>(stream: cuda.NativeStream, count: u64) -> SelectPlan<T>
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    stream.check_current()?
+    validate_count(count, MAX_SELECT_COUNT)?
+    let bytes = 0u64
+    check(Library.select_flagged(T.kind(), 0, mut bytes, 0, 0, 0, 0,
+        count.to_i64(), stream.raw()))?
+    SelectPlan<T> { stream, count, scratch_bytes: std.num.max(bytes, 1u64) }
+}
+
+/// Queue the planned reduction or prefix scan on the plan stream using caller-provided scratch.
+/// Scans permit the same input and output. Reductions and partial overlaps fail with Overlap.
+/// # Safety
+/// Keep input, output, and scratch exclusive to the plan stream until GPU work finishes.
+/// # Errors
+/// Rejects non-current contexts, invalid, short, misaligned, or overlapping buffers, and CUDA failures.
+pub fn SumPlan.run<T: Element>(plan: SumPlan<T>, input: cuda.DeviceView<T>,
+    output: cuda.DeviceView<T>, scratch: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    plan.stream.check_current()?
+    let out_count = if plan.op is .Reduce { 1u64 } else { plan.count }
+    let src = prepare_view(plan.stream, input, plan.count)?
+    let dst = prepare_view(plan.stream, output, out_count)?
+    let work = prepare_scratch(plan.stream, scratch, plan.scratch_bytes)?
+    if plan.op is .Reduce || src.ptr != dst.ptr {
+        reject_any_overlap(src.range, [dst.range])?
+    }
+    reject_any_overlap(work.range, [src.range, dst.range])?
+    let bytes = plan.scratch_bytes
+    check(Library.sum(plan.op, T.kind(), work.ptr, mut bytes,
+        src.ptr, dst.ptr, plan.count.to_i32(), plan.stream.raw()))?
+}
+
+/// Queue flagged selection and write the compacted items and the count on the GPU.
+/// # Safety
+/// Keep input, flags, output, count, and scratch exclusive to the plan stream until GPU work finishes.
+/// # Errors
+/// Rejects non-current contexts, invalid, short, misaligned, or overlapping buffers, and CUDA failures.
+pub fn SelectPlan.run<T: Element>(plan: SelectPlan<T>, input: FlaggedInput<T>,
+    output: SelectOutput<T>, scratch: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    plan.stream.check_current()?
+    let vals = prepare_view(plan.stream, input.values, plan.count)?
+    let flags = prepare_view(plan.stream, input.flags, plan.count)?
+    let dst = prepare_view(plan.stream, output.values, plan.count)?
+    let selected = prepare_view(plan.stream, output.count, 1)?
+    let work = prepare_scratch(plan.stream, scratch, plan.scratch_bytes)?
+    reject_any_overlap(dst.range, [vals.range, flags.range, selected.range, work.range])?
+    reject_any_overlap(selected.range, [vals.range, flags.range, work.range])?
+    reject_any_overlap(work.range, [vals.range, flags.range])?
+    let bytes = plan.scratch_bytes
+    check(Library.select_flagged(T.kind(), work.ptr, mut bytes,
+        vals.ptr, flags.ptr, dst.ptr, selected.ptr, plan.count.to_i64(), plan.stream.raw()))?
+}

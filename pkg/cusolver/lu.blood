@@ -111,7 +111,7 @@ pub fn with_lu<R, S>(solver: Solver, matrix: cuda.Matrix<R, S>,
     let count = getrf_size(solver.handle, kind, shape, a)?
     let need = lu_work(kind, count, shape)
     let work = prepare_work(solver, workspace, need)?
-    let piv_buf = cuda.slice(workspace, count.to_u64() * elem_bytes(kind), need.aux_bytes)?
+    let piv_buf = cuda.slice(workspace, count.to_u64() * kind.element_bytes(), need.aux_bytes)?
     let ipiv = work.aux_ptr
     getrf_run(solver.handle, GetrfCall { kind, shape, a, ipiv }, work)?
     check_lu_info(read_info(solver.stream, work.info)?)?

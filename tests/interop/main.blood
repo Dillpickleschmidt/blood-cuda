@@ -1,4 +1,4 @@
-/// Check direct native writes and asynchronous work on a nonblocking stream.
+/// Check native stream properties, context ownership, and asynchronous transfers.
 namespace interop
 
 extern service Native {
@@ -87,11 +87,26 @@ priv fn check_transfer(mut ctx: cuda.Context, queue: cuda.Stream)
     cuda.free(mut ctx, data)?
 }
 
+priv fn check_stream_info(stream: cuda.NativeStream, flags: u32)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let info = stream.info()?
+    let uuid = cuda.device_uuid(info.device.ordinal)?
+    expect(uuid != [0u8; 16], "The device UUID must identify a GPU")?
+    expect(info.device.ordinal == 0 && info.flags == flags, "Native stream properties must match the queue")?
+    cuda.with_context(0) { _ =>
+        expect((try stream.check_current()) is .Err(.WrongContext), "A nested context must reject the outer stream")?
+        expect((try stream.info()) is .Err(.WrongContext), "A nested context cannot query the outer stream")?
+    }?
+    stream.check_current()?
+}
+
 priv fn check_stream(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, Native, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    cuda.with_native_stream(ctx, cuda.default_stream(ctx)) { stream => check_stream_info(stream, 0)? }?
     let data = cuda.allocate(mut ctx, 8)?
     let failed = try {
         cuda.with_native_stream(ctx, queue) { stream =>
+            check_stream_info(stream, 1)?
             expect((try stream.device(data, 9)) is .Err(.Bounds), "A native write cannot exceed the buffer")?
             expect(stream.raw() != 0, "Native work must use the nondefault stream")?
             expect(Native.set(stream.device(data, 8)?, 42, 2, stream.raw()) == 0, "The nondefault stream must accept a native fill of both words")?
@@ -118,6 +133,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, cufft.Erro
             try {
                 check_transfer(mut ctx, queue)?
                 check_views(mut ctx, queue)?
+                check_integer_views(mut ctx)?
                 check_stream(mut ctx, queue)?
                 check_reuse(mut ctx, queue)?
                 check_callbacks(mut ctx, queue)?

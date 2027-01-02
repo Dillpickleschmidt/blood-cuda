@@ -1,0 +1,51 @@
+/// Use the CPU LZ4 library for independent raw-block checks.
+namespace test_nvcomp
+
+extern service Lz4Ref {
+    priv fn compress(@ptr src: [u8], @ptr mut dst: [u8], len: i32, capacity: i32)
+        -> i32 = "LZ4_compress_default";
+    priv fn decompress(@ptr src: [u8], @ptr mut dst: [u8], len: i32, capacity: i32)
+        -> i32 = "LZ4_decompress_safe";
+}
+
+@derive(Copy, Eq)
+priv enum Failure { Mismatch, Expected }
+
+@derive(Copy, Eq)
+priv enum CodecMode { Compress, Decompress }
+
+priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
+    if !ok {
+        std.sys.Stdio.eprintln(message)
+        fail .Mismatch
+    }
+}
+
+priv fn host_lz4(mode: CodecMode, src: [u8], max_out: u64) -> Vec<u8>
+    needs { Lz4Ref, std.sys.Stdio } fails { Failure } {
+    let min_ok = if mode is .Compress { 1i32 } else { 0i32 }
+    let out: Vec<u8> = Vec.filled(max_out, 0)
+    let written = {
+        let dst = out.view_of_mut()
+        match mode {
+            .Compress => Lz4Ref.compress(src, mut dst, src.len().to_i32(), max_out.to_i32()),
+            .Decompress => Lz4Ref.decompress(src, mut dst, src.len().to_i32(), max_out.to_i32()),
+        }
+    }
+    expect(written >= min_ok, "liblz4 raw-block codec call must succeed")?
+    out.truncate(written.to_u64())
+    out
+}
+
+priv fn fill_compressible(mut dst: [u8], seed: u8) {
+    for i in 0u64..dst.len() {
+        let block = (i / 64).to_u8()
+        let lane = (i % 16).to_u8()
+        dst[i] = seed.wrapping_add(lane).wrapping_add(block & 3)
+    }
+}
+
+priv fn fill_incompressible(mut dst: [u8], seed: u32) {
+    let rng = std.rand.seeded(seed.to_u64())
+    for i in 0u64..dst.len() { dst[i] = rng.next().to_u8() }
+}

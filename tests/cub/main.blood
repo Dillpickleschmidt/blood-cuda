@@ -1,0 +1,20 @@
+/// Run CUB reduction, scan, and flagged-select verification on streams and CUDA Graphs.
+namespace test_cub
+
+/// # Errors
+/// Fails if any CUB reduction, scan, flagged select, graph replay, context, or validation check fails.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, cub.Error, Failure } {
+    // SAFETY: All device views and scratch allocations stay live until each stream scope finishes.
+    provide { std.Unsafe, cuda.Driver, cub.Library } {
+        cuda.with_context(0) { mut ctx =>
+            cuda.with_stream(mut ctx) { mut inner, queue =>
+                check_all_errors(mut inner, queue)?
+                check_active_ranges_and_large_select(mut inner, queue)?
+                for count in [1u64, 7u64, 70003u64] {
+                    check_size(mut inner, queue, count)?
+                }
+            }?
+        }?
+        std.sys.Stdio.eprintln("GPU CUB reduce, scan, select, graph replay, context, and validation checks passed")
+    }
+}

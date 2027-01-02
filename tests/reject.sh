@@ -15,7 +15,8 @@ reject() {
     reason=$2
     code=$3
     file="tests/$app/invalid.blood"
-    printf 'namespace %s\n%s\n' "$app" "$code" > "$file"
+    namespace=$(sed -n '/^namespace /{p;q;}' "tests/$app/main.blood")
+    printf '%s\n%s\n' "$namespace" "$code" > "$file"
     if blood check --no-color > result 2>&1; then
         echo "Blood accepted an invalid operation ($reason) in $code" >&2
         exit 1
@@ -91,6 +92,11 @@ reject interop type_mismatch '
 priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<f64>, out: cuda.DeviceView<f32>)
     needs { cufft.Library, std.Unsafe } fails { cuda.Error, cufft.Error } {
     cufft.forward_out(plan, data, out)?
+}'
+reject interop type_mismatch '
+priv fn wrong_status(ctx: cuda.Context, data: cuda.DeviceView<u32>) needs { cuda.Driver } fails { cuda.Error } {
+    let status = [-1i32]
+    data.download_i32(ctx, mut status)?
 }'
 reject interop trait_impl '
 priv fn transform(plan: cufft.Plan, data: cuda.DeviceView<u32>)
@@ -223,3 +229,55 @@ priv fn stale(move code: cufftdx.Generated) -> u64 {
     let _ = code.into_lto_ir()
     ir.len()
 }'
+
+reject nvml view_escapes '
+priv fn escape_device(uuid: str) -> Option<nvml.Device> needs { nvml.Library } fails { nvml.Error } {
+    let saved: Option<nvml.Device> = .None
+    nvml.with_session { session => saved = .Some(session.device_by_uuid(uuid)?) }?
+    saved
+}'
+reject nvml sealed_field_read '
+priv fn raw_device(device: nvml.Device) -> u64 { device.handle }'
+
+reject mathdx live_view '
+priv fn stale_philox(move code: mathdx.Generated<mathdx.PhiloxRequirements>) -> u64 {
+    let ir = code.lto_ir()
+    let _ = code.into_lto_ir()
+    ir.len()
+}'
+
+reject cub trait_impl '
+priv fn unsupported(stream: cuda.NativeStream)
+    needs { cuda.Driver, std.Unsafe, cub.Library } fails { cuda.Error, cub.Error } {
+    let _ = cub.sum<f64>(stream, .Reduce, 8)?
+}'
+reject cub view_escapes '
+priv fn escape_sum(ctx: cuda.Context, queue: cuda.Stream) -> Option<cub.SumPlan<f32>>
+    needs { cuda.Driver, std.Unsafe, cub.Library } fails { cuda.Error, cub.Error } {
+    cuda.with_native_stream(ctx, queue) { stream =>
+        .Some(cub.sum<f32>(stream, .Reduce, 8)?)
+    }?
+}'
+
+reject npp trait_impl '
+priv fn unsupported(data: cuda.DeviceView<f32>, spec: npp.ImageSpec) fails { npp.Error } {
+    let _ = npp.image(data, spec)?
+}'
+reject npp view_escapes '
+priv fn escape_context(ctx: cuda.Context, queue: cuda.Stream) -> Option<npp.Context>
+    needs { cuda.Driver, std.Unsafe, npp.Library } fails { cuda.Error, npp.Error } {
+    let saved: Option<npp.Context> = .None
+    cuda.with_native_stream(ctx, queue) { stream => saved = .Some(npp.context(stream)?) }?
+    saved
+}'
+
+reject nvcomp view_escapes '
+priv fn escape_batch(mut ctx: cuda.Context, queue: cuda.Stream, storage: nvcomp.Storage)
+    -> Option<nvcomp.Batch> needs { cuda.Driver, nvcomp.Library, std.Unsafe }
+    fails { cuda.Error, nvcomp.Error } {
+    let saved: Option<nvcomp.Batch> = .None
+    nvcomp.with_batch(mut ctx, queue, storage) { _, batch => saved = .Some(batch) }?
+    saved
+}'
+reject nvcomp sealed_field_read '
+priv fn raw_table(batch: nvcomp.Batch) -> u64 { batch.meta_ptr }'

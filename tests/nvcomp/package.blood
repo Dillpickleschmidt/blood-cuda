@@ -1,0 +1,14 @@
+Package {
+    name: "test_nvcomp"
+    src: "."
+    entry: "test_nvcomp.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "nvcomp", caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["LZ4_compress_default", "LZ4_decompress_safe"]
+        linux: Link { libs: ["lz4"] }
+    }
+}

@@ -1,0 +1,123 @@
+/// Verify NPP stream context ABI, status classification, and pitched image layout rules.
+namespace npp
+
+priv fn sample_stream_info(mp: u32, flags: u32) -> cuda.StreamInfo {
+    let dim = cuda.Dimensions { x: 1024, y: 1024, z: 64 }
+    let limits = cuda.DeviceLimits {
+        multiprocessor_count: mp,
+        warp_size: 32,
+        max_threads_per_block: 1024,
+        max_threads_per_multiprocessor: 1536,
+        max_block_dim: dim,
+        max_grid_dim: dim,
+        max_shared_memory_per_block: 49152,
+        max_shared_memory_per_multiprocessor: 102400,
+        max_registers_per_block: 65536,
+        max_shared_memory_per_block_optin: 101376,
+    }
+    let device = cuda.DeviceInfo {
+        ordinal: 0,
+        name: "mock",
+        compute_capability: cuda.ComputeCapability { major: 12, minor: 0 },
+        total_memory: 1024,
+        supports_memory_pools: true,
+        limits,
+    }
+    cuda.StreamInfo { device, flags }
+}
+
+test "RawStreamContext matches NppStreamContext size, alignment, and field mapping" {
+    std.test.assert_eq("RawStreamContext size matches C NppStreamContext",
+        std.mem.size_of<RawStreamContext>(), 48u64)
+    std.test.assert_eq("RawStreamContext alignment matches C NppStreamContext",
+        std.mem.align_of<RawStreamContext>(), 8u64)
+    let info = sample_stream_info(128, 1)
+    info.device.ordinal = 2
+    info.device.compute_capability.minor = 9
+    let raw = raw_context(42u64, info)?
+    let want = RawStreamContext {
+        stream: 42,
+        device_id: 2,
+        multiprocessor_count: 128,
+        max_threads_per_mp: 1536,
+        max_threads_per_block: 1024,
+        shared_mem_per_block: 49152,
+        cc_major: 12,
+        cc_minor: 9,
+        stream_flags: 1,
+        workspace: 0,
+    }
+    std.test.assert_eq("Mapped fields match NppStreamContext values", raw, want)
+    let bad = try raw_context(0u64, sample_stream_info(std.u32.MAX, 0))
+    std.test.assert_eq("Attribute above i32.MAX is rejected", bad is .Err(.InvalidLayout), true)
+}
+
+test "status classification preserves zero, positive warnings, and negative errors" (seed: u64, mut t: std.Tape) {
+    std.test.assert_eq("Zero status maps to Ok", classify_status(0)?, Outcome.Ok)
+    let warning = 1i32 + t.pick(20000).to_i32()
+    std.test.assert_eq("Positive status preserves warning code",
+        classify_status(warning)?, Outcome.Warning(warning))
+    let neg = -(1i32 + t.pick(10000).to_i32())
+    std.test.assert_eq("Negative status preserves error code",
+        (try classify_status(neg)) is .Err(.Status(c)) && c == neg, true)
+}
+
+test "image layout resolves default tight stride and pitched row spans" (seed: u64, mut t: std.Tape) {
+    let elem = if t.pick(2) == 0 { 1u64 } else { 4u64 }
+    let width = 1i32 + t.pick(64).to_i32()
+    let height = 1i32 + t.pick(64).to_i32()
+    let pad_elems = t.pick(16)
+    let row_bytes = width.to_u64() * elem
+    let stride = (row_bytes + pad_elems * elem).to_i32()
+    let span = (height - 1).to_u64() * stride.to_u64() + row_bytes
+
+    let (tight_stride, tight_span) = resolve_layout(ImageSpec { width, height }, elem,
+        width.to_u64() * height.to_u64() * elem)?
+    std.test.assert_eq("Default stride equals row bytes", tight_stride.to_u64(), row_bytes)
+    std.test.assert_eq("Tight span equals width * height * elem",
+        tight_span, width.to_u64() * height.to_u64() * elem)
+
+    let (pitched_stride, pitched_span) = resolve_layout(
+        ImageSpec { width, height, stride_bytes: stride }, elem, span)?
+    std.test.assert_eq("Pitched layout keeps explicit stride", pitched_stride, stride)
+    std.test.assert_eq("Pitched span reaches the last pixel of the last row", pitched_span, span)
+    std.test.assert_eq("A buffer one byte short is rejected",
+        (try resolve_layout(ImageSpec { width, height, stride_bytes: stride },
+            elem, span - 1)) is .Err(.InvalidLayout), true)
+}
+
+test "image layout rejects bad dimensions, short or misaligned strides, and overflows" {
+    for bad in [
+        ImageSpec { width: 0, height: 4 },
+        ImageSpec { width: 4, height: 0 },
+        ImageSpec { width: -2, height: 4 },
+        ImageSpec { width: 4, height: -1 },
+        ImageSpec { width: 8, height: 4, stride_bytes: -8 },
+        ImageSpec { width: 8, height: 4, stride_bytes: 7 },
+    ] {
+        std.test.assert_eq("Invalid u8 image spec is rejected",
+            (try resolve_layout(bad, 1, 1024)) is .Err(.InvalidLayout), true)
+    }
+    std.test.assert_eq("Unaligned u32 row stride is rejected",
+        (try resolve_layout(ImageSpec { width: 4, height: 2, stride_bytes: 18 },
+            4, 1024)) is .Err(.InvalidLayout), true)
+    std.test.assert_eq("u32 row bytes past i32.MAX is rejected",
+        (try resolve_layout(ImageSpec { width: 600000000, height: 1 },
+            4, std.u64.MAX)) is .Err(.InvalidLayout), true)
+    let (_, single_span) = resolve_layout(ImageSpec { width: 5, height: 1, stride_bytes: 100 }, 1, 5)?
+    std.test.assert_eq("Single-row image accepts exact row bytes with large stride",
+        single_span, 5u64)
+}
+
+test "large label images can wrap the signed NPP scratch size to a small positive value" {
+    check_label_dims(1, 1)?
+    check_label_dims(32767, 16384)?
+    std.test.assert_eq("Zero width is rejected",
+        (try check_label_dims(0, 4)) is .Err(.InvalidLayout), true)
+    std.test.assert_eq("Negative height is rejected",
+        (try check_label_dims(4, -1)) is .Err(.InvalidLayout), true)
+    std.test.assert_eq("Output byte pitch exceeding i32.MAX is rejected",
+        (try check_label_dims(536870912, 1)) is .Err(.InvalidLayout), true)
+    std.test.assert_eq("A 4 GiB label image would return only 8 scratch bytes in NPP 13.3",
+        (try check_label_dims(32768, 32768)) is .Err(.InvalidLayout), true)
+}

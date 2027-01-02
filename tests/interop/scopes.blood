@@ -50,6 +50,29 @@ priv fn check_views(mut ctx: cuda.Context, queue: cuda.Stream)
     expect(stale is .Err(.InvalidBuffer), "Freeing raw storage must invalidate typed slices")?
 }
 
+priv fn check_integer_views(mut ctx: cuda.Context)
+    needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let words = cuda.allocate_typed<u64>(mut ctx, 3)?
+    defer cuda.free(mut ctx, words.raw())?
+    words.upload_u64(ctx, [0u64, 0, std.u64.MAX])?
+    let middle = words.slice(1, 1)?
+    let labels = cuda.device_view<u32>(ctx, middle.raw())?
+    let status = cuda.device_view<i32>(ctx, middle.raw())?
+    labels.upload_u32(ctx, [0xfedcba98u32, 0x12345678])?
+    let too_long = try middle.upload_u64(ctx, [1u64, 2])
+    expect(too_long is .Err(.Bounds), "A transfer must stop at the slice end")?
+    let bits: [u64; 3] = [0; 3]
+    words.download_u64(ctx, mut bits)?
+    expect(bits == [0u64, 0x12345678fedcba98, std.u64.MAX], "A subview must preserve adjacent words")?
+    status.upload_i32(ctx, [-1i32])?
+    let signed: [i32; 2] = [0; 2]
+    status.download_i32(ctx, mut signed)?
+    expect(signed == [-1i32, 0x12345678], "A short status update must keep the second element")?
+    let ids: [u32; 2] = [0; 2]
+    labels.download_u32(ctx, mut ids)?
+    expect(ids == [std.u32.MAX, 0x12345678], "The unsigned view must preserve every status bit")?
+}
+
 @derive(Copy)
 priv enum Exit { Normal, Early, Failure }
 

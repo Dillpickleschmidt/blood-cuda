@@ -1,0 +1,361 @@
+/// Verify mathdx.Philox requirements, reference outputs, reproducibility, and graph replay.
+namespace test_philox
+
+@derive(Copy)
+priv enum Failure {
+    Contract, Support,
+    BitsMismatch, UniformMismatch, NormalMismatch, ReproMismatch, StatsOutOfRange, UnchangedReplay
+}
+
+@derive(Copy)
+priv struct RunSpec {
+    seed: u64
+    subsequence: u64
+    base_offset: u64
+    p0: f32
+    p1: f32
+}
+
+@derive(Copy)
+priv struct RunBuffers {
+    params: cuda.Buffer
+    out: cuda.Buffer
+}
+
+priv const PARAMS_BYTES: u64 = 32
+priv const UNIFORM_TOL: f32 = 1.0e-5
+priv const NORMAL_TOL: f32 = 5.0e-5
+
+priv fn pack_run(run: RunSpec) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.zeroed(PARAMS_BYTES)
+    let dst = data.slice_mut(0, PARAMS_BYTES)
+    std.bytes.store_u64_le_slice(mut dst, 0, run.seed)
+    std.bytes.store_u64_le_slice(mut dst, 8, run.subsequence)
+    std.bytes.store_u64_le_slice(mut dst, 16, run.base_offset)
+    std.bytes.store_u32_le_slice(mut dst, 24, run.p0.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 28, run.p1.to_bits())
+    data
+}
+
+priv fn read_u32(bytes: [u8], word_index: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, word_index * 4)
+}
+
+priv fn read_f32(bytes: [u8], word_index: u64) -> f32 {
+    std.f32.from_bits(read_u32(bytes, word_index))
+}
+
+priv fn verify_quad_words(bytes: [u8], quad_index: u64, want: [u32; 4]) fails { Failure } {
+    for lane in 0u64..4 {
+        if read_u32(bytes, quad_index * 4 + lane) != want[lane] { fail .BitsMismatch }
+    }
+}
+
+priv fn verify_bits_output(bytes: [u8], run: RunSpec, quads: u64) fails { Failure } {
+    for q in 0u64..quads {
+        verify_quad_words(bytes, q, philox_quad(run.seed, run.subsequence, run.base_offset + q))?
+    }
+}
+
+priv fn float_close(got: f32, want: f32, tol: f32) -> bool {
+    got.is_finite() && (got - want).abs() <= tol * (1.0 + want.abs())
+}
+
+priv fn check_float_lane(dist: mathdx.Distribution, got: f32, want: f32, run: RunSpec) fails { Failure } {
+    if dist is .Uniform {
+        if got < run.p0 || got > run.p1 { fail .UniformMismatch }
+        if !float_close(got, want, UNIFORM_TOL) { fail .UniformMismatch }
+        return
+    }
+    if !float_close(got, want, NORMAL_TOL) { fail .NormalMismatch }
+}
+
+priv fn expected_floats(dist: mathdx.Distribution, bits: [u32; 4], run: RunSpec) -> [f32; 4] {
+    if dist is .Uniform {
+        uniform_quad(bits, run.p0, run.p1)
+    } else {
+        normal_quad(bits, run.p0, run.p1)
+    }
+}
+
+priv fn verify_float_output(dist: mathdx.Distribution, bytes: [u8], run: RunSpec, quads: u64) fails { Failure } {
+    for q in 0u64..quads {
+        let bits = philox_quad(run.seed, run.subsequence, run.base_offset + q)
+        let want = expected_floats(dist, bits, run)
+        for lane in 0u64..4 {
+            check_float_lane(dist, read_f32(bytes, q * 4 + lane), want[lane], run)?
+        }
+    }
+}
+
+priv fn verify_output(dist: mathdx.Distribution, bytes: [u8], run: RunSpec, quads: u64) fails { Failure } {
+    if dist is .Bits {
+        verify_bits_output(bytes, run, quads)?
+    } else {
+        verify_float_output(dist, bytes, run, quads)?
+    }
+}
+
+priv fn execute_and_read(target: cuda.Execution, bufs: RunBuffers, run: RunSpec,
+    submit: cuda.Execution -> () fails E) -> Vec<u8>
+    needs { cuda.Driver } fails { cuda.Error, E } {
+    let cfg = pack_run(run)
+    cuda.upload(target.ctx, bufs.params, 0, cfg.view_of())?
+    cuda.sync(target.ctx)?
+    submit(target)?
+    cuda.finish(target.ctx, target.queue)?
+    let host = Vec.filled(cuda.size(bufs.out), 0u8)
+    cuda.download(target.ctx, bufs.out, 0, mut host)?
+    host
+}
+
+priv fn check_direct_and_graph(mut ctx: cuda.Context, dist: mathdx.Distribution, kernel: cuda.BoundKernel)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Failure } {
+    let quads = 64u64
+    let params = cuda.allocate(mut ctx, PARAMS_BYTES)?
+    defer cuda.free(mut ctx, params)?
+    let out = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, out)?
+    let bufs = RunBuffers { params, out }
+    let shape = cuda.Launch { grid_x: 2, block_x: 32 }
+    let args: [cuda.Arg; 4] = [.Device(params), .Device(out), .U32(1), .U32(quads.to_u32())]
+    let runs: [RunSpec; 3] = [
+        RunSpec { seed: 42, subsequence: 7, base_offset: 0, p0: -2.5, p1: 3.5 },
+        RunSpec { seed: 9001, subsequence: 3, base_offset: 19, p0: 10.0, p1: 25.0 },
+        RunSpec { seed: 0x123456789ABCDEF0, subsequence: 511, base_offset: 1000, p0: -5.0, p1: 1.5 }
+    ]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        let direct = execute_and_read(target, bufs, runs[0]) { exec =>
+            kernel.dispatch_on(exec, shape, args)?
+        }?
+        verify_output(dist, direct.view_of(), runs[0], quads)?
+        cuda.with_graph(target, { exec => kernel.dispatch_on(exec, shape, args)? }) { graph =>
+            let replay1 = execute_and_read(target, bufs, runs[1]) { _ => graph.launch()? }?
+            verify_output(dist, replay1.view_of(), runs[1], quads)?
+            if std.bytes.eq(direct.view_of(), replay1.view_of()) { fail .UnchangedReplay }
+            let replay2 = execute_and_read(target, bufs, runs[2]) { _ => graph.launch()? }?
+            verify_output(dist, replay2.view_of(), runs[2], quads)?
+            if std.bytes.eq(replay1.view_of(), replay2.view_of()) { fail .UnchangedReplay }
+        }?
+    }?
+}
+
+priv fn check_reproducibility(mut ctx: cuda.Context, dist: mathdx.Distribution, kernel: cuda.BoundKernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let quads = 64u64
+    let params = cuda.allocate(mut ctx, PARAMS_BYTES)?
+    defer cuda.free(mut ctx, params)?
+    let out = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, out)?
+    let bufs = RunBuffers { params, out }
+    let base = RunSpec { seed: 2027, subsequence: 13, base_offset: 100, p0: -1.5, p1: 2.25 }
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        let one_thread = execute_and_read(target, bufs, base) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 1, block_x: 1 },
+                [.Device(params), .Device(out), .U32(64), .U32(64)])?
+        }?
+        let chunked = execute_and_read(target, bufs, base) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 1, block_x: 8 },
+                [.Device(params), .Device(out), .U32(8), .U32(64)])?
+        }?
+        let flat = execute_and_read(target, bufs, base) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 4, block_x: 16 },
+                [.Device(params), .Device(out), .U32(1), .U32(64)])?
+        }?
+        let grid2d = execute_and_read(target, bufs, base) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 2, grid_y: 2, block_x: 8, block_y: 2 },
+                [.Device(params), .Device(out), .U32(1), .U32(64)])?
+        }?
+        if !std.bytes.eq(one_thread.view_of(), chunked.view_of()) { fail .ReproMismatch }
+        if !std.bytes.eq(one_thread.view_of(), flat.view_of()) { fail .ReproMismatch }
+        if !std.bytes.eq(one_thread.view_of(), grid2d.view_of()) { fail .ReproMismatch }
+        verify_output(dist, one_thread.view_of(), base, quads)?
+        let shifted = RunSpec { base_offset: base.base_offset + 17, ..base }
+        let tail = execute_and_read(target, bufs, shifted) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 1, block_x: 16 },
+                [.Device(params), .Device(out), .U32(1), .U32(16)])?
+        }?
+        let start = 17u64 * 16
+        if !std.bytes.eq(one_thread.view_of()[start..start + 16 * 16], tail.view_of()[0..16 * 16]) {
+            fail .ReproMismatch
+        }
+    }?
+}
+
+priv fn check_known_vectors(mut ctx: cuda.Context, kernel: cuda.BoundKernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let params = cuda.allocate(mut ctx, PARAMS_BYTES)?
+    defer cuda.free(mut ctx, params)?
+    let out = cuda.allocate(mut ctx, 32)?
+    defer cuda.free(mut ctx, out)?
+    let bufs = RunBuffers { params, out }
+    let shape = cuda.Launch { grid_x: 1, block_x: 1 }
+    let args: [cuda.Arg; 4] = [.Device(params), .Device(out), .U32(2), .U32(2)]
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        let z = execute_and_read(target, bufs,
+            RunSpec { seed: 0, subsequence: 0, base_offset: 0, p0: 0.0, p1: 0.0 }) { exec =>
+            kernel.dispatch_on(exec, shape, args)?
+        }?
+        verify_quad_words(z.view_of(), 0, [0x6627e8d5u32, 0xe169c58du32, 0xbc57ac4cu32, 0x9b00dbd8u32])?
+        let ones = execute_and_read(target, bufs,
+            RunSpec { seed: std.u64.MAX, subsequence: std.u64.MAX, base_offset: std.u64.MAX, p0: 0.0, p1: 0.0 }) {
+            exec => kernel.dispatch_on(exec, shape, args)?
+        }?
+        verify_quad_words(ones.view_of(), 0, [0x408f276du32, 0x41c83b0eu32, 0xa20bc7c6u32, 0x6d5451fdu32])?
+    }?
+}
+
+priv fn check_normal_stats(mut ctx: cuda.Context, kernel: cuda.BoundKernel)
+    needs { cuda.Driver } fails { cuda.Error, Failure } {
+    let quads = 1024u64
+    let params = cuda.allocate(mut ctx, PARAMS_BYTES)?
+    defer cuda.free(mut ctx, params)?
+    let out = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, out)?
+    let bufs = RunBuffers { params, out }
+    let run = RunSpec { seed: 777, subsequence: 11, base_offset: 0, p0: 1.5, p1: 2.0 }
+    let bytes: Vec<u8> = []
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        bytes = execute_and_read(target, bufs, run) { exec =>
+            kernel.dispatch_on(exec, cuda.Launch { grid_x: 16, block_x: 64 },
+                [.Device(params), .Device(out), .U32(1), .U32(quads.to_u32())])?
+        }?
+    }?
+    verify_float_output(.Normal, bytes.view_of(), run, quads)?
+    let count = quads * 4
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    for i in 0u64..count {
+        let v = read_f32(bytes.view_of(), i).to_f64()
+        sum += v
+        sum_sq += v * v
+    }
+    let mean = sum / count.to_f64()
+    let variance = sum_sq / count.to_f64() - mean * mean
+    if (mean - 1.5).abs() > 0.15 || (variance - 4.0).abs() > 0.4 { fail .StatsOutOfRange }
+}
+
+priv fn has_valid_requirements(req: mathdx.PhiloxRequirements) -> bool {
+    if req.state_bytes() == 0 || req.state_alignment() == 0 { return false }
+    if req.init_symbol().is_empty() || req.generate_symbol().is_empty() { return false }
+    !req.destroy_symbol().is_empty()
+}
+
+priv fn check_requirements(spec: mathdx.Philox) -> mathdx.Generated<mathdx.PhiloxRequirements>
+    needs { mathdx.Library } fails { mathdx.Error, Failure } {
+    let queried = spec.query()?
+    let code = spec.generate()?
+    let req = code.requirements()
+    if queried != req || req.spec() != spec { fail .Contract }
+    if !has_valid_requirements(req) || code.lto_ir().is_empty() { fail .Contract }
+    code
+}
+
+priv fn check_names(req: mathdx.PhiloxRequirements)
+    needs { nvrtc.Library } fails { mathdx.Error, nvrtc.Error, Failure } {
+    for bad in [
+        "", "1Philox", "bad-name", "blood_mathdx_philox_detail", "uint4", "float4",
+        req.init_symbol().to_owned(), req.generate_symbol().to_owned(), req.destroy_symbol().to_owned()
+    ] {
+        if !((try req.cuda_header(bad)) is .Err(.InvalidIdentifier)) { fail .Contract }
+    }
+    for ok_name in ["next", "state_bytes", "value_type", "outputs_per_call"] {
+        let headers = [nvrtc.Header { name: "alias.cuh", source: req.cuda_header(ok_name)? }]
+        let _ = nvrtc.compile_lto("""
+            #include "alias.cuh"
+            static_assert($ok_name::outputs_per_call == 4u, "expected 4");
+            """, "alias.cu", [], headers)?
+    }
+}
+
+priv fn check_rejections() needs { mathdx.Library } fails { Failure } {
+    for bad in [cuda.ComputeCapability { major: 0, minor: 0 }, cuda.ComputeCapability { major: 8, minor: 10 }] {
+        if !((try mathdx.Philox { target: bad }.query()) is .Err(.InvalidSpec)) { fail .Support }
+    }
+    let legacy = mathdx.Philox { target: cuda.ComputeCapability { major: 6, minor: 0 } }
+    if !((try legacy.query()) is .Err(.Status { status: 1, .. })) { fail .Support }
+    if !((try legacy.generate()) is .Err(.Status { status: 1, .. })) { fail .Support }
+    let unknown = try mathdx.Philox { target: cuda.ComputeCapability { major: 99, minor: 0 } }.query()
+    let .Err(.Status { status: 3, log, .. }) = move unknown else { fail .Support }
+    if log.is_empty() { fail .Support }
+}
+
+priv fn check_multi_header(mut ctx: cuda.Context,
+    bits: mathdx.Generated<mathdx.PhiloxRequirements>,
+    uni: mathdx.Generated<mathdx.PhiloxRequirements>,
+    norm: mathdx.Generated<mathdx.PhiloxRequirements>)
+    needs { cuda.Driver, nvrtc.Library, nvjitlink.Library, std.Unsafe }
+    fails { cuda.Error, nvrtc.Error, nvjitlink.Error, mathdx.Error, Failure } {
+    let kernel = compile_multi(ctx, bits, uni, norm)?
+    let quads = 32u64
+    let b_buf = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, b_buf)?
+    let u_buf = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, u_buf)?
+    let n_buf = cuda.allocate(mut ctx, quads * 16)?
+    defer cuda.free(mut ctx, n_buf)?
+    let seed = 314159u64
+    let subseq = 26u64
+    let offset = 5u64
+    cuda.with_stream(mut ctx) { current, queue =>
+        let exec = cuda.on(current, queue)
+        kernel.dispatch_on(exec, cuda.Launch { grid_x: 1, block_x: 32 }, [
+            .U64(seed), .U64(subseq), .U64(offset),
+            .Device(b_buf), .Device(u_buf), .Device(n_buf), .U32(quads.to_u32())
+        ])?
+        cuda.finish(current, queue)?
+    }?
+    let b_host = Vec.filled(quads * 16, 0u8)
+    let u_host = Vec.filled(quads * 16, 0u8)
+    let n_host = Vec.filled(quads * 16, 0u8)
+    cuda.download(ctx, b_buf, 0, mut b_host)?
+    cuda.download(ctx, u_buf, 0, mut u_host)?
+    cuda.download(ctx, n_buf, 0, mut n_host)?
+    verify_bits_output(b_host.view_of(), RunSpec { seed, subsequence: subseq, base_offset: offset, p0: 0.0, p1: 0.0 }, quads)?
+    verify_float_output(.Uniform, u_host.view_of(), RunSpec { seed, subsequence: subseq, base_offset: offset, p0: -2.5, p1: 3.5 }, quads)?
+    verify_float_output(.Normal, n_host.view_of(), RunSpec { seed, subsequence: subseq, base_offset: offset, p0: 1.25, p1: 0.75 }, quads)?
+}
+
+priv fn run_gpu()
+    needs { std.sys.Stdio, std.Unsafe, cuda.Driver, mathdx.Library, nvrtc.Library, nvjitlink.Library }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    let info = cuda.device_info(0)?
+    let target = info.compute_capability
+    let ver = mathdx.version()?
+    std.sys.Stdio.eprintln("libmathdx ${ver.major}.${ver.minor}.${ver.patch} on ${info.name} SM ${target.major}.${target.minor}")
+    check_rejections()?
+    let bits_code = check_requirements(mathdx.Philox { target, distribution: .Bits })?
+    let uni_code = check_requirements(mathdx.Philox { target, distribution: .Uniform })?
+    let norm_code = check_requirements(mathdx.Philox { target })?
+    check_names(norm_code.requirements())?
+    cuda.with_context(0) { mut ctx =>
+        let bits_k = compile_runner(ctx, bits_code)?
+        check_known_vectors(mut ctx, bits_k)?
+        check_direct_and_graph(mut ctx, .Bits, bits_k)?
+        check_reproducibility(mut ctx, .Bits, bits_k)?
+        let uni_k = compile_runner(ctx, uni_code, .Ptx)?
+        check_direct_and_graph(mut ctx, .Uniform, uni_k)?
+        check_reproducibility(mut ctx, .Uniform, uni_k)?
+        let norm_k = compile_runner(ctx, norm_code)?
+        check_direct_and_graph(mut ctx, .Normal, norm_k)?
+        check_reproducibility(mut ctx, .Normal, norm_k)?
+        check_normal_stats(mut ctx, norm_k)?
+        check_multi_header(mut ctx, bits_code, uni_code, norm_code)?
+    }?
+    let req = norm_code.requirements()
+    std.sys.Stdio.eprintln("Verified Philox4_32 Bits, Uniform, Normal (state=${req.state_bytes()}B align=${req.state_alignment()}B)")
+}
+
+/// # Errors
+/// A CUDA, libmathdx, NVRTC, nvJitLink, or verification check fails.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    // SAFETY: All device buffers are sized for the tested quad counts and live past stream finish.
+    provide { std.Unsafe, cuda.Driver, mathdx.Library, nvrtc.Library, nvjitlink.Library } {
+        run_gpu()?
+    }
+}

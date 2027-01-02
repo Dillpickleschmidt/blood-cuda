@@ -30,7 +30,7 @@ pub fn verify(data: [u8], seed: u64) -> u64 {
 }
 
 @derive(Copy)
-priv enum Failure { Mismatch }
+priv enum Failure { Mismatch, Expected }
 
 priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
     if !ok {
@@ -110,6 +110,48 @@ priv fn check_mapping(mut ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffe
     cuda.unpin(mut ctx, output)?
 }
 
+priv fn check_inspect(mut ctx: cuda.Context, queue: cuda.Stream, gpu: cuda.Buffer)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let host = cuda.pin(mut ctx, queue, 16)?
+    defer cuda.unpin(mut ctx, host)?
+    let output = cuda.pin(mut ctx, queue, 16)?
+    errdefer { let _ = try cuda.unpin(mut ctx, output) }
+    let alias = output
+    let part = cuda.slice(gpu, 0, 16)?
+    let first = 0x1122334411223344u64
+    let second = 0x99aabbccddeeff00u64
+    cuda.fill_pinned(ctx, host) { ptr, bytes =>
+        let dst = std.ffi.MutPtr.from_raw<u64>(ptr)
+        dst.write_at(0, first)
+        dst.write_at(1, second)
+        bytes
+    }?
+    cuda.upload_async(ctx, part, host)?
+    cuda.download_async(ctx, output, part)?
+    let words: Vec<u64> = cuda.inspect_pinned(ctx, output) { ptr, bytes =>
+        expect(bytes == 16, "Inspect must pass the full pinned byte length")?
+        expect((try cuda.inspect_pinned(ctx, alias) { _, n => n }) is .Err(.InvalidBuffer),
+            "An alias must not re-enter inspect_pinned")?
+        expect((try cuda.upload_async(ctx, part, alias)) is .Err(.InvalidBuffer),
+            "An alias must not transfer during inspect_pinned")?
+        let src = std.ffi.Ptr.from_raw<u64>(ptr)
+        let out: Vec<u64> = [src.read_at(0), src.read_at(1)]
+        out
+    }?
+    expect(words.len() == 2 && words[0] == first && words[1] == second,
+        "Inspect must return the typed words read from the completed download")?
+    let failed = try {
+        let _: u64 = cuda.inspect_pinned(ctx, output) { _, _ => fail .Expected }?
+        false
+    } catch { Failure.Expected => true, _ => ? }
+    let low = cuda.inspect_pinned(ctx, output) { ptr, _ => std.ffi.Ptr.from_raw<u32>(ptr).read() }?
+    expect(failed && low == 0x11223344u32,
+        "A callback error must restore access and leave the pinned bytes intact")?
+    cuda.unpin(mut ctx, output)?
+    expect((try cuda.inspect_pinned(ctx, output) { _, n => n }) is .Err(.InvalidBuffer),
+        "Inspect must reject an unpinned allocation")?
+}
+
 pub fn main() needs { std.sys.Stdio } fails { cuda.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver, Native } {
@@ -119,6 +161,7 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, Failure } {
             let gpu = cuda.allocate(mut ctx, BYTES)?
             check_slices(mut ctx, queue, gpu)?
             check_mapping(mut ctx, queue, gpu)?
+            check_inspect(mut ctx, queue, gpu)?
             cuda.free(mut ctx, gpu)?
         }
     }

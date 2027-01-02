@@ -1,0 +1,210 @@
+/// Load libnvidia-ml.so.1 dynamically and scope every handle to one init and shutdown pair.
+namespace nvml
+
+priv const RTLD_NOW: i32 = 2
+priv const VERSION_BUFFER_BYTES: u64 = 80
+
+pub extern service Library {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn lookup(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(lib: u64) -> i32 = "dlclose";
+    @indirect priv fn init(fp: u64) -> i32;
+    @indirect priv fn shutdown(fp: u64) -> i32;
+    @indirect priv fn error_string(fp: u64, status: i32) -> Option<std.ffi.CStr>;
+    @indirect priv fn system_string(fp: u64, @ptr mut out: [u8], len: u32) -> i32;
+    @indirect priv fn device_count(fp: u64, mut count: u32) -> i32;
+    @indirect priv fn device_by_index(fp: u64, index: u32, mut handle: u64) -> i32;
+    @indirect priv fn device_by_uuid(fp: u64, uuid: std.ffi.CStr, mut handle: u64) -> i32;
+    @indirect priv fn device_by_uuid_v(fp: u64, uuid: RawUuidV1, mut handle: u64) -> i32;
+    @indirect priv fn device_string(fp: u64, device: u64, @ptr mut out: [u8], len: u32) -> i32;
+    @indirect priv fn power_usage(fp: u64, device: u64, mut milliwatts: u32) -> i32;
+    @indirect priv fn memory_info(fp: u64, device: u64, mut info: RawMemoryV1) -> i32;
+    @indirect priv fn memory_info_v2(fp: u64, device: u64, mut info: RawMemoryV2) -> i32;
+    @indirect priv fn temperature(fp: u64, device: u64, sensor: i32, mut celsius: u32) -> i32;
+    @indirect priv fn temperature_v(fp: u64, device: u64, mut info: RawTemperature) -> i32;
+    @indirect priv fn utilization(fp: u64, device: u64, mut rates: RawUtilization) -> i32;
+}
+
+priv struct Functions {
+    shutdown: u64
+    error_string: u64
+    nvml_version: u64
+    driver_version: u64
+    device_count: u64
+    device_by_index: u64
+    device_by_uuid: u64
+    device_by_uuid_v: u64
+    device_uuid: u64
+    device_name: u64
+    power_usage: u64
+    memory_info: u64
+    memory_info_v2: u64
+    temperature: u64
+    temperature_v: u64
+    utilization: u64
+}
+
+/// One successful nvmlInit_v2 call requires one nvmlShutdown call.
+pub linear struct Session {
+    priv api: Functions
+}
+
+priv fn open_library() -> u64 needs { Library } fails { Error } {
+    let lib = Library.open(c"libnvidia-ml.so.1", RTLD_NOW)
+    if lib == 0 { fail .Unavailable }
+    lib
+}
+
+priv fn resolve(lib: u64, name: std.ffi.CStr) -> u64 needs { Library } fails { Error } {
+    let fp = Library.lookup(lib, name)
+    if fp == 0 { fail .MissingSymbol(name.to_str() ?? "") }
+    fp
+}
+
+priv fn require_symbol(fp: u64, name: str) -> u64 fails { Error } {
+    if fp == 0 { fail .MissingSymbol(name.clone()) }
+    fp
+}
+
+priv fn load_functions(lib: u64, shutdown: u64) -> Functions needs { Library } {
+    Functions {
+        shutdown,
+        error_string: Library.lookup(lib, c"nvmlErrorString"),
+        nvml_version: Library.lookup(lib, c"nvmlSystemGetNVMLVersion"),
+        driver_version: Library.lookup(lib, c"nvmlSystemGetDriverVersion"),
+        device_count: Library.lookup(lib, c"nvmlDeviceGetCount_v2"),
+        device_by_index: Library.lookup(lib, c"nvmlDeviceGetHandleByIndex_v2"),
+        device_by_uuid: Library.lookup(lib, c"nvmlDeviceGetHandleByUUID"),
+        device_by_uuid_v: Library.lookup(lib, c"nvmlDeviceGetHandleByUUIDV"),
+        device_uuid: Library.lookup(lib, c"nvmlDeviceGetUUID"),
+        device_name: Library.lookup(lib, c"nvmlDeviceGetName"),
+        power_usage: Library.lookup(lib, c"nvmlDeviceGetPowerUsage"),
+        memory_info: Library.lookup(lib, c"nvmlDeviceGetMemoryInfo"),
+        memory_info_v2: Library.lookup(lib, c"nvmlDeviceGetMemoryInfo_v2"),
+        temperature: Library.lookup(lib, c"nvmlDeviceGetTemperature"),
+        temperature_v: Library.lookup(lib, c"nvmlDeviceGetTemperatureV"),
+        utilization: Library.lookup(lib, c"nvmlDeviceGetUtilizationRates"),
+    }
+}
+
+priv fn status_message(error_fn: u64, status: i32) -> str needs { Library } {
+    if error_fn == 0 { return "" }
+    let .Some(text) = Library.error_string(error_fn, status) else { return "" }
+    text.to_str() ?? ""
+}
+
+priv fn check(error_fn: u64, operation: str, status: i32) needs { Library } fails { Error } {
+    if status == NVML_SUCCESS { return }
+    map_status(operation, status, status_message(error_fn, status))?
+}
+
+priv fn shutdown_session(move session: Session) needs { Library } fails { Error } {
+    let Session { api } = move session
+    check(api.error_string, "nvmlShutdown", Library.shutdown(api.shutdown))?
+}
+
+priv fn read_system_string(session: Session, fp: u64, name: str) -> str
+    needs { Library } fails { Error } {
+    let func = require_symbol(fp, name)?
+    let out = std.bytes.Bytes.with_capacity(VERSION_BUFFER_BYTES)
+    out.resize(VERSION_BUFFER_BYTES, 255)
+    {
+        let dst = out.slice_mut(0, VERSION_BUFFER_BYTES)
+        check(session.api.error_string, name,
+            Library.system_string(func, mut dst, VERSION_BUFFER_BYTES.to_u32()))?
+    }
+    decode_c_buffer(move out)?
+}
+
+/// Initialize NVML, run body with the live session, and shut NVML down on return or failure.
+/// # Errors
+/// Fails when libnvidia-ml.so.1 cannot load, init or shutdown fails, or body fails.
+/// When body and shutdown both fail, shutdown still runs and body's error propagates.
+pub fn with_session<T>(body: Session -> T fails E) -> T needs { Library } fails { Error, E } {
+    let lib = open_library()?
+    defer { let _ = Library.close(lib) }
+    let init_fn = resolve(lib, c"nvmlInit_v2")?
+    let shutdown_fn = resolve(lib, c"nvmlShutdown")?
+    let api = load_functions(lib, shutdown_fn)
+    check(api.error_string, "nvmlInit_v2", Library.init(init_fn))?
+    let session = Session { api }
+    defer shutdown_session(move session)?
+    body(session)?
+}
+
+/// Read the NVML library and NVIDIA driver version strings.
+/// # Errors
+/// Fails when a version symbol is missing, NVML rejects the query, or the string is malformed.
+pub fn Session.versions(session: Session) -> Versions needs { Library } fails { Error } {
+    Versions {
+        nvml: read_system_string(session, session.api.nvml_version, "nvmlSystemGetNVMLVersion")?,
+        driver: read_system_string(session, session.api.driver_version, "nvmlSystemGetDriverVersion")?,
+    }
+}
+
+/// Return the number of GPUs visible to NVML.
+/// # Errors
+/// Fails when nvmlDeviceGetCount_v2 is missing or NVML rejects the query.
+pub fn Session.device_count(session: Session) -> u32 needs { Library } fails { Error } {
+    let func = require_symbol(session.api.device_count, "nvmlDeviceGetCount_v2")?
+    let count = 0u32
+    check(session.api.error_string, "nvmlDeviceGetCount_v2", Library.device_count(func, mut count))?
+    count
+}
+
+/// Discover the stable UUID and product name of each GPU visible to NVML.
+/// Order is the NVML enumeration order and must not be treated as a CUDA device ordinal.
+/// # Errors
+/// Fails when discovery symbols are missing, a device is inaccessible, or identity text is malformed.
+pub fn Session.devices(session: Session) -> Vec<DeviceIdentity> needs { Library } fails { Error } {
+    let count = session.device_count()?
+    let by_index = require_symbol(session.api.device_by_index, "nvmlDeviceGetHandleByIndex_v2")?
+    let out: Vec<DeviceIdentity> = Vec.with_capacity(count.to_u64())
+    for index in 0u32..count {
+        let handle = 0u64
+        check(session.api.error_string, "nvmlDeviceGetHandleByIndex_v2",
+            Library.device_by_index(by_index, index, mut handle))?
+        if handle == 0 { fail .InvalidResponse }
+        let device = Device { session, handle }
+        out.push(device.identity()?)
+    }
+    out
+}
+
+/// Look up a GPU or MIG instance by its NVML UUID string.
+/// The handle borrows the session and cannot escape with_session.
+/// # Errors
+/// A UUID with no characters or with a NUL byte returns InvalidArgument. NVML can reject the lookup.
+pub fn Session.device_by_uuid(session: Session, uuid: str) -> Device
+    needs { Library } fails { Error } {
+    if uuid.is_empty() { fail .InvalidArgument }
+    let func = require_symbol(session.api.device_by_uuid, "nvmlDeviceGetHandleByUUID")?
+    let handle = 0u64
+    provide { std.mem.Arena } {
+        let c_uuid = try { std.ffi.CStr.from_str(uuid)? }
+            catch { std.Malformed { .. } => fail .InvalidArgument }
+        check(session.api.error_string, "nvmlDeviceGetHandleByUUID",
+            Library.device_by_uuid(func, c_uuid, mut handle))?
+    }
+    if handle == 0 { fail .InvalidResponse }
+    Device { session, handle }
+}
+
+/// Look up a GPU or MIG instance by its binary UUID.
+/// The handle borrows the session and cannot escape with_session.
+/// # Errors
+/// Fails when nvmlDeviceGetHandleByUUIDV is missing, no GPU matches, or NVML rejects the query.
+pub fn Session.device_by_binary_uuid(session: Session, uuid: [u8; 16]) -> Device
+    needs { Library } fails { Error } {
+    let func = require_symbol(session.api.device_by_uuid_v, "nvmlDeviceGetHandleByUUIDV")?
+    let raw = RawUuidV1 {
+        version: struct_version<RawUuidV1>(1),
+        uuid_type: NVML_UUID_TYPE_BINARY,
+        bytes: uuid,
+    }
+    let handle = 0u64
+    check(session.api.error_string, "nvmlDeviceGetHandleByUUIDV",
+        Library.device_by_uuid_v(func, raw, mut handle))?
+    if handle == 0 { fail .InvalidResponse }
+    Device { session, handle }
+}

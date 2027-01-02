@@ -1,0 +1,84 @@
+/// Run checked 1D float32 NPPS vector operations on a scoped NPP stream.
+namespace npp
+
+@derive(Copy, Eq)
+pub enum ThresholdOp {
+    Less
+    Greater
+}
+
+/// Threshold comparison, cutoff level, and replacement value for float32 signals.
+@derive(Copy, Eq)
+pub struct Threshold {
+    pub op: ThresholdOp
+    pub level: f32
+    pub replacement: f32
+}
+
+priv fn signal_bytes(src: cuda.DeviceView<f32>, dst: cuda.DeviceView<f32>) -> u64 fails { Error } {
+    let bytes = cuda.size(src.raw())
+    if bytes == 0 || bytes != cuda.size(dst.raw()) { fail .InvalidLayout }
+    bytes
+}
+
+priv fn resolve_signal_pair(ctx: Context, src: cuda.DeviceView<f32>,
+    dst: cuda.DeviceView<f32>) -> (u64, u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    ctx.stream.check_current()?
+    let bytes = signal_bytes(src, dst)?
+    if cuda.overlaps(dst.raw(), src.raw()) { fail .Overlap }
+    (ctx.stream.device(src.raw(), bytes)?, ctx.stream.device(dst.raw(), bytes)?)
+}
+
+/// Multiply two float32 signals element by element into a disjoint output signal.
+/// # Safety
+/// Keep all device views valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, empty or mismatched lengths, destination overlap,
+/// invalid buffers, or negative NPP status codes.
+pub fn mul_f32(ctx: Context, src1: cuda.DeviceView<f32>, src2: cuda.DeviceView<f32>,
+    dst: cuda.DeviceView<f32>) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    ctx.stream.check_current()?
+    let bytes = signal_bytes(src1, dst)?
+    if bytes != cuda.size(src2.raw()) { fail .InvalidLayout }
+    if cuda.overlaps(dst.raw(), src1.raw()) || cuda.overlaps(dst.raw(), src2.raw()) {
+        fail .Overlap
+    }
+    let p1 = ctx.stream.device(src1.raw(), bytes)?
+    let p2 = ctx.stream.device(src2.raw(), bytes)?
+    let out = ctx.stream.device(dst.raw(), bytes)?
+    classify_status(Library.mul_32f(p1, p2, out, src1.len(), move ctx.raw))?
+}
+
+/// Multiply a float32 signal by a constant factor into a disjoint output signal.
+/// # Safety
+/// Keep both device views valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, empty or mismatched lengths, overlap, invalid buffers,
+/// or negative NPP status codes.
+pub fn mul_const_f32(ctx: Context, src: cuda.DeviceView<f32>, factor: f32,
+    dst: cuda.DeviceView<f32>) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let (p, out) = resolve_signal_pair(ctx, src, dst)?
+    classify_status(Library.mul_c_32f(p, factor, out, src.len(), move ctx.raw))?
+}
+
+/// Replace float32 samples that satisfy rule.op against rule.level with rule.replacement.
+/// # Safety
+/// Keep both device views valid until the owning stream drains.
+/// # Errors
+/// Fails on wrong context, empty or mismatched lengths, overlap, invalid buffers,
+/// or negative NPP status codes.
+pub fn threshold_replace_f32(ctx: Context, src: cuda.DeviceView<f32>, dst: cuda.DeviceView<f32>,
+    rule: Threshold) -> Outcome
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let (p, out) = resolve_signal_pair(ctx, src, dst)?
+    let status = match rule.op {
+        .Less => Library.threshold_lt_val_32f(p, out, src.len(), rule.level,
+            rule.replacement, move ctx.raw),
+        .Greater => Library.threshold_gt_val_32f(p, out, src.len(), rule.level,
+            rule.replacement, move ctx.raw),
+    }
+    classify_status(status)?
+}

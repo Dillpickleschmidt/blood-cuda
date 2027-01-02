@@ -1,0 +1,237 @@
+/// Query and generate paired block Cholesky factorization and solve device functions.
+namespace mathdx
+
+/// Specify a column-major lower-triangular block Cholesky factorization and solve.
+/// Leave threads unset to use a common block dimension chosen from cuSolverDx.
+@derive(Copy, Eq)
+pub struct Cholesky {
+    pub target: BlockTarget
+    pub order: u32
+    pub right_hand_sides: u32 = 1
+    pub kind: cuda.Number = .Real32
+    pub threads: Option<u32> = .None
+}
+
+/// Checked block layout, shared storage size, and device symbols for one Cholesky spec.
+@derive(Eq)
+pub struct CholeskyRequirements {
+    priv spec: Cholesky
+    priv block: Block
+    priv factor_symbol: str
+    priv solve_symbol: str
+}
+
+/// Owned LTO IR for both device functions and the universal cuSolverDx fatbin.
+pub struct CholeskyCode {
+    priv layout: CholeskyRequirements
+    priv ir: Vec<u8>
+    priv library: Vec<u8>
+}
+
+pub fn CholeskyRequirements.spec(req: CholeskyRequirements) -> Cholesky { req.spec }
+
+pub fn CholeskyRequirements.threads(req: CholeskyRequirements) -> cuda.Dimensions { req.block.threads }
+
+pub fn CholeskyRequirements.shared_bytes(req: CholeskyRequirements) -> u32 { req.block.bytes }
+
+pub fn CholeskyRequirements.factor_symbol(req: CholeskyRequirements) -> view str { req.factor_symbol[..] }
+
+pub fn CholeskyRequirements.solve_symbol(req: CholeskyRequirements) -> view str { req.solve_symbol[..] }
+
+/// Build a launch configuration with one cooperating block per problem.
+/// # Errors
+/// InvalidBatch indicates an empty batch or a grid that exceeds the CUDA limit.
+pub fn CholeskyRequirements.launch(req: CholeskyRequirements, batch: u64) -> cuda.Launch fails { Error } {
+    launch(req.block, batch)?
+}
+
+pub fn CholeskyCode.requirements(code: CholeskyCode) -> view CholeskyRequirements { code.layout }
+
+pub fn CholeskyCode.lto_ir(code: CholeskyCode) -> [u8] { code.ir.view_of() }
+
+pub fn CholeskyCode.fatbin(code: CholeskyCode) -> [u8] { code.library.view_of() }
+
+priv const CHOLESKY_OP_SIZE: i32 = 0
+priv const CHOLESKY_OP_TYPE: i32 = 1
+priv const CHOLESKY_OP_PRECISION: i32 = 2
+priv const CHOLESKY_OP_SM: i32 = 3
+priv const CHOLESKY_OP_EXECUTION: i32 = 4
+priv const CHOLESKY_OP_BLOCK_DIM: i32 = 5
+priv const CHOLESKY_OP_API: i32 = 6
+priv const CHOLESKY_OP_FUNCTION: i32 = 7
+priv const CHOLESKY_OP_ARRANGEMENT: i32 = 8
+priv const CHOLESKY_OP_FILL_MODE: i32 = 9
+priv const CHOLESKY_OP_LEADING_DIMENSION: i32 = 13
+priv const CHOLESKY_OP_BATCHES: i32 = 14
+priv const CHOLESKY_OP_ABI: i32 = 16
+
+priv const CHOLESKY_API_SMEM: i64 = 0
+priv const CHOLESKY_FN_POTRF: i64 = 2
+priv const CHOLESKY_FN_POTRS: i64 = 3
+priv const CHOLESKY_ARRANGEMENT_COL_MAJOR: i64 = 0
+priv const CHOLESKY_FILL_LOWER: i64 = 1
+priv const CHOLESKY_ABI_NATIVE: i64 = 0
+
+priv const CHOLESKY_TRAIT_SYMBOL: i32 = 2
+priv const CHOLESKY_TRAIT_WORKSPACE: i32 = 12
+priv const CHOLESKY_DETAIL: str = "blood_mathdx_cholesky_detail"
+
+@derive(Copy)
+priv struct CholeskyPlan {
+    sm: i64
+    bytes: u32
+}
+
+priv fn cholesky_plan(spec: Cholesky) -> CholeskyPlan fails { Error } {
+    let sm = architecture(spec.target.capability)?
+    let a_bytes = aligned_matrix_bytes(spec.kind, spec.order, spec.order)?
+    let b_bytes = aligned_matrix_bytes(spec.kind, spec.order, spec.right_hand_sides)?
+    let total = STORAGE_ALIGNMENT.to_u64() + a_bytes + b_bytes
+    check_block(spec.target, spec.threads, total)?
+    CholeskyPlan { sm, bytes: total.to_u32() }
+}
+
+priv fn cholesky_common_dim(first: cuda.Dimensions, second: cuda.Dimensions) -> cuda.Dimensions {
+    let a = first.x.to_u64() * first.y.to_u64() * first.z.to_u64()
+    let b = second.x.to_u64() * second.y.to_u64() * second.z.to_u64()
+    if a >= b { first } else { second }
+}
+
+priv fn cholesky_configure(d: Descriptor, spec: Cholesky, function: i64, dim: Option<cuda.Dimensions>)
+    needs { Library } fails { Error } {
+    let n = spec.order.to_i64()
+    if function == CHOLESKY_FN_POTRF {
+        set_values(d, CHOLESKY_OP_SIZE, [n])?
+        set_values(d, CHOLESKY_OP_LEADING_DIMENSION, [n])?
+        set_values(d, CHOLESKY_OP_ARRANGEMENT, [CHOLESKY_ARRANGEMENT_COL_MAJOR])?
+    } else {
+        set_values(d, CHOLESKY_OP_SIZE, [n, n, spec.right_hand_sides.to_i64()])?
+        set_values(d, CHOLESKY_OP_LEADING_DIMENSION, [n, n])?
+        set_values(d, CHOLESKY_OP_ARRANGEMENT, [CHOLESKY_ARRANGEMENT_COL_MAJOR, CHOLESKY_ARRANGEMENT_COL_MAJOR])?
+    }
+    operators(d, [
+        (CHOLESKY_OP_TYPE, data_type(spec.kind)),
+        (CHOLESKY_OP_PRECISION, precision(spec.kind)),
+        (CHOLESKY_OP_SM, d.sm),
+        (CHOLESKY_OP_EXECUTION, EXECUTION_BLOCK),
+        (CHOLESKY_OP_API, CHOLESKY_API_SMEM),
+        (CHOLESKY_OP_FUNCTION, function),
+        (CHOLESKY_OP_FILL_MODE, CHOLESKY_FILL_LOWER),
+        (CHOLESKY_OP_BATCHES, 1),
+        (CHOLESKY_OP_ABI, CHOLESKY_ABI_NATIVE),
+    ])?
+    if dim is .Some(t) {
+        set_values(d, CHOLESKY_OP_BLOCK_DIM, [t.x.to_i64(), t.y.to_i64(), t.z.to_i64()])?
+    }
+}
+
+priv fn cholesky_checked(first: Descriptor, second: Descriptor, spec: Cholesky, block: Block)
+    -> CholeskyRequirements needs { Library } fails { Error } {
+    let dim = block.threads
+    cholesky_configure(first, spec, CHOLESKY_FN_POTRF, .Some(dim))?
+    cholesky_configure(second, spec, CHOLESKY_FN_POTRS, .Some(dim))?
+    let a = dimensions(first)?
+    let b = dimensions(second)?
+    if a != dim || b != dim { fail .InvalidTraits }
+    if scalar(first, CHOLESKY_TRAIT_WORKSPACE)? != 0 { fail .Unsupported }
+    if scalar(second, CHOLESKY_TRAIT_WORKSPACE)? != 0 { fail .Unsupported }
+    let factor_symbol = symbol(first, CHOLESKY_TRAIT_SYMBOL)?
+    let solve_symbol = symbol(second, CHOLESKY_TRAIT_SYMBOL)?
+    if factor_symbol == solve_symbol { fail .InvalidTraits }
+    CholeskyRequirements { spec, block, factor_symbol, solve_symbol }
+}
+
+priv fn cholesky_resolve_dim(lib: Handle, plan: CholeskyPlan, spec: Cholesky) -> cuda.Dimensions
+    needs { Library } fails { Error } {
+    if spec.threads is .Some(n) {
+        return cuda.Dimensions { x: n, y: 1, z: 1 }
+    }
+    with_descriptor(lib, .Solver, plan.sm) { first =>
+        with_descriptor(lib, .Solver, plan.sm) { second =>
+            cholesky_configure(first, spec, CHOLESKY_FN_POTRF, .None)?
+            cholesky_configure(second, spec, CHOLESKY_FN_POTRS, .None)?
+            cholesky_common_dim(dimensions(first)?, dimensions(second)?)
+        }?
+    }?
+}
+
+priv fn with_cholesky<T>(spec: Cholesky,
+    body: (Descriptor, Descriptor, move CholeskyRequirements) -> T from {} fails E) -> T from {}
+    needs { Library } fails { Error, E } {
+    let plan = cholesky_plan(spec)?
+    with_library { lib =>
+        let block = Block { threads: cholesky_resolve_dim(lib, plan, spec)?, bytes: plan.bytes }
+        with_descriptor(lib, .Solver, plan.sm) { first =>
+            with_descriptor(lib, .Solver, plan.sm) { second =>
+                let layout = cholesky_checked(first, second, spec, block)?
+                body(first, second, move layout)?
+            }?
+        }?
+    }?
+}
+
+/// Check support and return block layout, shared storage size, and device symbols without code generation.
+/// # Errors
+/// InvalidSpec, Unsupported, InvalidTraits, Library setup, or native cuSolverDx status failures stop the query.
+pub fn Cholesky.query(spec: Cholesky) -> CholeskyRequirements needs { Library } fails { Error } {
+    with_cholesky(spec) { _, _, move layout => layout }?
+}
+
+/// Generate paired POTRF and POTRS LTO IR and the universal cuSolverDx fatbin from matching descriptors.
+/// # Errors
+/// Query validation, LTO compilation, or universal fatbin extraction can fail.
+pub fn Cholesky.generate(spec: Cholesky) -> CholeskyCode needs { Library } fails { Error } {
+    with_cholesky(spec) { first, second, move layout =>
+        let ir = compile(first, .Some(second))?
+        let library = read_code(first.lib, first.raw, "cusolverdxGetUniversalFATBIN")?
+        if (try cuda.validate_fatbin(library.view_of())) is .Err(_) { fail .InvalidCode }
+        CholeskyCode { layout, ir, library }
+    }?
+}
+
+/// Generate a CUDA C++ header defining Storage, factor(storage), and solve(storage).
+/// Allocate Storage in 16-byte aligned shared memory, fill lower-triangular column-major a and b,
+/// and synchronize before factor, between factor and solve, and before reading b.
+/// Every thread in the block must call factor, check storage.info == 0 uniformly, and then call solve.
+/// # Errors
+/// InvalidIdentifier rejects a name that fails cuda.is_cpp17_identifier or matches a device symbol,
+/// the element type, or blood_mathdx_cholesky_detail.
+pub fn CholeskyRequirements.cuda_header(req: CholeskyRequirements, name: str = "Cholesky") -> str fails { Error } {
+    if !cuda.is_cpp17_identifier(name) || name == CHOLESKY_DETAIL { fail .InvalidIdentifier }
+    if name == req.factor_symbol || name == req.solve_symbol { fail .InvalidIdentifier }
+    let value = value_type(req.spec.kind)
+    if name == value { fail .InvalidIdentifier }
+    let order = req.spec.order
+    let rhs = req.spec.right_hand_sides
+    let a_elements = order.to_u64() * order.to_u64()
+    let b_elements = order.to_u64() * rhs.to_u64()
+    let bytes = req.block.bytes
+    """
+        #pragma once
+        extern "C" __device__ void ${req.factor_symbol}($value*, int*);
+        extern "C" __device__ void ${req.solve_symbol}(const $value*, $value*);
+        namespace $CHOLESKY_DETAIL {
+            struct ${name}_cholesky {
+                using value_type = $value;
+                static constexpr unsigned order = $order;
+                static constexpr unsigned right_hand_sides = $rhs;
+                static constexpr unsigned a_elements = $a_elements;
+                static constexpr unsigned b_elements = $b_elements;
+                static constexpr unsigned shared_bytes = $bytes;
+                struct alignas($STORAGE_ALIGNMENT) Storage {
+                    int info;
+                    alignas($STORAGE_ALIGNMENT) value_type a[$a_elements];
+                    alignas($STORAGE_ALIGNMENT) value_type b[$b_elements];
+                };
+                static_assert(sizeof(Storage) == $bytes, "Unexpected Cholesky shared storage size");
+                static __device__ __forceinline__ void factor(Storage& storage) {
+                    ::${req.factor_symbol}(storage.a, &storage.info);
+                }
+                static __device__ __forceinline__ void solve(Storage& storage) {
+                    ::${req.solve_symbol}(storage.a, storage.b);
+                }
+            };
+        }
+        using $name = ::${CHOLESKY_DETAIL}::${name}_cholesky;
+        """
+}
