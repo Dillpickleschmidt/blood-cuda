@@ -195,10 +195,12 @@ priv fn destroy(handle: u64) needs { Library } fails { Error } {
 priv fn with_handle(target: cuda.Execution, mode: i32,
     body: (cuda.NativeStream, u64) -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let handle = 0u64
-    defer destroy(handle)?
+    let owned = 0u64
+    defer destroy(owned)?
     cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        let handle = 0u64
         check(Library.create(mut handle))?
+        owned = handle
         check(Library.stream(handle, stream.raw()))?
         check(Library.pointer_mode(handle, mode))?
         body(stream, handle)?
