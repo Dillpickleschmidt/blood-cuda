@@ -4,32 +4,35 @@
 
 Select a Blood package to see its operations. ❌ means this repository has no binding for that API.
 
-| NVIDIA API                                                             | Blood package                | Purpose                                                 |
-| ---------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------- |
-| [CUDA Driver](https://docs.nvidia.com/cuda/cuda-driver-api/index.html) | ✅ [`cuda`](#cuda-driver)    | Devices, memory, kernels, streams, events, and graphs   |
-| [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html)                 | ✅ [`nvrtc`](#nvrtc)         | Compile CUDA C++ at runtime                             |
-| [nvJitLink](https://docs.nvidia.com/cuda/nvjitlink/index.html)         | ✅ [`nvjitlink`](#nvjitlink) | Link LTO IR and fatbins at runtime                      |
-| [cuFFTDx](https://docs.nvidia.com/cuda/libmathdx/cufftdx.html)         | 🟡 [`cufftdx`](#cufftdx)     | Generate an FFT device function for a caller kernel     |
-| [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)         | Fourier transforms                                      |
-| [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)       | Matrix and vector operations                            |
-| [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)   | Dense matrix factorizations and solves                  |
-| [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)         | Identity and read-only GPU telemetry                    |
-| [NVTX](https://nvidia.github.io/NVTX/)                                 | 🟡 [`nvtx`](nvtx.md)         | Markers and nested thread ranges                        |
-| CUDA Runtime (`cudart`)                                                | ❌                           | Runtime calls such as `cudaMalloc`                      |
-| nvFatbin                                                               | ❌                           | Build fatbins at runtime                                |
-| NVBLAS                                                                 | ❌                           | Run CPU BLAS calls on the GPU                           |
-| cuRAND                                                                 | ❌                           | Random number generation                                |
-| cuBLASLt                                                               | ❌                           | Matrix multiplication with custom layouts and epilogues |
-| cuSPARSE                                                               | ❌                           | Sparse matrix operations                                |
-| cuSPARSELt                                                             | ❌                           | Structured sparse matrix multiplication                 |
-| cuDSS                                                                  | ❌                           | Sparse direct solves                                    |
-| cuTENSOR                                                               | ❌                           | Tensor contractions and reductions                      |
-| NCCL                                                                   | ❌                           | Communication between GPUs                              |
-| cuDNN                                                                  | ❌                           | Neural network operations                               |
-| NPP                                                                    | ❌                           | Image and signal processing                             |
-| nvJPEG                                                                 | ❌                           | JPEG encoding and decoding                              |
-| cuFile                                                                 | ❌                           | Direct transfers between storage and GPU memory         |
-| CUPTI                                                                  | ❌                           | Profiling and tracing                                   |
+| NVIDIA API                                                             | Blood package                           | Purpose                                                 |
+| ---------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------- |
+| [CUDA Driver](https://docs.nvidia.com/cuda/cuda-driver-api/index.html) | ✅ [`cuda`](#cuda-driver)               | Devices, memory, kernels, streams, events, and graphs   |
+| [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html)                 | ✅ [`nvrtc`](#nvrtc)                    | Compile CUDA C++ at runtime                             |
+| [nvJitLink](https://docs.nvidia.com/cuda/nvjitlink/index.html)         | ✅ [`nvjitlink`](#nvjitlink)            | Link LTO IR and fatbins at runtime                      |
+| [cuFFTDx](https://docs.nvidia.com/cuda/libmathdx/cufftdx.html)         | 🟡 [`cufftdx`](#cufftdx)                | Generate an FFT device function for a caller kernel     |
+| [cuRANDDx](https://docs.nvidia.com/cuda/libmathdx/curanddx.html)       | 🟡 [`mathdx`](mathdx.md#philox)         | Philox4x32-10 bits, uniform and normal samples          |
+| [cuBLASDx](https://docs.nvidia.com/cuda/libmathdx/cublasdx.html)       | 🟡 [`mathdx`](mathdx.md#block-matrices) | Block matrix multiplication                             |
+| [cuSolverDx](https://docs.nvidia.com/cuda/libmathdx/cusolverdx.html)   | 🟡 [`mathdx`](mathdx.md#block-matrices) | Block Cholesky factorization and solve                  |
+| [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)                    | Fourier transforms                                      |
+| [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)                  | Matrix and vector operations                            |
+| [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)              | Dense matrix factorizations and solves                  |
+| [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)                    | Identity and read-only GPU telemetry                    |
+| [NVTX](https://nvidia.github.io/NVTX/)                                 | 🟡 [`nvtx`](nvtx.md)                    | Markers and nested thread ranges                        |
+| CUDA Runtime (`cudart`)                                                | ❌                                      | Runtime calls such as `cudaMalloc`                      |
+| nvFatbin                                                               | ❌                                      | Build fatbins at runtime                                |
+| NVBLAS                                                                 | ❌                                      | Run CPU BLAS calls on the GPU                           |
+| cuRAND                                                                 | ❌                                      | Random number generation                                |
+| cuBLASLt                                                               | ❌                                      | Matrix multiplication with custom layouts and epilogues |
+| cuSPARSE                                                               | ❌                                      | Sparse matrix operations                                |
+| cuSPARSELt                                                             | ❌                                      | Structured sparse matrix multiplication                 |
+| cuDSS                                                                  | ❌                                      | Sparse direct solves                                    |
+| cuTENSOR                                                               | ❌                                      | Tensor contractions and reductions                      |
+| NCCL                                                                   | ❌                                      | Communication between GPUs                              |
+| cuDNN                                                                  | ❌                                      | Neural network operations                               |
+| NPP                                                                    | ❌                                      | Image and signal processing                             |
+| nvJPEG                                                                 | ❌                                      | JPEG encoding and decoding                              |
+| cuFile                                                                 | ❌                                      | Direct transfers between storage and GPU memory         |
+| CUPTI                                                                  | ❌                                      | Profiling and tracing                                   |
 
 ## Operation coverage
 

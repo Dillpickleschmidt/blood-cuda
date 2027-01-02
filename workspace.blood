@@ -12,6 +12,7 @@ Workspace {
         "tests/philox",
         "tests/gemm",
         "tests/cholesky",
+        "examples/block_solve",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",

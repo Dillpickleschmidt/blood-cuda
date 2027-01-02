@@ -146,7 +146,7 @@ The linker can leave external calls in PTX. The driver rejects unresolved calls 
 `Image.load` and `cuda.load_cubin` require `std.Unsafe`. Load only trusted images.
 For a saved CUBIN, call `cuda.load_cubin(ctx, bytes)`.
 It checks the CUDA ELF header, and the driver takes no length. Supply the complete file.
-See the [link test](../tests/nvjitlink/main.blood) and the [cuFFTDx guide](cufftdx.md).
+See the [link test](../tests/nvjitlink/main.blood), the [cuFFTDx guide](cufftdx.md), and the [device math example](mathdx.md).
 
 ## Launch a kernel in Blood
 

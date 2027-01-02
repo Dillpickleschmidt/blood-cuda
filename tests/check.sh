@@ -28,10 +28,10 @@ done
 if [ -n "${MATHDX_LIB_ROOT:-}" ]; then
     sh tests/cufftdx/run.sh
     if [ -e "$MATHDX_LIB_ROOT/lib/libmathdx.so.0.5.0" ]; then
-        for suite in philox gemm cholesky; do
+        for suite in philox gemm cholesky block_solve; do
             sh tests/device_math.sh "$suite"
         done
     else
-        echo "Skip device math tests. These tests need libmathdx 0.5.0."
+        echo "Skip Philox, GEMM and Cholesky. These tests need libmathdx 0.5.0."
     fi
 fi

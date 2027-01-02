@@ -1,0 +1,202 @@
+/// Compose cuRANDDx Philox, cuBLASDx GEMM, and cuSolverDx Cholesky in one CUDA kernel.
+namespace block_solve
+
+priv const ORDER: u32 = 8
+priv const BATCH: u32 = 4
+priv const THREADS: u32 = 64
+priv const SOLVE_TOL: f32 = 1.0e-4
+priv const SEEDS: [u64; 2] = [0x51a7f3c9d2e4b817u64, 0x9e3779b97f4a7c15u64]
+
+@derive(Copy)
+priv enum Failure {
+    IncompatibleLayout,
+    NonPositiveDefinite,
+    SolutionMismatch
+}
+
+priv const KERNEL_SOURCE: str = """
+    #include "philox.cuh"
+    #include "gemm.cuh"
+    #include "cholesky.cuh"
+
+    static_assert(Gemm::rows == Cholesky::order && Gemm::columns == Cholesky::order,
+                  "GEMM output must match Cholesky order");
+    static_assert(Cholesky::right_hand_sides == 1, "Single right-hand side expected");
+    static_assert(Gemm::b_elements % Philox::outputs_per_call == 0,
+                  "X element count must be a multiple of 4");
+    static_assert(Gemm::shared_bytes % alignof(Cholesky::Storage) == 0,
+                  "Cholesky storage must remain 16-byte aligned");
+
+    extern "C" __global__ void block_solve(unsigned long long seed,
+                                           float* x_out,
+                                           int* infos) {
+        extern __shared__ __align__(16) char raw[];
+        auto& gemm = *reinterpret_cast<Gemm::Storage*>(raw);
+        auto& solver = *reinterpret_cast<Cholesky::Storage*>(raw + Gemm::shared_bytes);
+
+        unsigned tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        unsigned stride = blockDim.x * blockDim.y * blockDim.z;
+        unsigned block_id = blockIdx.x;
+        unsigned long long vec_base = (unsigned long long)block_id * Cholesky::order;
+
+        constexpr unsigned quads = Gemm::b_elements / Philox::outputs_per_call;
+        for (unsigned q = tid; q < quads; q += stride) {
+            Philox rng(seed, block_id, q);
+            float4 sample = rng.next(-1.0f, 1.0f);
+            float vals[4] = {sample.x, sample.y, sample.z, sample.w};
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned idx = q * 4 + j;
+                unsigned row_x = idx % Gemm::inner;
+                unsigned col_x = idx / Gemm::inner;
+                gemm.b[idx] = vals[j];
+                gemm.a[col_x + row_x * Gemm::rows] = vals[j];
+            }
+        }
+        for (unsigned i = tid; i < Gemm::c_elements; i += stride) {
+            unsigned row = i % Gemm::rows;
+            unsigned col = i / Gemm::rows;
+            gemm.c[i] = (row == col) ? 1.0f : 0.0f;
+        }
+        __syncthreads();
+
+        Gemm::execute(1.0f, gemm, 1.0f);
+        __syncthreads();
+
+        if (tid == 0) solver.info = -1;
+        for (unsigned i = tid; i < Cholesky::a_elements; i += stride) {
+            solver.a[i] = gemm.c[i];
+        }
+        for (unsigned row = tid; row < Cholesky::order; row += stride) {
+            float sum = 0.0f;
+            for (unsigned col = 0; col < Cholesky::order; ++col) {
+                unsigned lo_row = (row >= col) ? row : col;
+                unsigned lo_col = (row >= col) ? col : row;
+                sum += gemm.c[lo_row + lo_col * Cholesky::order] * float(1 + block_id + col);
+            }
+            solver.b[row] = sum;
+        }
+        __syncthreads();
+
+        Cholesky::factor(solver);
+        __syncthreads();
+        int info = solver.info;
+        if (info == 0) {
+            Cholesky::solve(solver);
+            __syncthreads();
+            for (unsigned i = tid; i < Cholesky::b_elements; i += stride) {
+                x_out[vec_base + i] = solver.b[i];
+            }
+        }
+        if (tid == 0) infos[block_id] = info;
+    }
+    """
+
+priv struct Prepared {
+    image: nvjitlink.Image
+    launch: cuda.Launch
+}
+
+priv fn build_launch(target: mathdx.BlockTarget, gemm: mathdx.GemmRequirements,
+    cholesky: mathdx.CholeskyRequirements) -> cuda.Launch fails { Failure } {
+    let threads = gemm.threads()
+    if threads != cholesky.threads() { fail .IncompatibleLayout }
+    let shared_bytes = gemm.shared_bytes().to_u64() + cholesky.shared_bytes().to_u64()
+    if shared_bytes > target.max_shared_bytes.to_u64() { fail .IncompatibleLayout }
+    cuda.Launch {
+        grid_x: BATCH,
+        block_x: threads.x,
+        block_y: threads.y,
+        block_z: threads.z,
+        shared_bytes: shared_bytes.to_u32()
+    }
+}
+
+priv fn prepare(target: mathdx.BlockTarget) -> Prepared
+    needs { mathdx.Library, nvrtc.Library, nvjitlink.Library }
+    fails { mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    let philox = mathdx.Philox { target: target.capability, distribution: .Uniform }.generate()?
+    let gemm = mathdx.Gemm {
+        target, rows: ORDER, columns: ORDER, inner: ORDER, kind: .Real32, threads: .Some(THREADS)
+    }.generate()?
+    let cholesky = mathdx.Cholesky {
+        target, order: ORDER, right_hand_sides: 1, kind: .Real32, threads: .Some(THREADS)
+    }.generate()?
+    let launch = build_launch(target, gemm.requirements(), cholesky.requirements())?
+    let headers = [
+        nvrtc.Header { name: "philox.cuh", source: philox.requirements().cuda_header()? },
+        nvrtc.Header { name: "gemm.cuh", source: gemm.requirements().cuda_header()? },
+        nvrtc.Header { name: "cholesky.cuh", source: cholesky.requirements().cuda_header()? }
+    ]
+    let options = ["-arch=compute_${target.capability.major}${target.capability.minor}"]
+    let caller = nvrtc.compile_lto(KERNEL_SOURCE, "block_solve.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "block_solve", ir: caller.ir },
+        nvjitlink.Input { name: "philox", ir: philox.lto_ir() },
+        nvjitlink.Input { name: "gemm", ir: gemm.lto_ir() },
+        nvjitlink.Input { name: "cholesky", ir: cholesky.lto_ir() }
+    ]
+    let libraries = [nvjitlink.Fatbin { name: "cusolverdx", data: cholesky.fatbin() }]
+    let flags = ["-optimize-unused-variables", "-kernels-used=block_solve"]
+    let program = nvjitlink.Program { ir: inputs, libraries }
+    let image = program.link(target.capability, .Cubin, flags)?
+    Prepared { image, launch }
+}
+
+priv fn check_factorizations(infos: [u8]) fails { Failure } {
+    for batch in 0u64..BATCH.to_u64() {
+        if std.bytes.load_u32_le(infos, batch * 4) != 0 { fail .NonPositiveDefinite }
+    }
+}
+
+priv fn max_solution_error(solutions: [f32]) -> f32 fails { Failure } {
+    let max_err = 0.0f32
+    let n = ORDER.to_u64()
+    for i in 0u64..solutions.len() {
+        let want = (1 + i / n + i % n).to_f32()
+        let err = (solutions[i] - want).abs()
+        if !err.is_finite() || err > SOLVE_TOL * want { fail .SolutionMismatch }
+        if err > max_err { max_err = err }
+    }
+    max_err
+}
+
+priv fn execute(mut ctx: cuda.Context, prepared: Prepared)
+    needs { cuda.Driver, std.Unsafe, std.sys.Stdio } fails { cuda.Error, Failure } {
+    let module = prepared.image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"block_solve")?
+    cuda.set_max_dynamic_shared_bytes(ctx, entry, prepared.launch.shared_bytes)?
+    let kernel = cuda.bind(ctx, entry, [.U64, .Device, .Device])?
+    let count = BATCH.to_u64() * ORDER.to_u64()
+    let solutions = cuda.allocate_typed<f32>(mut ctx, count)?
+    defer cuda.free(mut ctx, solutions.raw())?
+    let infos = cuda.allocate_typed<i32>(mut ctx, BATCH.to_u64())?
+    defer cuda.free(mut ctx, infos.raw())?
+    let values = Vec.filled(count, 0.0f32)
+    let status = Vec.filled(BATCH.to_u64() * 4, 0u8)
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        for seed in SEEDS {
+            let args: [cuda.Arg; 3] = [.U64(seed), .Device(solutions.raw()), .Device(infos.raw())]
+            kernel.dispatch_on(target, prepared.launch, args)?
+            cuda.finish(current, queue)?
+            cuda.download(current, infos.raw(), 0, mut status)?
+            check_factorizations(status)?
+            solutions.download_f32(current, mut values)?
+            let max_err = max_solution_error(values)?
+            std.sys.Stdio.eprintln("Solved $BATCH x ${ORDER}x${ORDER} systems (seed=$seed, max_err=$max_err)")
+        }
+    }?
+}
+
+/// # Errors
+/// Fails when libmathdx, NVRTC, nvJitLink, CUDA, layout checks, or solution verification fail.
+pub fn main() needs { std.sys.Stdio }
+    fails { cuda.Error, mathdx.Error, nvrtc.Error, nvjitlink.Error, Failure } {
+    // SAFETY: Buffers hold all batch elements and stay allocated until the stream finishes.
+    provide { std.Unsafe, cuda.Driver, mathdx.Library, nvrtc.Library, nvjitlink.Library } {
+        let info = cuda.device_info(0)?
+        let target = mathdx.BlockTarget.from_device(info)
+        let prepared = prepare(target)?
+        cuda.with_context(0) { mut ctx => execute(mut ctx, prepared)? }?
+    }
+}

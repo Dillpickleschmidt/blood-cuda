@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 case "$1" in
     philox|gemm|cholesky) entry="test_$1.main" ;;
+    block_solve) entry="block_solve.main" ;;
     *) exit 2 ;;
 esac
 shift
