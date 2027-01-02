@@ -112,15 +112,6 @@ priv fn check_same_dims<A, B>(a: Image<A>, b: Image<B>) fails { Error } {
     if a.width != b.width || a.height != b.height { fail .InvalidLayout }
 }
 
-priv fn check_disjoint_buffers(buffers: [cuda.Buffer]) fails { Error } {
-    let n = buffers.len()
-    for i in 0u64..n {
-        for j in (i + 1)..n {
-            if cuda.overlaps(buffers[i], buffers[j]) { fail .Overlap }
-        }
-    }
-}
-
 priv fn resolve_image_pair<A, B>(ctx: Context, src: Image<A>, dst: Image<B>) -> (u64, u64)
     needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
     ctx.stream.check_current()?
@@ -221,7 +212,7 @@ pub fn label_markers_uf(ctx: Context, src: Image<u8>, dst: Image<u32>,
     let draw = dst.data.raw()
     if options.scratch.len() < need { fail .ScratchTooSmall(need) }
     let scratch = options.scratch.slice(0, need)?.raw()
-    check_disjoint_buffers([sraw, draw, scratch])?
+    if cuda.any_overlap([sraw, draw, scratch]) { fail .Overlap }
     let src_ptr = ctx.stream.device(sraw, cuda.size(sraw))?
     let dst_ptr = ctx.stream.device(draw, cuda.size(draw))?
     let scratch_ptr = ctx.stream.device(scratch, need)?

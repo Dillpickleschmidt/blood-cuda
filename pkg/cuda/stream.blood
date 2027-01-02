@@ -225,6 +225,9 @@ pub fn NativeStream.check_current(stream: NativeStream) needs { Driver } fails {
     check_current(stream.ctx)?
 }
 
+/// Return the device ordinal used to create this stream's context.
+pub fn NativeStream.device_ordinal(stream: NativeStream) -> i32 { stream.ctx.ordinal }
+
 /// Query the device and stream flags once before a batch of native operations.
 /// # Errors
 /// The context is not current, cuStreamGetFlags is missing, or a driver query fails.
@@ -233,7 +236,7 @@ pub fn NativeStream.info(stream: NativeStream) -> StreamInfo needs { Driver } fa
     let lib = stream.ctx.lib
     let flags = 0u32
     check(Driver.stream_flags(symbol(lib, c"cuStreamGetFlags")?, stream.queue.handle, mut flags))?
-    StreamInfo { device: read_device_info(lib, stream.ctx.ordinal)?, flags }
+    StreamInfo { device: read_device_info(lib, stream.device_ordinal())?, flags }
 }
 
 /// # Safety

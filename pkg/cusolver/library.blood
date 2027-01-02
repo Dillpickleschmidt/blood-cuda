@@ -125,15 +125,6 @@ priv struct WorkArea {
 @derive(Copy)
 priv struct FactorScope {}
 
-priv fn elem_bytes(kind: cuda.Number) -> u64 {
-    match kind {
-        .Real32 => 4,
-        .Real64 => 8,
-        .Complex32 => 8,
-        .Complex64 => 16,
-    }
-}
-
 priv fn real_bytes(kind: cuda.Number) -> u64 {
     match kind {
         .Real32 => 4,
@@ -182,12 +173,7 @@ priv fn unit_vector<R, S>(vec: cuda.Vector<R, S>, expected: i32) fails { Error }
 }
 
 priv fn check_disjoint(buffers: [cuda.Buffer]) fails { Error } {
-    let n = buffers.len()
-    for i in 0u64..n {
-        for j in (i + 1)..n {
-            if cuda.overlaps(buffers[i], buffers[j]) { fail .InvalidLayout }
-        }
-    }
+    if cuda.any_overlap(buffers) { fail .InvalidLayout }
 }
 
 @derive(Copy)
@@ -199,7 +185,7 @@ priv struct WorkNeed {
 
 priv fn work_bytes(need: WorkNeed) -> u64 fails { Error } {
     if need.count < 0 { fail .InvalidLayout }
-    need.count.to_u64() * elem_bytes(need.kind) + need.aux_bytes + INFO_BYTES
+    need.count.to_u64() * need.kind.element_bytes() + need.aux_bytes + INFO_BYTES
 }
 
 /// # Safety
@@ -220,7 +206,7 @@ priv fn prepare_work(solver: Solver, workspace: cuda.Buffer, need: WorkNeed) -> 
     needs { std.Unsafe } fails { cuda.Error, Error } {
     let total = work_bytes(need)?
     let ptr = workspace_base(solver.stream, workspace, total)?
-    let align = elem_bytes(need.kind)
+    let align = need.kind.element_bytes()
     if ptr % align != 0 { fail .InvalidLayout }
     let aux_ptr = if need.aux_bytes == 0 { 0u64 } else { ptr + need.count.to_u64() * align }
     let offset = total - INFO_BYTES

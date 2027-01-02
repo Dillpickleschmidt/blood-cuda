@@ -61,25 +61,16 @@ priv fn validate_region(ctx: cuda.Context, data: cuda.DeviceView<u8>, bytes: u64
     Region { ptr, range }
 }
 
-priv fn check_disjoint(buffers: [cuda.Buffer]) fails { Error } {
-    let n = buffers.len()
-    for i in 0u64..n {
-        for j in (i + 1)..n {
-            if cuda.overlaps(buffers[i], buffers[j]) { fail .Overlap }
-        }
-    }
-}
-
 priv fn bind_storage(ctx: cuda.Context, storage: Storage) -> BoundStorage fails { cuda.Error, Error } {
     let req = storage.requirements
     let uncompressed = validate_region(ctx, storage.uncompressed, req.total_uncompressed, req.align.uncompressed)?
     let compressed = validate_region(ctx, storage.compressed, req.total_compressed, req.align.compressed)?
     if storage.decompressed is .Some(dst) {
         let decompressed = validate_region(ctx, dst, req.total_uncompressed, req.align.uncompressed)?
-        check_disjoint([uncompressed.range, compressed.range, decompressed.range])?
+        if cuda.any_overlap([uncompressed.range, compressed.range, decompressed.range]) { fail .Overlap }
         return BoundStorage { uncompressed, compressed, decompressed }
     }
-    check_disjoint([uncompressed.range, compressed.range])?
+    if cuda.overlaps(uncompressed.range, compressed.range) { fail .Overlap }
     BoundStorage { uncompressed, compressed, decompressed: uncompressed }
 }
 

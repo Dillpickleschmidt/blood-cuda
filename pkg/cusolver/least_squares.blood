@@ -89,7 +89,7 @@ priv fn prepare_gels_work(solver: Solver, workspace: cuda.Buffer, kind: cuda.Num
     needs { std.Unsafe } fails { cuda.Error, Error } {
     let total = gels_bytes(bytes)?
     let ptr = workspace_base(solver.stream, workspace, total)?
-    if ptr % elem_bytes(kind) != 0 { fail .InvalidLayout }
+    if ptr % kind.element_bytes() != 0 { fail .InvalidLayout }
     let offset = total - INFO_BYTES
     let info = cuda.slice(workspace, offset, INFO_BYTES)?
     GelsWork { ptr, bytes, info, info_ptr: ptr + offset }

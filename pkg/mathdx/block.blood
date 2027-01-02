@@ -36,10 +36,6 @@ priv fn value_type(kind: cuda.Number) -> str {
     match kind { .Real32 => "float", .Real64 => "double", .Complex32 => "float2", .Complex64 => "double2" }
 }
 
-priv fn element_bytes(kind: cuda.Number) -> u64 {
-    match kind { .Real32 => 4, .Real64 | .Complex32 => 8, .Complex64 => 16 }
-}
-
 priv const STORAGE_ALIGNMENT: u32 = 16
 
 priv fn aligned_matrix_bytes(kind: cuda.Number, leading: u32, columns: u32) -> u64 fails { Error } {
@@ -47,7 +43,7 @@ priv fn aligned_matrix_bytes(kind: cuda.Number, leading: u32, columns: u32) -> u
     let count = leading.to_u64() * columns.to_u64()
     if count > std.u32.MAX.to_u64() { fail .Unsupported }
     let mask = STORAGE_ALIGNMENT.to_u64() - 1
-    (count * element_bytes(kind) + mask) & ~mask
+    (count * kind.element_bytes() + mask) & ~mask
 }
 
 priv fn check_block(target: BlockTarget, threads: Option<u32>, bytes: u64) fails { Error } {

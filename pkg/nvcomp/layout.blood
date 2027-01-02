@@ -165,10 +165,10 @@ priv fn query_alignments(lib: u64) -> Alignments needs { Library } fails { Error
 /// # Safety
 /// Call only with a live native stream whose context is current on the calling thread.
 /// # Errors
-/// Fails if stream device info cannot be read, byte totals overflow, or nvCOMP queries fail.
+/// Fails if the context is not current, byte totals overflow, or nvCOMP queries fail.
 priv fn query_stream_profile(lib: u64, stream: cuda.NativeStream, spec: Spec) -> TempProfile
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
-    let info = stream.info()?
+    stream.check_current()?
     let total = checked_mul(spec.chunk_count, spec.chunk_bytes)?
     let comp_temp = 0u64
     let decomp_temp = 0u64
@@ -178,13 +178,13 @@ priv fn query_stream_profile(lib: u64, stream: cuda.NativeStream, spec: Spec) ->
     let decompress_temp_bytes = resolve(lib, c"nvcompBatchedLZ4DecompressGetTempSize")?
     check(Library.decompress_temp_bytes(decompress_temp_bytes, spec.chunk_count, spec.chunk_bytes, move DecompressOptions {},
         mut decomp_temp, total, stream.raw()))?
-    TempProfile { device_ordinal: info.device.ordinal, comp_temp, decomp_temp }
+    TempProfile { device_ordinal: stream.device_ordinal(), comp_temp, decomp_temp }
 }
 
 /// # Safety
 /// Call only with a live native stream whose context is current on the calling thread.
 /// # Errors
-/// Fails if stream device info cannot be read, nvCOMP temp-size query fails, or requirements differ.
+/// Fails if the context is not current, a size query fails, or requirements differ.
 priv fn verify_requirements(lib: u64, stream: cuda.NativeStream, req: Requirements)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
     let actual = query_stream_profile(lib, stream, req.spec_value)?

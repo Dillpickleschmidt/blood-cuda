@@ -92,9 +92,9 @@ priv fn gemm_check_arrangement(d: Descriptor) needs { Library } fails { Error } 
 
 priv fn gemm_check_alignment(d: Descriptor, kind: cuda.Number) needs { Library } fails { Error } {
     let align = triple(d, GEMM_TRAIT_ALIGNMENT)?
-    let min_align = element_bytes(kind).to_u32()
+    let min_align = kind.element_bytes().to_u32()
     for value in align {
-        if (value & (value - 1)) != 0 || value < min_align { fail .InvalidTraits }
+        if value.popcount() != 1 || value < min_align { fail .InvalidTraits }
         if value > STORAGE_ALIGNMENT { fail .Unsupported }
     }
 }

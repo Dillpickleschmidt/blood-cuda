@@ -18,6 +18,15 @@ pub struct Complex<R> { pub re: R, pub im: R }
 @derive(Copy, Eq)
 pub enum Number { Real32, Real64, Complex32, Complex64 }
 
+pub fn Number.element_bytes(kind: Number) -> u64 {
+    match kind {
+        .Real32 => std.mem.size_of<f32>(),
+        .Real64 => std.mem.size_of<f64>(),
+        .Complex32 => std.mem.size_of<Complex<f32>>(),
+        .Complex64 => std.mem.size_of<Complex<f64>>(),
+    }
+}
+
 /// Count the stride in matrix elements. Zero selects consecutive matrices.
 @derive(Copy)
 pub struct Shape {

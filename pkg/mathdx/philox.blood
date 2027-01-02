@@ -99,8 +99,7 @@ priv fn philox_configure(d: Descriptor, spec: Philox) needs { Library } fails { 
 priv fn philox_valid_layout(bytes: u64, alignment: u64) -> bool {
     let limit = std.u32.MAX.to_u64()
     if bytes == 0 || bytes > limit { return false }
-    if alignment == 0 || alignment > limit { return false }
-    (alignment & (alignment - 1)) == 0
+    alignment <= limit && alignment.popcount() == 1
 }
 
 priv fn philox_distinct_symbols(init: str, gen: str, destroy: str) -> bool {

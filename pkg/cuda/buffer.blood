@@ -97,6 +97,17 @@ pub fn overlaps(a: Buffer, b: Buffer) -> bool {
         a.start < b.start + b.capacity && b.start < a.start + a.capacity
 }
 
+/// Return true if two nonempty ranges in the same allocation share a byte.
+pub fn any_overlap(buffers: [Buffer]) -> bool {
+    let n = buffers.len()
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            if overlaps(buffers[i], buffers[j]) { return true }
+        }
+    }
+    false
+}
+
 pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
     let ptr = address(ctx, dst)?
     if dst.capacity > 0 {
