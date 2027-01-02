@@ -190,6 +190,7 @@ Inside `provide { std.Unsafe }`, provide `cuda.Driver` and the service in the ta
 
 | Operation                                                                         | Package                         | Service            | Example manifest                          |
 | --------------------------------------------------------------------------------- | ------------------------------- | ------------------ | ----------------------------------------- |
+| [Random samples](curand.md)                                                       | [pkg/curand](../pkg/curand)     | `curand.Library`   | [cuRAND](../tests/curand/package.blood)   |
 | [Fourier transforms](#run-cufft)                                                  | [pkg/cufft](../pkg/cufft)       | `cufft.Library`    | [cuFFT](../tests/interop/package.blood)   |
 | [Matrix and vector operations](#run-cublas-operations)                            | [pkg/cublas](../pkg/cublas)     | `cublas.Library`   | [cuBLAS](../tests/blas/package.blood)     |
 | [Dense factorizations and solves](#factor-and-solve-dense-matrices-with-cusolver) | [pkg/cusolver](../pkg/cusolver) | `cusolver.Library` | [cuSOLVER](../tests/solver/package.blood) |
@@ -358,6 +359,7 @@ sh tests/toolkit.sh joint
 sh tests/toolkit.sh rtc
 sh tests/toolkit.sh jit
 sh tests/toolkit.sh cub
+sh tests/toolkit.sh curand
 sh tests/toolkit.sh npp
 ```
 

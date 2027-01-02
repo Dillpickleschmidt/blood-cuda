@@ -1,0 +1,22 @@
+Package {
+    name: "curand"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "curandCreateGenerator",
+            "curandDestroyGenerator",
+            "curandSetStream",
+            "curandSetPseudoRandomGeneratorSeed",
+            "curandSetGeneratorOffset",
+            "curandGenerateSeeds",
+            "curandGenerate",
+            "curandGenerateUniform",
+            "curandGenerateUniformDouble",
+            "curandGenerateNormal",
+            "curandGenerateNormalDouble"
+        ]
+        linux: Link { libs: ["curand"] }
+    }
+}

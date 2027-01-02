@@ -21,10 +21,10 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [nvCOMP](https://docs.nvidia.com/cuda/nvcomp/index.html)               | 🟡 [`nvcomp`](nvcomp.md)                | Batch compression and decompression of raw LZ4 blocks   |
 | [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)                    | Identity and read-only GPU telemetry                    |
 | [NVTX](https://nvidia.github.io/NVTX/)                                 | 🟡 [`nvtx`](nvtx.md)                    | Markers and nested thread ranges                        |
+| [cuRAND](https://docs.nvidia.com/cuda/curand/index.html)               | 🟡 [`curand`](curand.md)                | Fill device buffers from a host Philox generator        |
 | CUDA Runtime (`cudart`)                                                | ❌                                      | Runtime calls such as `cudaMalloc`                      |
 | nvFatbin                                                               | ❌                                      | Build fatbins at runtime                                |
 | NVBLAS                                                                 | ❌                                      | Run CPU BLAS calls on the GPU                           |
-| cuRAND                                                                 | ❌                                      | Random number generation                                |
 | cuBLASLt                                                               | ❌                                      | Matrix multiplication with custom layouts and epilogues |
 | cuSPARSE                                                               | ❌                                      | Sparse matrix operations                                |
 | cuSPARSELt                                                             | ❌                                      | Structured sparse matrix multiplication                 |

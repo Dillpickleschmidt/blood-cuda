@@ -1,0 +1,112 @@
+/// Check Philox output, stream ordering, and graph replay on the GPU.
+namespace test_curand
+
+@derive(Copy)
+priv enum Failure { Seed, Offset, Replay, Uniform, Normal, Length, Context }
+
+priv fn draws(target: cuda.Execution, words: cuda.DeviceView<u32>, seed: u64, offset: u64)
+    -> Vec<u32> needs { cuda.Driver, curand.Library, std.Unsafe } fails { cuda.Error, curand.Error } {
+    curand.with_philox(target, seed, offset) { rng => rng.bits(words)? }?
+    let host = Vec.filled(words.len(), 0u32)
+    words.download_u32(target.ctx, mut host)?
+    move host
+}
+
+priv fn check_replay(target: cuda.Execution, words: cuda.DeviceView<u32>)
+    needs { cuda.Driver, curand.Library, std.Unsafe } fails { cuda.Error, curand.Error, Failure } {
+    let seed = 0x100000003u64
+    let offset = 0x100000005u64
+    let direct = draws(target, words, seed, offset)?
+    if draws(target, words, 3, offset)? == direct { fail .Seed }
+    if draws(target, words, seed, 5)? == direct { fail .Offset }
+    curand.with_philox(target, seed, offset) { rng =>
+        cuda.with_graph(target, { _ => rng.bits(words)? }) { graph =>
+            let host = Vec.filled(words.len(), 0u32)
+            graph.launch()?
+            cuda.finish(target.ctx, target.queue)?
+            words.download_u32(target.ctx, mut host)?
+            if host != direct { fail .Replay }
+            graph.launch()?
+            cuda.finish(target.ctx, target.queue)?
+            words.download_u32(target.ctx, mut host)?
+            if host == direct { fail .Replay }
+        }?
+    }?
+}
+
+priv fn check_uniform(x: f64) fails { Failure } {
+    if !(x > 0.0 && x <= 1.0) { fail .Uniform }
+}
+
+priv fn check_spread<T: std.Eq>(samples: [T]) fails { Failure } {
+    for x in samples {
+        if x != samples[0] { return }
+    }
+    fail .Normal
+}
+
+priv fn check_errors(rng: curand.Philox, data: cuda.DeviceView<f32>)
+    needs { cuda.Driver, curand.Library, std.Unsafe } fails { cuda.Error, curand.Error, Failure } {
+    for n in [0u64, 3u64] {
+        let invalid = try {
+            rng.normal(data.slice(0, n)?, 0.0f32, 1.0f32)?
+            false
+        } catch { curand.Error.InvalidLength => true, _ => ? }
+        if !invalid { fail .Length }
+    }
+    cuda.with_context(0) { _ =>
+        let rejected = try {
+            rng.uniform(data)?
+            false
+        } catch { cuda.Error.WrongContext => true, _ => ? }
+        if !rejected { fail .Context }
+    }?
+}
+
+priv fn check_samples(target: cuda.Execution, single: cuda.DeviceView<f32>, double: cuda.DeviceView<f64>)
+    needs { cuda.Driver, curand.Library, std.Unsafe } fails { cuda.Error, curand.Error, Failure } {
+    curand.with_philox(target, 42, 17) { rng =>
+        check_errors(rng, single)?
+        rng.uniform(single.slice(0, 3)?)?
+        rng.uniform(double.slice(0, 3)?)?
+        rng.normal(single.slice(3, 2)?, -2.5f32, 0.0f32)?
+        rng.normal(double.slice(3, 2)?, 1.0000000000000002, 0.0)?
+        rng.normal(single.slice(5, 4)?, 0.0f32, 1.0f32)?
+        rng.normal(double.slice(5, 4)?, 0.0, 1.0)?
+    }?
+    let xs: [f32; 9] = [0.0; 9]
+    let ys: [f64; 9] = [0.0; 9]
+    single.download_f32(target.ctx, mut xs)?
+    double.download_f64(target.ctx, mut ys)?
+    for i in 0u64..3 {
+        check_uniform(xs[i].to_f64())?
+        check_uniform(ys[i])?
+    }
+    for i in 3u64..5 {
+        if xs[i] != -2.5f32 || ys[i] != 1.0000000000000002 { fail .Normal }
+    }
+    check_spread(xs[5..])?
+    check_spread(ys[5..])?
+}
+
+/// # Errors
+/// Return a CUDA, cuRAND, or output check failure.
+pub fn main() needs { std.sys.Stdio } fails { cuda.Error, curand.Error, Failure } {
+    // SAFETY: The stream and buffers outlive the generators and graph.
+    provide { std.Unsafe, cuda.Driver, curand.Library } {
+        cuda.with_context(0) { mut ctx =>
+            let words = cuda.allocate_typed<u32>(mut ctx, 15)?
+            defer cuda.free(mut ctx, words.raw())?
+            let single = cuda.allocate_typed<f32>(mut ctx, 9)?
+            defer cuda.free(mut ctx, single.raw())?
+            let double = cuda.allocate_typed<f64>(mut ctx, 9)?
+            defer cuda.free(mut ctx, double.raw())?
+            cuda.with_stream(mut ctx) { inner, queue =>
+                let target = cuda.on(inner, queue)
+                check_samples(target, single, double)?
+                check_replay(target, words)?
+            }?
+        }?
+        std.sys.Stdio.eprintln("GPU cuRAND Philox checks passed")
+    }
+}

@@ -1,0 +1,128 @@
+/// Bind host cuRAND Philox4x32-10 generation to a scoped CUDA stream.
+namespace curand
+
+pub extern service Library {
+    priv fn create(mut handle: u64, rng_type: i32) -> i32 = "curandCreateGenerator";
+    priv fn destroy(handle: u64) -> i32 = "curandDestroyGenerator";
+    priv fn stream(handle: u64, queue: u64) -> i32 = "curandSetStream";
+    priv fn set_seed(handle: u64, seed: u64) -> i32 = "curandSetPseudoRandomGeneratorSeed";
+    priv fn set_offset(handle: u64, offset: u64) -> i32 = "curandSetGeneratorOffset";
+    priv fn generate_seeds(handle: u64) -> i32 = "curandGenerateSeeds";
+    priv fn generate(handle: u64, out: u64, count: u64) -> i32 = "curandGenerate";
+    priv fn generate_uniform_f32(handle: u64, out: u64, count: u64) -> i32 = "curandGenerateUniform";
+    priv fn generate_uniform_f64(handle: u64, out: u64, count: u64) -> i32 = "curandGenerateUniformDouble";
+    priv fn generate_normal_f32(handle: u64, out: u64, count: u64, mean: f32, stddev: f32)
+        -> i32 = "curandGenerateNormal";
+    priv fn generate_normal_f64(handle: u64, out: u64, count: u64, mean: f64, stddev: f64)
+        -> i32 = "curandGenerateNormalDouble";
+}
+
+priv const RNG_PHILOX4_32_10: i32 = 161
+
+@derive(Copy)
+priv enum Normal { Single(f32, f32), Double(f64, f64) }
+
+pub trait Sample {
+    priv fn parameters(mean: Self, stddev: Self) -> Normal
+}
+
+impl Sample for f32 {
+    fn parameters(mean: f32, stddev: f32) -> Normal { .Single(mean, stddev) }
+}
+
+impl Sample for f64 {
+    fn parameters(mean: f64, stddev: f64) -> Normal { .Double(mean, stddev) }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Status(i32)
+    InvalidLength
+}
+
+/// Stream-scoped Philox4x32-10 generator owned by with_philox.
+@derive(Copy)
+pub struct Philox {
+    priv stream: view cuda.NativeStream
+    priv handle: u64
+}
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail .Status(status) }
+}
+
+priv fn destroy(handle: u64) needs { Library } fails { Error } {
+    if handle != 0 { check(Library.destroy(handle))? }
+}
+
+priv fn output<T>(rng: Philox, data: cuda.DeviceView<T>) -> u64
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    rng.stream.check_current()?
+    if data.len() == 0 { fail .InvalidLength }
+    let raw = data.raw()
+    rng.stream.device(raw, cuda.size(raw))?
+}
+
+/// Set the seed and absolute offset before the callback. Initialize the generator
+/// before graph capture because lazy initialization can synchronize the device.
+/// Wait for the stream before destroying the generator.
+/// # Safety
+/// Keep the target context current. Complete all graph replays inside this scope.
+/// After an error, confirm stream completion before reusing output buffers.
+/// # Errors
+/// The stream or context is invalid, or setup, the callback, or cleanup fails.
+pub fn with_philox(target: cuda.Execution, seed: u64, offset: u64,
+    body: Philox -> () fails E)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
+    let handle = 0u64
+    defer destroy(handle)?
+    cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        check(Library.create(mut handle, RNG_PHILOX4_32_10))?
+        check(Library.stream(handle, stream.raw()))?
+        check(Library.set_seed(handle, seed))?
+        check(Library.set_offset(handle, offset))?
+        check(Library.generate_seeds(handle))?
+        body(Philox { stream, handle })?
+    }?
+}
+
+/// Generate 32-bit pseudorandom words.
+/// # Safety
+/// Reserve the output for this stream until GPU work finishes.
+/// # Errors
+/// The context or buffer is invalid, the view is empty, or cuRAND fails.
+pub fn Philox.bits(rng: Philox, out: cuda.DeviceView<u32>)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    check(Library.generate(rng.handle, output(rng, out)?, out.len()))?
+}
+
+/// Generate uniform values in (0, 1].
+/// # Safety
+/// Reserve the output for this stream until GPU work finishes.
+/// # Errors
+/// The context or buffer is invalid, the view is empty, or cuRAND fails.
+pub fn Philox.uniform<T: cuda.Real>(rng: Philox, out: cuda.DeviceView<T>)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let ptr = output(rng, out)?
+    if std.mem.size_of<T>() == std.mem.size_of<f32>() {
+        check(Library.generate_uniform_f32(rng.handle, ptr, out.len()))?
+    } else {
+        check(Library.generate_uniform_f64(rng.handle, ptr, out.len()))?
+    }
+}
+
+/// Generate normal values in pairs at the precision of the output.
+/// # Safety
+/// Reserve the output for this stream until GPU work finishes.
+/// # Errors
+/// The context or buffer is invalid, the length is zero or odd, or cuRAND fails.
+pub fn Philox.normal<T: Sample>(rng: Philox, out: cuda.DeviceView<T>, mean: T, stddev: T)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let ptr = output(rng, out)?
+    if out.len() % 2 != 0 { fail .InvalidLength }
+    let status = match T.parameters(mean, stddev) {
+        .Single(m, s) => Library.generate_normal_f32(rng.handle, ptr, out.len(), m, s)
+        .Double(m, s) => Library.generate_normal_f64(rng.handle, ptr, out.len(), m, s)
+    }
+    check(status)?
+}
