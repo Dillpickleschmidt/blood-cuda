@@ -47,6 +47,7 @@ pub extern service Driver {
     @indirect priv fn sync(fp: u64) -> i32;
     @indirect priv fn info(fp: u64, mut available: u64, mut total: u64) -> i32;
     @indirect priv fn zero(fp: u64, dst: u64, value: u8, bytes: u64) -> i32;
+    @indirect priv fn zero_async(fp: u64, dst: u64, value: u8, bytes: u64, stream: u64) -> i32;
     @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
     @indirect priv fn alloc(fp: u64, mut ptr: u64, bytes: u64) -> i32;
     @indirect priv fn alloc_async(fp: u64, mut ptr: u64, bytes: u64, stream: u64) -> i32;
@@ -134,9 +135,11 @@ priv struct Functions {
     priv mem_free_v2: u64
     priv mem_get_info_v2: u64
     priv memcpy_dto_d_v2: u64
+    priv memcpy_dto_d_async_v2: u64
     priv memcpy_dto_h_v2: u64
     priv memcpy_hto_d_v2: u64
     priv memset_d8_v2: u64
+    priv memset_d8_async: u64
     priv module_get_function: u64
     priv module_get_global_v2: u64
     priv module_load_data: u64
@@ -179,9 +182,11 @@ priv fn functions(lib: u64) -> Functions needs { Driver } {
         mem_free_v2: Driver.symbol(lib, c"cuMemFree_v2"),
         mem_get_info_v2: Driver.symbol(lib, c"cuMemGetInfo_v2"),
         memcpy_dto_d_v2: Driver.symbol(lib, c"cuMemcpyDtoD_v2"),
+        memcpy_dto_d_async_v2: Driver.symbol(lib, c"cuMemcpyDtoDAsync_v2"),
         memcpy_dto_h_v2: Driver.symbol(lib, c"cuMemcpyDtoH_v2"),
         memcpy_hto_d_v2: Driver.symbol(lib, c"cuMemcpyHtoD_v2"),
         memset_d8_v2: Driver.symbol(lib, c"cuMemsetD8_v2"),
+        memset_d8_async: Driver.symbol(lib, c"cuMemsetD8Async"),
         module_get_function: Driver.symbol(lib, c"cuModuleGetFunction"),
         module_get_global_v2: Driver.symbol(lib, c"cuModuleGetGlobal_v2"),
         module_load_data: Driver.symbol(lib, c"cuModuleLoadData")

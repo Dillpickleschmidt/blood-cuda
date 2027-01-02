@@ -4,7 +4,7 @@ namespace layout
 @derive(Copy)
 priv enum Failure {
     Count, Size, Offset, Kind, Context, Result, Lifetime, Allocation, WideResult,
-    Device, Status, Ready, Occupancy
+    Device, Status, Ready, Occupancy, StreamMemory
 }
 
 priv fn source() -> std.bytes.Bytes {
@@ -52,6 +52,23 @@ priv fn source() -> std.bytes.Bytes {
             ld.global.u64 p, [marker];
             mov.f32 value, 1.0;
             st.global.f32 [p], value;
+            ret;
+        }
+        .visible .entry update(.param .s32 a, .param .s64 b, .param .f64 c, .param .u64 dst) {
+            .reg .s32 x;
+            .reg .s64 y, z, value;
+            .reg .f64 d;
+            .reg .u64 p;
+            ld.param.s32 x, [a];
+            ld.param.s64 y, [b];
+            ld.param.f64 d, [c];
+            ld.param.u64 p, [dst];
+            cvt.s64.s32 z, x;
+            ld.global.s64 value, [p];
+            add.s64 value, value, z;
+            add.s64 value, value, y;
+            st.global.s64 [p], value;
+            st.global.f64 [p+16], d;
             ret;
         }
         """)
@@ -128,6 +145,42 @@ priv fn check_wide(mut ctx: cuda.Context, entry: cuda.Kernel, slots: u64)
     cuda.free(mut ctx, out)?
 }
 
+priv fn check_stream_memory(mut ctx: cuda.Context, module: cuda.Module)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Failure } {
+    let entry = cuda.kernel(ctx, module, c"update")?
+    let update = cuda.bind(ctx, entry, [.I32, .I64, .F64, .Device])?
+    let data = cuda.allocate_typed<u64>(mut ctx, 5)?
+    defer cuda.free(mut ctx, data.raw())?
+    let src = data.slice(3, 2)?.raw()
+    let clear = data.slice(1, 1)?.raw()
+    let shift = -0x123456789abcdefi64
+    let scale = 1.0000000000000002
+    cuda.with_stream(mut ctx) { current, queue =>
+        let target = cuda.on(current, queue)
+        if !((try cuda.copy_on(target, src, src)) is .Err(.Bounds)) { fail .StreamMemory }
+        cuda.with_graph(target, { t =>
+            cuda.copy_on(t, data.raw(), src)?
+            cuda.zero_on(t, clear)?
+            update.dispatch_on(t, cuda.Launch { grid_x: 1, block_x: 1 },
+                [.I32(-7), .I64(shift), .F64(scale), .Device(data.raw())])?
+        }) { graph =>
+            for seed in [10u64, 0x100000000u64] {
+                data.upload_u64(current, [0, 1, 2, seed, 3])?
+                cuda.sync(current)?
+                graph.launch()?
+                cuda.finish(current, queue)?
+                let result: [u64; 5] = [0; 5]
+                data.download_u64(current, mut result)?
+                let sum = seed.to_i64() - 7 + shift
+                let expected: [u64; 5] = [sum.cast_unsigned(), 0, scale.to_bits(), seed, 3]
+                for i in 0u64..expected.len() {
+                    if result[i] != expected[i] { fail .StreamMemory }
+                }
+            }
+        }?
+    }?
+}
+
 pub fn main() fails { cuda.Error, Failure } {
     provide { std.Unsafe } {
         provide { cuda.Driver } {
@@ -143,6 +196,7 @@ pub fn main() fails { cuda.Error, Failure } {
             let larger = cuda.kernel(ctx, module, c"wide33")?
             check_wide(mut ctx, exact, 32)?
             check_wide(mut ctx, larger, 33)?
+            check_stream_memory(mut ctx, module)?
             check_device_queries(mut ctx, info, entry)?
         }
     }

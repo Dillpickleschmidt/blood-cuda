@@ -51,6 +51,7 @@ Raw buffer sizes and offsets are in **bytes**, including offsets for `upload_f32
   freed. `cuda.free(mut ctx, buffer)?` invalidates all its views.
 - `cuda.copy(ctx, dst, src)?` copies a non-overlapping source.
   `cuda.zero(ctx, dst)?` clears the destination view.
+  Use [`copy_on` and `zero_on`](streams.md#copy-and-clear-device-memory) on a specific stream.
 - `cuda.memory(ctx)?` reports `available` and `total` device bytes.
 
 ## Typed views and scoped resources
@@ -78,11 +79,11 @@ Look up the entry by name with `cuda.kernel`. The
 [parity example](../examples/parity/main.blood) includes the PTX source,
 both launches and the download.
 
-| Kernel interface  | How to pass arguments                                                                                                                |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Typed parameters  | `cuda.dispatch` packs `.Device(buffer)`, `.U64`, `.U32` and `.F32` in order with natural alignment. Match the PTX signature exactly. |
-| Packed parameters | Pass bytes to `cuda.launch` with the alignment and padding required by the entry.                                                    |
-| Module global     | Write the entire symbol with `cuda.write_global` before launching. See the [projection example](projections.md).                     |
+| Kernel interface  | How to pass arguments                                                                                                        |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Typed parameters  | `cuda.dispatch` packs `.Device(buffer)`, `.I32`, `.U32`, `.I64`, `.U64`, `.F32`, and `.F64` in order with natural alignment. |
+| Packed parameters | Pass bytes to `cuda.launch` with the alignment and padding required by the entry.                                            |
+| Module global     | Write the entire symbol with `cuda.write_global` before launching. See the [projection example](projections.md).             |
 
 Both `cuda.launch` and `cuda.dispatch` use the default stream.
 Keep allocations alive until `cuda.sync(ctx)?` completes. Raw addresses from
@@ -182,8 +183,8 @@ checked.dispatch(ctx, shape, [.Device(buffer)])?
 ```
 
 `cuda.bind` checks the parameter count, offsets and sizes against the driver.
-CUDA cannot distinguish `U32` from `F32` or `Device` from `U64`. Use the
-types in the kernel declaration. Each call to `checked.dispatch` or
+The driver cannot distinguish types of the same width, such as `I64` and `F64`.
+Use the type in the kernel declaration. Each call to `checked.dispatch` or
 `checked.dispatch_on` checks the arguments against your declaration without
 another layout query. A mismatch returns `BadLaunch`.
 

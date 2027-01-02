@@ -115,14 +115,49 @@ pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
     }
 }
 
-/// Copy the full source into the destination prefix. Overlap is invalid for CUDA.
-pub fn copy(ctx: Context, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
+/// Set each byte to zero on the target stream.
+/// Keep the buffer live until the stream finishes.
+/// # Errors
+/// The stream, context, or buffer is invalid, or the driver call fails.
+pub fn zero_on(target: Execution, dst: Buffer) needs { Driver } fails { Error } {
+    let Execution { ctx, queue } = target
+    check_stream(ctx, queue)?
+    let ptr = address(ctx, dst)?
+    if dst.capacity > 0 {
+        check(Driver.zero_async(resolve(ctx, ctx.api.memset_d8_async)?, ptr, 0, dst.capacity, queue.handle))?
+    }
+}
+
+@derive(Copy)
+priv struct DeviceCopy { to: u64, from: u64, bytes: u64 }
+
+priv fn copy_range(ctx: Context, dst: Buffer, src: Buffer) -> Option<DeviceCopy> fails { Error } {
     let from = address(ctx, src)?
     let to = address(ctx, dst)?
     let prefix = slice(dst, 0, src.capacity)?
-    if src.capacity == 0 { return }
+    if src.capacity == 0 { return .None }
     if overlaps(prefix, src) { fail .Bounds }
-    check(Driver.transfer(resolve(ctx, ctx.api.memcpy_dto_d_v2)?, to, from, src.capacity))?
+    .Some(DeviceCopy { to, from, bytes: src.capacity })
+}
+
+/// Copy the full source into the destination prefix. Overlap is invalid for CUDA.
+pub fn copy(ctx: Context, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
+    if copy_range(ctx, dst, src)? is .Some(t) {
+        check(Driver.transfer(resolve(ctx, ctx.api.memcpy_dto_d_v2)?, t.to, t.from, t.bytes))?
+    }
+}
+
+/// Copy the full source into the destination prefix on the target stream.
+/// Keep both buffers live until the stream finishes.
+/// # Errors
+/// Invalid handles, a short destination, overlapping copy ranges, or a driver error stop the copy.
+pub fn copy_on(target: Execution, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
+    let Execution { ctx, queue } = target
+    check_stream(ctx, queue)?
+    if copy_range(ctx, dst, src)? is .Some(t) {
+        let fp = resolve(ctx, ctx.api.memcpy_dto_d_async_v2)?
+        check(Driver.transfer_async(fp, t.to, t.from, t.bytes, queue.handle))?
+    }
 }
 
 @derive(Copy)
