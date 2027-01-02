@@ -92,9 +92,9 @@ priv fn verify_select_f32(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
     let want = ref_select(data.f32_values, data.flags)
     let got_count = download_u64_scalar(ctx, bufs.selected)?
-    expect(got_count == want.count, "f32 select count mismatch")?
+    expect(got_count == want.len(), "f32 select count mismatch")?
     if got_count > 0 {
-        check_f32_bits(download_f32_vec(ctx, bufs.f_out, got_count)?, want.values, "f32 select")?
+        check_f32_bits(download_f32_vec(ctx, bufs.f_out, got_count)?, want, "f32 select")?
     }
 }
 
@@ -102,9 +102,9 @@ priv fn verify_select_u32(ctx: cuda.Context, bufs: SuiteBuffers, data: TestData)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, Failure } {
     let want = ref_select(data.u32_values, data.flags)
     let got_count = download_u64_scalar(ctx, bufs.selected)?
-    expect(got_count == want.count, "u32 select count mismatch")?
+    expect(got_count == want.len(), "u32 select count mismatch")?
     if got_count > 0 {
-        check_u32_vec(download_u32(ctx, bufs.u_out, got_count)?, want.values, "u32 select")?
+        check_u32_vec(download_u32(ctx, bufs.u_out, got_count)?, want, "u32 select")?
     }
 }
 
@@ -257,7 +257,7 @@ priv fn check_graph_select(ctx: cuda.Context, queue: cuda.Stream,
     }?
 }
 
-pub fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.Stream)
+priv fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
     let need = cuda.with_native_stream(ctx, queue) { stream =>
@@ -271,24 +271,23 @@ pub fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.S
         }
         cub.sum<u32>(stream, .Reduce, 4)?.scratch_bytes()
     }?
-    let slab_size = std.num.max(need + 512, 1024u64)
-    let slab = cuda.allocate(mut ctx, slab_size)?
+    let align = cub.SCRATCH_ALIGNMENT
+    let data_offset = ((need + align - 1) / align) * align
+    let slab = cuda.allocate(mut ctx, data_offset + 64)?
     defer cuda.free(mut ctx, slab)?
-    let wide_work = cuda.slice(slab, 0, slab_size)?
-    let data_offset = ((need + 255) / 256) * 256
     let wide_in = cuda.device_view<u32>(ctx, cuda.slice(slab, data_offset, 64)?)?
     let scalar_out = cuda.device_view<u32>(ctx, cuda.slice(slab, data_offset + 16, 4)?)?
     wide_in.slice(0, 4)?.upload_u32(ctx, [10u32, 20u32, 30u32, 40u32])?
     cuda.sync(ctx)?
     cuda.with_native_stream(ctx, queue) { stream =>
         let red = cub.sum<u32>(stream, .Reduce, 4)?
-        red.run(wide_in, scalar_out, wide_work)?
+        red.run(wide_in, scalar_out, slab)?
     }?
     let got = download_u32(ctx, scalar_out, 1)?
     expect(got[0] == 100u32, "Active-range non-overlapping reduction must compute 100")?
 }
 
-pub fn check_size(mut ctx: cuda.Context, queue: cuda.Stream, count: u64)
+priv fn check_size(mut ctx: cuda.Context, queue: cuda.Stream, count: u64)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
     let scratch_bytes = query_peak_scratch(ctx, queue, count)?

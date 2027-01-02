@@ -2,41 +2,36 @@
 namespace test_cub
 
 @derive(Copy, Eq)
-pub enum Failure { Mismatch, ExpectedError }
+priv enum Failure { Mismatch }
 
-pub struct TestData {
-    pub f32_values: Vec<f32>
-    pub u32_values: Vec<u32>
-    pub flags: Vec<u8>
+priv struct TestData {
+    f32_values: Vec<f32>
+    u32_values: Vec<u32>
+    flags: Vec<u8>
 }
 
-pub struct SelectRef<T> {
-    pub values: Vec<T>
-    pub count: u64
-}
-
-pub fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
+priv fn expect(ok: bool, message: str) needs { std.sys.Stdio } fails { Failure } {
     if !ok {
         std.sys.Stdio.eprintln(message)
         fail .Mismatch
     }
 }
 
-pub fn download_u32(ctx: cuda.Context, src: cuda.DeviceView<u32>, count: u64) -> Vec<u32>
+priv fn download_u32(ctx: cuda.Context, src: cuda.DeviceView<u32>, count: u64) -> Vec<u32>
     needs { cuda.Driver } fails { cuda.Error } {
     let out = Vec.filled(count, 0u32)
     src.download_u32(ctx, mut out)?
     out
 }
 
-pub fn download_u64_scalar(ctx: cuda.Context, src: cuda.DeviceView<u64>) -> u64
+priv fn download_u64_scalar(ctx: cuda.Context, src: cuda.DeviceView<u64>) -> u64
     needs { cuda.Driver } fails { cuda.Error } {
     let raw = [0u64]
     src.download_u64(ctx, mut raw)?
     raw[0]
 }
 
-pub fn download_f32_vec(ctx: cuda.Context, src: cuda.DeviceView<f32>, count: u64) -> Vec<f32>
+priv fn download_f32_vec(ctx: cuda.Context, src: cuda.DeviceView<f32>, count: u64) -> Vec<f32>
     needs { cuda.Driver } fails { cuda.Error } {
     let out = Vec.filled(count, 0.0f32)
     src.download_f32(ctx, mut out)?
@@ -44,7 +39,7 @@ pub fn download_f32_vec(ctx: cuda.Context, src: cuda.DeviceView<f32>, count: u64
 }
 
 @derive(Copy)
-pub enum Flags { Mixed, AllZero, AllNonzero }
+priv enum Flags { Mixed, AllZero, AllNonzero }
 
 priv fn flag_byte(flags: Flags, i: u64, seed: u64) -> u8 {
     match flags {
@@ -54,7 +49,7 @@ priv fn flag_byte(flags: Flags, i: u64, seed: u64) -> u8 {
     }
 }
 
-pub fn make_data(count: u64, seed: u64, pattern: Flags = .Mixed) -> TestData {
+priv fn make_data(count: u64, seed: u64, pattern: Flags = .Mixed) -> TestData {
     let f32_values: Vec<f32> = Vec.with_capacity(count)
     let u32_values: Vec<u32> = Vec.with_capacity(count)
     let flags: Vec<u8> = Vec.with_capacity(count)
@@ -68,13 +63,13 @@ pub fn make_data(count: u64, seed: u64, pattern: Flags = .Mixed) -> TestData {
     TestData { f32_values, u32_values, flags }
 }
 
-pub fn ref_reduce_f32(values: [f32]) -> f64 {
+priv fn ref_reduce_f32(values: [f32]) -> f64 {
     let acc = 0.0f64
     for v in values { acc += v.to_f64() }
     acc
 }
 
-pub fn ref_reduce_u32(values: [u32]) -> u32 {
+priv fn ref_reduce_u32(values: [u32]) -> u32 {
     let acc = 0u32
     for v in values { acc = acc.wrapping_add(v) }
     acc
@@ -92,29 +87,28 @@ priv fn scan_with<T, A: std.Copy>(values: [T], move init: A, op: cub.SumOp,
     out
 }
 
-pub fn ref_scan_f32(values: [f32], op: cub.SumOp) -> Vec<f64> {
+priv fn ref_scan_f32(values: [f32], op: cub.SumOp) -> Vec<f64> {
     scan_with(values, 0.0f64, op) { acc, v => acc + v.to_f64() }
 }
 
-pub fn ref_scan_u32(values: [u32], op: cub.SumOp) -> Vec<u32> {
+priv fn ref_scan_u32(values: [u32], op: cub.SumOp) -> Vec<u32> {
     scan_with(values, 0u32, op) { acc, v => acc.wrapping_add(v) }
 }
 
-pub fn ref_select<T: std.Copy>(values: [T], flags: [u8]) -> SelectRef<T> {
+priv fn ref_select<T: std.Copy>(values: [T], flags: [u8]) -> Vec<T> {
     let out: Vec<T> = Vec.new()
     for i in 0u64..values.len() {
         if flags[i] != 0 { out.push(values[i]) }
     }
-    let count = out.len()
-    SelectRef<T> { values: out, count }
+    out
 }
 
-pub fn close_f32(actual: f32, expected: f64) -> bool {
+priv fn close_f32(actual: f32, expected: f64) -> bool {
     let scale = std.num.max(1.0f64, expected.abs())
     (actual.to_f64() - expected).abs() <= 1e-4f64 * scale
 }
 
-pub fn check_f32_vec(actual: [f32], expected: [f64], label: str)
+priv fn check_f32_vec(actual: [f32], expected: [f64], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(actual.len() == expected.len(), "$label length mismatch")?
     for i in 0u64..actual.len() {
@@ -122,7 +116,7 @@ pub fn check_f32_vec(actual: [f32], expected: [f64], label: str)
     }
 }
 
-pub fn check_u32_vec(actual: [u32], expected: [u32], label: str)
+priv fn check_u32_vec(actual: [u32], expected: [u32], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(actual.len() == expected.len(), "$label length mismatch")?
     for i in 0u64..actual.len() {
@@ -130,7 +124,7 @@ pub fn check_u32_vec(actual: [u32], expected: [u32], label: str)
     }
 }
 
-pub fn check_f32_bits(actual: [f32], expected: [f32], label: str)
+priv fn check_f32_bits(actual: [f32], expected: [f32], label: str)
     needs { std.sys.Stdio } fails { Failure } {
     expect(actual.len() == expected.len(), "$label length mismatch")?
     for i in 0u64..actual.len() {

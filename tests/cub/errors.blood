@@ -22,7 +22,7 @@ priv enum Action {
 
 priv fn alloc_error_pool(mut ctx: cuda.Context, scratch_bytes: u64) -> ErrorPool
     needs { cuda.Driver } fails { cuda.Error } {
-    let slab_bytes = std.num.max(scratch_bytes + 4096, 8192u64)
+    let slab_bytes = 1024 + scratch_bytes + 4
     let root = cuda.allocate(mut ctx, slab_bytes)?
     errdefer { let _ = try cuda.free(mut ctx, root) }
     let values = cuda.device_view<u32>(ctx, cuda.slice(root, 0, 64)?)?
@@ -129,7 +129,7 @@ priv fn check_capacity_and_alignment(stream: cuda.NativeStream, pool: ErrorPool)
     expect_cub_err(.RunSum(red, pool.values, pool.other, empty_work),
         .Workspace(red.scratch_bytes()), "reduce must reject zero-byte scratch")?
 
-    let misaligned_work = cuda.slice(pool.scratch, 4, sel.scratch_bytes())?
+    let misaligned_work = cuda.slice(pool.scratch, 4, std.num.max(sel.scratch_bytes(), scan.scratch_bytes()))?
     expect_cub_err(.RunSelect(sel, ok_in, ok_out, misaligned_work),
         .Misaligned, "select must reject scratch misaligned below 256 bytes")?
     expect_cub_err(.RunSum(scan, pool.values, pool.other, misaligned_work),
@@ -282,16 +282,14 @@ priv fn check_expired_and_foreign(mut ctx: cuda.Context, queue: cuda.Stream, poo
     }?
 }
 
-pub fn check_all_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+priv fn check_all_errors(mut ctx: cuda.Context, queue: cuda.Stream)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
-    let need = cuda.with_native_stream(ctx, queue) { stream =>
-        check_bad_counts(stream)?
-        cub.select_flagged<u32>(stream, 16)?.scratch_bytes()
-    }?
+    let need = std.num.max(query_peak_scratch(ctx, queue, 8)?, query_peak_scratch(ctx, queue, 16)?)
     let pool = alloc_error_pool(mut ctx, need)?
     defer cuda.free(mut ctx, pool.root)?
     cuda.with_native_stream(ctx, queue) { stream =>
+        check_bad_counts(stream)?
         check_capacity_and_alignment(stream, pool)?
         check_sum_aliases(stream, pool)?
         check_select_aliases(ctx, stream, pool)?
