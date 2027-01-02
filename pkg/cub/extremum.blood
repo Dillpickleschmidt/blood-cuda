@@ -1,0 +1,108 @@
+/// Reduce a device sequence to a minimum or maximum, with an optional first index.
+namespace cub
+
+@derive(Copy)
+pub struct ArgOutput<T> {
+    pub value: cuda.DeviceView<T>
+    pub index: cuda.DeviceView<u64>
+}
+
+@derive(Copy)
+priv struct Reduction {
+    stream: view cuda.NativeStream
+    op: ExtremumOp
+    count: u64
+    scratch_bytes: u64
+}
+
+@derive(Copy)
+pub struct ExtremumPlan<T> { priv reduction: Reduction }
+
+@derive(Copy)
+pub struct ArgExtremumPlan<T> { priv reduction: Reduction }
+
+pub fn ExtremumPlan.op<T>(plan: ExtremumPlan<T>) -> ExtremumOp { plan.reduction.op }
+pub fn ExtremumPlan.count<T>(plan: ExtremumPlan<T>) -> u64 { plan.reduction.count }
+pub fn ExtremumPlan.scratch_bytes<T>(plan: ExtremumPlan<T>) -> u64 { plan.reduction.scratch_bytes }
+
+pub fn ArgExtremumPlan.op<T>(plan: ArgExtremumPlan<T>) -> ExtremumOp { plan.reduction.op }
+pub fn ArgExtremumPlan.count<T>(plan: ArgExtremumPlan<T>) -> u64 { plan.reduction.count }
+pub fn ArgExtremumPlan.scratch_bytes<T>(plan: ArgExtremumPlan<T>) -> u64 { plan.reduction.scratch_bytes }
+
+priv fn query<T: Element>(stream: cuda.NativeStream, op: ExtremumOp, count: u64, indexed: bool)
+    -> Reduction needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    stream.check_current()?
+    validate_count(count, MAX_SUM_COUNT)?
+    let bytes = 0u64
+    if indexed {
+        check(Library.arg_extremum(op, T.kind(), 0, mut bytes, 0, 0, 0, count.to_i64(), stream.raw()))?
+    } else {
+        check(Library.extremum(op, T.kind(), 0, mut bytes, 0, 0, count.to_i32(), stream.raw()))?
+    }
+    Reduction { stream, op, count, scratch_bytes: std.num.max(bytes, 1u64) }
+}
+
+/// Query CUB storage for a minimum or maximum on this stream.
+/// # Safety
+/// Keep the stream context current for the native stream scope.
+/// # Errors
+/// The context is not current, the count is outside 1..=MAX_SUM_COUNT, or CUB fails.
+pub fn extremum<T: Element>(stream: cuda.NativeStream, op: ExtremumOp, count: u64) -> ExtremumPlan<T>
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    ExtremumPlan<T> { reduction: query<T>(stream, op, count, false)? }
+}
+
+/// Query CUB storage for an extremum and the first index at which it occurs.
+/// # Safety
+/// Keep the stream context current for the native stream scope.
+/// # Errors
+/// The context is not current, the count is outside 1..=MAX_SUM_COUNT, or CUB fails.
+pub fn arg_extremum<T: Element>(stream: cuda.NativeStream, op: ExtremumOp, count: u64) -> ArgExtremumPlan<T>
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    ArgExtremumPlan<T> { reduction: query<T>(stream, op, count, true)? }
+}
+
+priv struct Regions { input: Region, value: Region, work: Region }
+
+priv fn regions<T>(r: Reduction, input: cuda.DeviceView<T>, value: cuda.DeviceView<T>, scratch: cuda.Buffer)
+    -> Regions needs { cuda.Driver, std.Unsafe } fails { cuda.Error, Error } {
+    r.stream.check_current()?
+    let src = prepare_view(r.stream, input, r.count)?
+    let dst = prepare_view(r.stream, value, 1)?
+    let work = prepare_scratch(r.stream, scratch, r.scratch_bytes)?
+    if cuda.any_overlap([src.range, dst.range, work.range]) { fail .Overlap }
+    Regions { input: src, value: dst, work }
+}
+
+/// Write one value on the plan stream. CUB defines the behavior for non-finite inputs.
+/// # Safety
+/// Reserve input, output, and scratch for this stream until GPU work finishes.
+/// # Errors
+/// The context or storage is invalid, active ranges overlap, or CUB fails.
+pub fn ExtremumPlan.run<T: Element>(plan: ExtremumPlan<T>, input: cuda.DeviceView<T>,
+    output: cuda.DeviceView<T>, scratch: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let r = plan.reduction
+    let buffers = regions(r, input, output, scratch)?
+    let bytes = r.scratch_bytes
+    check(Library.extremum(r.op, T.kind(), buffers.work.ptr, mut bytes,
+        buffers.input.ptr, buffers.value.ptr, r.count.to_i32(), r.stream.raw()))?
+}
+
+/// Write the value and its first zero-based index to separate device views.
+/// CUB defines the behavior for non-finite inputs.
+/// # Safety
+/// Reserve input, both outputs, and scratch for this stream until GPU work finishes.
+/// # Errors
+/// The context or storage is invalid, active ranges overlap, or CUB fails.
+pub fn ArgExtremumPlan.run<T: Element>(plan: ArgExtremumPlan<T>, input: cuda.DeviceView<T>,
+    output: ArgOutput<T>, scratch: cuda.Buffer)
+    needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error } {
+    let r = plan.reduction
+    let buffers = regions(r, input, output.value, scratch)?
+    let index = prepare_view(r.stream, output.index, 1)?
+    reject_any_overlap(index.range, [buffers.input.range, buffers.value.range, buffers.work.range])?
+    let bytes = r.scratch_bytes
+    check(Library.arg_extremum(r.op, T.kind(), buffers.work.ptr, mut bytes,
+        buffers.input.ptr, buffers.value.ptr, index.ptr, r.count.to_i64(), r.stream.raw()))?
+}

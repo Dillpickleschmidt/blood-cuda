@@ -1,4 +1,4 @@
-/// Exercise CUB reduce, inclusive and exclusive scan, and flagged select directly and in graph replay.
+/// Check CUB reductions, scans, and flagged selection on streams and in CUDA graphs.
 namespace test_cub
 
 priv struct SuiteBuffers {
@@ -22,10 +22,16 @@ priv fn query_peak_scratch(ctx: cuda.Context, queue: cuda.Stream, count: u64) ->
             bytes = std.num.max(bytes, cub.sum<f32>(stream, op, count)?.scratch_bytes())
             bytes = std.num.max(bytes, cub.sum<u32>(stream, op, count)?.scratch_bytes())
         }
+        for op in [cub.ExtremumOp.Min, .Max] {
+            bytes = std.num.max(bytes, cub.extremum<f32>(stream, op, count)?.scratch_bytes())
+            bytes = std.num.max(bytes, cub.extremum<u32>(stream, op, count)?.scratch_bytes())
+            bytes = std.num.max(bytes, cub.arg_extremum<f32>(stream, op, count)?.scratch_bytes())
+            bytes = std.num.max(bytes, cub.arg_extremum<u32>(stream, op, count)?.scratch_bytes())
+        }
         bytes = std.num.max(bytes, cub.select_flagged<f32>(stream, count)?.scratch_bytes())
         std.num.max(bytes, cub.select_flagged<u32>(stream, count)?.scratch_bytes())
     }?
-    expect(peak > 0, "Queried scratch size must be positive")?
+    expect(peak > 0, "A nonzero scratch size keeps CUB in execution mode")?
     peak
 }
 
@@ -57,7 +63,7 @@ priv fn alloc_suite(mut ctx: cuda.Context, count: u64, scratch_bytes: u64) -> Su
     errdefer { let _ = try cuda.free(mut ctx, u_scalar.raw()) }
     let flags = cuda.allocate_typed<u8>(mut ctx, count)?
     errdefer { let _ = try cuda.free(mut ctx, flags.raw()) }
-    let selected = cuda.allocate_typed<u64>(mut ctx, 1)?
+    let selected = cuda.allocate_typed<u64>(mut ctx, 2)?
     errdefer { let _ = try cuda.free(mut ctx, selected.raw()) }
     let scratch = cuda.allocate(mut ctx, scratch_bytes)?
     SuiteBuffers { f_in, f_out, f_scalar, u_in, u_out, u_scalar, flags, selected, scratch }
@@ -287,6 +293,56 @@ priv fn check_active_ranges_and_large_select(mut ctx: cuda.Context, queue: cuda.
     expect(got[0] == 100u32, "Active-range non-overlapping reduction must compute 100")?
 }
 
+priv fn check_extrema(target: cuda.Execution, bufs: SuiteBuffers, count: u64, op: cub.ExtremumOp)
+    needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, cub.Error, Failure } {
+    let ctx = target.ctx
+    let f = cub.ArgOutput { value: bufs.f_scalar, index: bufs.selected.slice(0, 1)? }
+    let u = cub.ArgOutput { value: bufs.u_scalar, index: bufs.selected.slice(1, 1)? }
+    cuda.with_native_stream(ctx, target.queue) { stream =>
+        let floats = cub.extremum<f32>(stream, op, count)?
+        let words = cub.extremum<u32>(stream, op, count)?
+        let indexed_f = cub.arg_extremum<f32>(stream, op, count)?
+        let indexed_u = cub.arg_extremum<u32>(stream, op, count)?
+        let alias = cub.ArgOutput { value: cuda.device_view<u32>(ctx, u.index.raw())?, index: u.index }
+        let rejected = try {
+            indexed_u.run(bufs.u_in, alias, bufs.scratch)?
+            false
+        } catch { cub.Error.Overlap => true, _ => ? }
+        expect(rejected, "The value and index cannot share output bytes")?
+        cuda.with_graph(target, { _ =>
+            floats.run(bufs.f_in, bufs.f_out, bufs.scratch)?
+            words.run(bufs.u_in, bufs.u_out, bufs.scratch)?
+            indexed_f.run(bufs.f_in, f, bufs.scratch)?
+            indexed_u.run(bufs.u_in, u, bufs.scratch)?
+        }) { graph =>
+            for pass in [1u64, 3u64] {
+                let a = Vec.filled(count, 0.0f32)
+                let b = Vec.filled(count, 0x80000000u32)
+                let x = if op is .Min { -pass.to_f32() } else { pass.to_f32() }
+                let y = if op is .Min { pass.to_u32() } else { std.u32.MAX - pass.to_u32() }
+                let i = pass % count
+                let j = (pass + 1) % count
+                a[i] = x
+                a[count - 1] = x
+                b[j] = y
+                b[count - 1] = y
+                bufs.f_in.upload_f32(ctx, a)?
+                bufs.u_in.upload_u32(ctx, b)?
+                cuda.sync(ctx)?
+                graph.launch()?
+                cuda.finish(ctx, target.queue)?
+                expect(download_f32_vec(ctx, bufs.f_out, 1)?[0] == x, "Expected f32 extremum $x for $count elements")?
+                expect(download_u32(ctx, bufs.u_out, 1)?[0] == y, "Expected u32 extremum $y for $count elements")?
+                expect(download_f32_vec(ctx, f.value, 1)?[0] == x, "The indexed reduction must also return $x")?
+                expect(download_u32(ctx, u.value, 1)?[0] == y, "The indexed reduction must also return $y")?
+                expect(download_u64_scalar(ctx, f.index)? == i, "The first f32 match is at index $i")?
+                expect(download_u64_scalar(ctx, u.index)? == j, "The first u32 match is at index $j")?
+            }
+        }?
+    }?
+}
+
 priv fn check_size(mut ctx: cuda.Context, queue: cuda.Stream, count: u64)
     needs { cuda.Driver, cub.Library, std.Unsafe, std.sys.Stdio }
     fails { cuda.Error, cub.Error, Failure } {
@@ -297,4 +353,7 @@ priv fn check_size(mut ctx: cuda.Context, queue: cuda.Stream, count: u64)
     check_select_variants(ctx, queue, bufs, count)?
     check_graph_reduce_scan(ctx, queue, bufs, count)?
     check_graph_select(ctx, queue, bufs, count)?
+    for op in [cub.ExtremumOp.Min, .Max] {
+        check_extrema(cuda.on(ctx, queue), bufs, count, op)?
+    }
 }

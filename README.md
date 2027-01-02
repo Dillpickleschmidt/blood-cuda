@@ -30,7 +30,7 @@ Times varied more for independent FFTs and requests with transfers.
 | [`cufft`](docs/coverage.md#cufft)         | Real and complex FFTs, 1D to 3D             | In-place real FFTs, FP16, BF16    |
 | [`cublas`](docs/coverage.md#cublas)       | Matrix and vector math                      | FP16, BF16, mixed precision       |
 | [`cusolver`](docs/coverage.md#cusolver)   | Dense solves, QR, thin SVD                  | Sparse and batched solves         |
-| [`cub`](docs/cub.md)                      | Sums, prefix scans, flagged selection       | Sort, segmented operations        |
+| [`cub`](docs/cub.md)                      | Sums, extrema, scans, flagged selection     | Sort, segmented operations        |
 | [`npp`](docs/npp.md)                      | Signal math, masks, resize, regional labels | Multichannel images, filters      |
 | [`nvcomp`](docs/nvcomp.md)                | Batched raw LZ4 on trusted data             | LZ4 frames, other codecs          |
 | [`nvml`](docs/nvml.md)                    | GPU identity and read-only telemetry        | Device controls                   |

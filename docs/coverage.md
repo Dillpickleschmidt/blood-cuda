@@ -16,7 +16,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)                    | Fourier transforms                                      |
 | [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)                  | Matrix and vector operations                            |
 | [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)              | Dense matrix factorizations and solves                  |
-| [CUB](https://nvidia.github.io/cccl/unstable/cub/)                     | 🟡 [`cub`](cub.md)                      | Device sums, prefix scans, and flagged selection        |
+| [CUB](https://nvidia.github.io/cccl/unstable/cub/)                     | 🟡 [`cub`](cub.md)                      | Sums, extrema, first indices, scans, flagged selection  |
 | [NPP](https://docs.nvidia.com/cuda/npp/index.html)                     | 🟡 [`npp`](npp.md)                      | Signals, image masks, resize, and region labels         |
 | [nvCOMP](https://docs.nvidia.com/cuda/nvcomp/index.html)               | 🟡 [`nvcomp`](nvcomp.md)                | Batch compression and decompression of raw LZ4 blocks   |
 | [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)                    | Identity and read-only GPU telemetry                    |

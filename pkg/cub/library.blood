@@ -19,6 +19,10 @@ priv enum Kind { Float32, Uint32 }
 pub extern service Library {
     priv fn sum(op: SumOp, kind: Kind, scratch: u64, mut scratch_bytes: u64,
         input: u64, output: u64, count: i32, stream: u64) -> i32 = "blood_cub_sum";
+    priv fn extremum(op: ExtremumOp, kind: Kind, scratch: u64, mut scratch_bytes: u64,
+        input: u64, output: u64, count: i32, stream: u64) -> i32 = "blood_cub_extremum";
+    priv fn arg_extremum(op: ExtremumOp, kind: Kind, scratch: u64, mut scratch_bytes: u64,
+        input: u64, value: u64, index: u64, count: i64, stream: u64) -> i32 = "blood_cub_arg_extremum";
     priv fn select_flagged(kind: Kind, scratch: u64, mut scratch_bytes: u64,
         input: u64, flags: u64, output: u64, num_selected: u64,
         count: i64, stream: u64) -> i32 = "blood_cub_select_flagged";
@@ -39,6 +43,10 @@ pub enum Error {
 @derive(Copy, Eq)
 @repr(u32)
 pub enum SumOp { Reduce, InclusiveScan, ExclusiveScan }
+
+@derive(Copy, Eq)
+@repr(u32)
+pub enum ExtremumOp { Min, Max }
 
 /// Restrict CUB operations to f32 and u32 device views.
 pub trait Element {
