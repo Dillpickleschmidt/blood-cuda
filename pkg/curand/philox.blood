@@ -74,10 +74,12 @@ priv fn output<T>(rng: Philox, data: cuda.DeviceView<T>) -> u64
 pub fn with_philox(target: cuda.Execution, seed: u64, offset: u64,
     body: Philox -> () fails E)
     needs { cuda.Driver, Library, std.Unsafe } fails { cuda.Error, Error, E } {
-    let handle = 0u64
-    defer destroy(handle)?
+    let owned = 0u64
+    defer destroy(owned)?
     cuda.with_native_stream(target.ctx, target.queue) { stream =>
+        let handle = 0u64
         check(Library.create(mut handle, RNG_PHILOX4_32_10))?
+        owned = handle
         check(Library.stream(handle, stream.raw()))?
         check(Library.set_seed(handle, seed))?
         check(Library.set_offset(handle, offset))?
