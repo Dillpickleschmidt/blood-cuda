@@ -202,6 +202,30 @@ pub linear struct NativeStream {
     priv queue: Stream
 }
 
+/// The flags field holds the cuStreamGetFlags bitmask.
+pub struct StreamInfo {
+    pub device: DeviceInfo
+    pub flags: u32
+}
+
+/// Confirm that the stream's context is current on this thread.
+/// # Errors
+/// WrongContext means that another context or no context is current.
+pub fn NativeStream.check_current(stream: NativeStream) needs { Driver } fails { Error } {
+    check_current(stream.ctx)?
+}
+
+/// Query the device and stream flags once before a batch of native operations.
+/// # Errors
+/// The context is not current, cuStreamGetFlags is missing, or a driver query fails.
+pub fn NativeStream.info(stream: NativeStream) -> StreamInfo needs { Driver } fails { Error } {
+    stream.check_current()?
+    let lib = stream.ctx.lib
+    let flags = 0u32
+    check(Driver.stream_flags(symbol(lib, c"cuStreamGetFlags")?, stream.queue.handle, mut flags))?
+    StreamInfo { device: read_device_info(lib, stream.ctx.ordinal)?, flags }
+}
+
 /// # Safety
 /// Use the handle only during the callback. Do not destroy the stream.
 pub fn NativeStream.raw(stream: NativeStream) -> u64 needs { std.Unsafe } { stream.queue.handle }

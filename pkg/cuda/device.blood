@@ -142,8 +142,29 @@ pub fn device_count() -> i32 needs { Driver } fails { Error } {
 pub fn device_info(ordinal: i32) -> DeviceInfo needs { Driver } fails { Error } {
     let lib = init_driver()?
     defer { let _ = Driver.close(lib) }
+    read_device_info(lib, ordinal)?
+}
+
+priv fn device_id(lib: u64, ordinal: i32) -> i32 needs { Driver } fails { Error } {
     let dev = 0i32
     check(Driver.device(symbol(lib, c"cuDeviceGet")?, mut dev, ordinal))?
+    dev
+}
+
+/// Read the binary device or MIG instance UUID without opening a context.
+/// # Errors
+/// The driver is unavailable, lacks cuDeviceGetUuid_v2, or rejects the ordinal.
+pub fn device_uuid(ordinal: i32) -> [u8; 16] needs { Driver } fails { Error } {
+    let lib = init_driver()?
+    defer { let _ = Driver.close(lib) }
+    let dev = device_id(lib, ordinal)?
+    let uuid: [u8; 16] = [0; 16]
+    check(Driver.device_uuid(symbol(lib, c"cuDeviceGetUuid_v2")?, mut uuid, dev))?
+    uuid
+}
+
+priv fn read_device_info(lib: u64, ordinal: i32) -> DeviceInfo needs { Driver } fails { Error } {
+    let dev = device_id(lib, ordinal)?
     let reader = DeviceReader {
         dev,
         get_name: symbol(lib, c"cuDeviceGetName")?,

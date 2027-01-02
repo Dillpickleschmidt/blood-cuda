@@ -16,6 +16,8 @@ deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
 
 Use `cuda.device_count()` and `cuda.device_info(ordinal)` to check the
 [available devices and launch limits](../pkg/cuda/device.blood) before you open a context.
+Use `cuda.device_uuid(ordinal)?` for the 16-byte device or MIG instance UUID.
+Match devices by UUID across APIs because device order can differ.
 
 This entry point uploads four floats and releases the context on return,
 including when an operation fails. Replace `myapp` with your app's namespace.

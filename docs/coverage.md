@@ -38,7 +38,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 
 | Operation                                                                  | Support | Scope                                                             |
 | -------------------------------------------------------------------------- | :-----: | ----------------------------------------------------------------- |
-| [Device discovery](usage.md#open-device-0)                                 |   ✅    | Device count, name, compute capability, memory, and launch limits |
+| [Device discovery](usage.md#open-device-0)                                 |   ✅    | Count, name, UUID, compute capability, memory, and launch limits  |
 | Contexts                                                                   |   ✅    | Keep the context current on the calling thread.                   |
 | [Driver errors](usage.md#handle-errors)                                    |   ✅    | Error names and descriptions                                      |
 | [Device buffers](usage.md#work-with-buffers)                               |   ✅    | Raw and typed buffers, slices, copies, and zero fill              |
@@ -55,7 +55,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | Module globals                                                             |   🟡    | Write a complete global as `u64` words.                           |
 | Occupancy                                                                  |   🟡    | Maximum active blocks per multiprocessor for a given launch       |
 | [Streams and events](streams.md)                                           |   ✅    | Nonblocking queries, waits between streams, and elapsed time      |
-| [Native code](interop.md#submit-native-work)                               |   ✅    | Borrow stream handles and device pointers.                        |
+| [Native code](interop.md#submit-native-work)                               |   ✅    | Borrowed handles and pointers, stream flags, and context checks   |
 | [CUDA graphs](streams.md#replay-a-cuda-graph)                              |   🟡    | Capture, upload, and replay on one nonblocking stream             |
 | Multi-stream capture, explicit graph nodes, and graph updates              |   ❌    |                                                                   |
 | Cooperative launches, textures, and surfaces                               |   ❌    |                                                                   |

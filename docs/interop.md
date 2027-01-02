@@ -131,6 +131,10 @@ cuda.with_native_stream(ctx, queue) { stream =>
 }?
 ```
 
+Call `stream.info()?` before a batch to read the device properties and the `cuStreamGetFlags` bitmask.
+If a callback can switch contexts, call `stream.check_current()?` before each native call.
+Both methods fail with `cuda.Error.WrongContext` if the stream's context is not current on this thread.
+
 The scope borrows the context. This prevents `free` and `close` during
 the call. `stream.device` checks the allocation and the requested byte
 count. The scope waits for the stream on success and on ordinary failure.
