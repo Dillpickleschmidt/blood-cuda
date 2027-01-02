@@ -1,4 +1,4 @@
-/// Link named LTO IR inputs into a CUBIN or PTX image with nvJitLink.
+/// Link named LTO IR and fatbin inputs into a CUBIN or PTX image with nvJitLink.
 namespace nvjitlink
 
 pub extern service Library {
@@ -18,6 +18,7 @@ pub extern service Library {
 }
 
 priv const INPUT_LTOIR: i32 = 3
+priv const INPUT_FATBIN: i32 = 4
 
 @derive(Copy, Eq)
 pub struct Version { pub major: u32, pub minor: u32 }
@@ -30,6 +31,15 @@ pub enum Error {
 }
 
 pub struct Input { pub name: str, pub ir: [u8] }
+
+pub struct Fatbin { pub name: str, pub data: [u8] }
+
+/// Borrow LTO IR and fatbins until Program.link returns.
+@derive(Copy)
+pub struct Program {
+    pub ir: [Input] = []
+    pub libraries: [Fatbin] = []
+}
 
 @derive(Copy, Eq)
 pub enum Output { Cubin, Ptx }
@@ -146,28 +156,41 @@ priv fn image_bytes(handle: u64, output: Output) -> Vec<u8> needs { Library } fa
     code.into_vec()
 }
 
-/// Link borrowed LTO IR. The image owns the linked bytes and the information log.
+priv fn add_data(handle: u64, kind: i32, name: str, data: [u8])
+    needs { Library, std.mem.Arena } fails { Error } {
+    if data.is_empty() { fail .InvalidInput }
+    check(handle, Library.add(handle, kind, data, data.len(), cstr(name)?))?
+}
+
+/// Link LTO IR with the same options and errors as Program.link.
+pub fn link(target: cuda.ComputeCapability, inputs: [Input], output: Output = .Cubin,
+    options: [str] = []) -> Image needs { Library } fails { Error } {
+    Program { ir: inputs }.link(target, output, options)?
+}
+
+/// Link LTO IR and fatbin libraries. The image owns the linked bytes and the information log.
 /// Do not pass options with the prefixes -arch, -lto, -ptx, or -r, or the flags
 /// -Xptxas=-c and -Xptxas=--compile-only. Pass other options as separate strings.
 /// For PTX, the driver can report unresolved device calls at load time.
 /// # Errors
-/// InvalidInput means empty input, an invalid target, or an invalid option or name.
+/// InvalidInput means no inputs, an empty payload, a fatbin that fails cuda.validate_fatbin,
+/// or an invalid target, option, or name.
 /// Link includes the nvJitLink status code and the available error log.
 /// InvalidImage means the linked output is empty or a CUBIN fails cuda.validate_cubin.
-pub fn link(target: cuda.ComputeCapability, inputs: [Input], output: Output = .Cubin,
+pub fn Program.link(program: Program, target: cuda.ComputeCapability, output: Output = .Cubin,
     options: [str] = []) -> Image needs { Library } fails { Error } {
-    if inputs.is_empty() { fail .InvalidInput }
+    if program.ir.is_empty() && program.libraries.is_empty() { fail .InvalidInput }
+    for library in program.libraries {
+        if (try cuda.validate_fatbin(library.data)) is .Err(_) { fail .InvalidInput }
+    }
     provide { std.mem.Arena } {
         let args = arguments(target, output, options)?
         let handle = 0u64
         let status = Library.create(mut handle, args.len().to_u32(), args)
         defer destroy(handle)?
         check(handle, status)?
-        for input in inputs {
-            if input.ir.is_empty() { fail .InvalidInput }
-            let name = cstr(input.name)?
-            check(handle, Library.add(handle, INPUT_LTOIR, input.ir, input.ir.len(), name))?
-        }
+        for input in program.ir { add_data(handle, INPUT_LTOIR, input.name, input.ir)? }
+        for library in program.libraries { add_data(handle, INPUT_FATBIN, library.name, library.data)? }
         check(handle, Library.complete(handle))?
         Image { code: image_bytes(handle, output)?, output, log: read_log(handle, .Info) }
     }

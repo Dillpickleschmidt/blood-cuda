@@ -125,7 +125,17 @@ let module = image.load(ctx)?
 
 `compile_lto` adds `-dlto`. The linker borrows the inputs and returns an owned CUBIN.
 Pass `.Ptx` as the third argument to get PTX. Read `image.log` for messages.
-`nvjitlink.link` rejects options with the prefixes `-arch`, `-lto`, `-ptx`, or `-r`,
+
+To link a device library, add its complete version 1 fatbin to a program.
+The linker checks the fatbin header and payload length. Use only trusted code.
+
+```blood
+let libraries = [nvjitlink.Fatbin { name: "device.fatbin", data: bytes }]
+let program = nvjitlink.Program { ir: inputs, libraries }
+let linked = program.link(target)?
+```
+
+`nvjitlink.link` and `Program.link` reject options with the prefixes `-arch`, `-lto`, `-ptx`, or `-r`,
 as well as `-Xptxas=-c` and `-Xptxas=--compile-only`.
 For example, nvJitLink 13.5 treats `-rdc=false` as a request for relocatable output.
 On failure, `nvjitlink.Error.Link` contains the status and the available error log.

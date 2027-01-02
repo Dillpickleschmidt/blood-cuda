@@ -25,6 +25,8 @@ if [ "$app" = interop ]; then
         "$nvcc" --fatbin -arch=native -dc -dlto "tests/interop/$name.cu" -o "$dir/$name.fatbin"
     done
     printf '\005\000\000\000\011\000\000\000\007' > "$dir/input.bin"
+elif [ "$app" = jit ]; then
+    "$nvcc" --fatbin -arch=native -dc -dlto tests/nvjitlink/device.cu -o "$dir/device.fatbin"
 fi
 cd "$dir"
 "$@" "./$app-test"

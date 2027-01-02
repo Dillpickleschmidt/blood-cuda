@@ -8,7 +8,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | ---------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------- |
 | [CUDA Driver](https://docs.nvidia.com/cuda/cuda-driver-api/index.html) | ✅ [`cuda`](#cuda-driver)    | Devices, memory, kernels, streams, events, and graphs   |
 | [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html)                 | ✅ [`nvrtc`](#nvrtc)         | Compile CUDA C++ at runtime                             |
-| [nvJitLink](https://docs.nvidia.com/cuda/nvjitlink/index.html)         | ✅ [`nvjitlink`](#nvjitlink) | Link LTO IR at runtime                                  |
+| [nvJitLink](https://docs.nvidia.com/cuda/nvjitlink/index.html)         | ✅ [`nvjitlink`](#nvjitlink) | Link LTO IR and fatbins at runtime                      |
 | [cuFFTDx](https://docs.nvidia.com/cuda/libmathdx/cufftdx.html)         | 🟡 [`cufftdx`](#cufftdx)     | Generate an FFT device function for a caller kernel     |
 | [cuFFT](https://docs.nvidia.com/cuda/cufft/index.html)                 | ✅ [`cufft`](#cufft)         | Fourier transforms                                      |
 | [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)       | Matrix and vector operations                            |
@@ -73,8 +73,8 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 
 ### nvJitLink
 
-[Link named LTO IR inputs](usage.md#link-device-code) to a CUBIN or PTX image.
-The package exposes the linker version, options, and logs. It accepts only LTO IR inputs.
+[Link named LTO IR inputs and fatbins](usage.md#link-device-code) to a CUBIN or PTX image.
+The package exposes the linker version, options, and logs.
 
 ### cuFFTDx
 
