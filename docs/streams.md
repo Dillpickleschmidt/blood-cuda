@@ -35,6 +35,22 @@ cuda.read_staged(ctx, output, mut result)?
 
 `read_staged` waits for the download. The result is `[2, 2, 3, 4]`.
 
+## Copy and clear device memory
+
+Use `copy_on` and `zero_on` to queue work on the same stream as a kernel.
+For example, copy the input and clear a separate scratch buffer.
+
+```blood
+let target = cuda.on(ctx, queue)
+cuda.copy_on(target, dst, src)?
+cuda.zero_on(target, scratch)?
+```
+
+The copy writes all of `src` to the start of `dst`. The source and the
+written range must be disjoint. The clear sets each byte of `scratch` to zero.
+Both operations support [graph capture](#replay-a-cuda-graph).
+Keep the buffers live until the stream finishes the last use.
+
 ## Reuse memory safely
 
 - `cuda.stage`, `cuda.read_staged` and `cuda.unpin` wait for the pinned

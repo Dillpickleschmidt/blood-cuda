@@ -47,7 +47,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [Device discovery](usage.md#open-device-0)                                 |   ✅    | Count, name, UUID, compute capability, memory, and launch limits  |
 | Contexts                                                                   |   ✅    | Keep the context current on the calling thread.                   |
 | [Driver errors](usage.md#handle-errors)                                    |   ✅    | Error names and descriptions                                      |
-| [Device buffers](usage.md#work-with-buffers)                               |   ✅    | Raw and typed buffers, slices, copies, and zero fill              |
+| [Device buffers](usage.md#work-with-buffers)                               |   ✅    | Raw and typed buffers, slices, stream copies, and zero fill       |
 | [Pinned host memory](interop.md#borrow-pinned-bytes)                       |   ✅    | Direct host access and asynchronous transfers                     |
 | [Host memory registration](interop.md#register-existing-host-memory)       |   ✅    | Transfer a caller-owned buffer on one stream.                     |
 | [Owned allocations](streams.md#own-a-device-allocation)                    |   ✅    | Release after all listed streams finish.                          |
@@ -57,7 +57,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | CUDA memory and event sharing between processes                            |   ❌    |                                                                   |
 | [Kernel modules](usage.md#load-ptx-and-choose-an-argument-format)          |   ✅    | PTX, CUDA CUBINs, and version 1 fatbins                           |
 | [Kernel launches](usage.md#launch-a-kernel-in-blood)                       |   ✅    | 1D, 2D, or 3D grids and blocks with dynamic shared memory         |
-| [Kernel arguments](usage.md#check-a-kernel-layout)                         |   ✅    | Raw bytes or checked layouts for buffers, `u32`, `u64`, and `f32` |
+| [Kernel arguments](usage.md#check-a-kernel-layout)                         |   ✅    | Raw bytes, pointers, `i32`, `u32`, `i64`, `u64`, `f32`, and `f64` |
 | Module globals                                                             |   🟡    | Write a complete global as `u64` words.                           |
 | Occupancy                                                                  |   🟡    | Maximum active blocks per multiprocessor for a given launch       |
 | [Streams and events](streams.md)                                           |   ✅    | Nonblocking queries, waits between streams, and elapsed time      |
