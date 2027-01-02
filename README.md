@@ -19,19 +19,20 @@ Times varied more for independent FFTs and requests with transfers.
 
 </details>
 
-| Package                                   | ✓ Available                             | ✕ Missing                         |
-| ----------------------------------------- | --------------------------------------- | --------------------------------- |
-| [`cuda`](docs/coverage.md#cuda-driver)    | PTX, fatbins, CUBINs, graph replay      | Unified memory, peer copies       |
-| [`nvrtc`](docs/coverage.md#nvrtc)         | Compile CUDA C++ to PTX or LTO IR       | CUBIN output                      |
-| [`nvjitlink`](docs/coverage.md#nvjitlink) | Link LTO IR and fatbins to CUBIN or PTX | Archive and object inputs         |
-| [`cufftdx`](docs/cufftdx.md)              | Call a complex FFT in a CUDA kernel     | Real FFTs, FP16, thread FFTs      |
-| [`mathdx`](docs/mathdx.md)                | Philox, GEMM and Cholesky in a kernel   | Other generators, mixed precision |
-| [`cufft`](docs/coverage.md#cufft)         | Real and complex FFTs, 1D to 3D         | In-place real FFTs, FP16, BF16    |
-| [`cublas`](docs/coverage.md#cublas)       | Matrix and vector math                  | FP16, BF16, mixed precision       |
-| [`cusolver`](docs/coverage.md#cusolver)   | Dense solves, QR, thin SVD              | Sparse and batched solves         |
-| [`cub`](docs/cub.md)                      | Sums, prefix scans, flagged selection   | Sort, segmented operations        |
-| [`nvml`](docs/nvml.md)                    | GPU identity and read-only telemetry    | Device controls                   |
-| [`nvtx`](docs/nvtx.md)                    | Markers and nested thread ranges        | Custom domains and colors         |
+| Package                                   | ✓ Available                                 | ✕ Missing                         |
+| ----------------------------------------- | ------------------------------------------- | --------------------------------- |
+| [`cuda`](docs/coverage.md#cuda-driver)    | PTX, fatbins, CUBINs, graph replay          | Unified memory, peer copies       |
+| [`nvrtc`](docs/coverage.md#nvrtc)         | Compile CUDA C++ to PTX or LTO IR           | CUBIN output                      |
+| [`nvjitlink`](docs/coverage.md#nvjitlink) | Link LTO IR and fatbins to CUBIN or PTX     | Archive and object inputs         |
+| [`cufftdx`](docs/cufftdx.md)              | Call a complex FFT in a CUDA kernel         | Real FFTs, FP16, thread FFTs      |
+| [`mathdx`](docs/mathdx.md)                | Philox, GEMM and Cholesky in a kernel       | Other generators, mixed precision |
+| [`cufft`](docs/coverage.md#cufft)         | Real and complex FFTs, 1D to 3D             | In-place real FFTs, FP16, BF16    |
+| [`cublas`](docs/coverage.md#cublas)       | Matrix and vector math                      | FP16, BF16, mixed precision       |
+| [`cusolver`](docs/coverage.md#cusolver)   | Dense solves, QR, thin SVD                  | Sparse and batched solves         |
+| [`cub`](docs/cub.md)                      | Sums, prefix scans, flagged selection       | Sort, segmented operations        |
+| [`npp`](docs/npp.md)                      | Signal math, masks, resize, regional labels | Multichannel images, filters      |
+| [`nvml`](docs/nvml.md)                    | GPU identity and read-only telemetry        | Device controls                   |
+| [`nvtx`](docs/nvtx.md)                    | Markers and nested thread ranges            | Custom domains and colors         |
 
 **✕ Missing bindings** include CUDA Runtime, host cuRAND, cuBLASLt, cuSPARSE, cuDNN, and NCCL.
 [cudarc 0.19.10](https://github.com/chelsea0x3b/cudarc/blob/ec1cac71dab29498240704a9e4a264fbbec19495/src/lib.rs#L127-L194) exposes all six. [Full package list](docs/coverage.md#package-coverage)

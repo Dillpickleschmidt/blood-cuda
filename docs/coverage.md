@@ -17,6 +17,7 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)               | ✅ [`cublas`](#cublas)                  | Matrix and vector operations                            |
 | [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html)           | ✅ [`cusolver`](#cusolver)              | Dense matrix factorizations and solves                  |
 | [CUB](https://nvidia.github.io/cccl/cub/)                              | 🟡 [`cub`](cub.md)                      | Device sums, prefix scans, and flagged selection        |
+| [NPP](https://docs.nvidia.com/cuda/npp/index.html)                     | 🟡 [`npp`](npp.md)                      | Signals, image masks, resize, and region labels         |
 | [NVML](https://docs.nvidia.com/deploy/nvml-api/)                       | 🟡 [`nvml`](nvml.md)                    | Identity and read-only GPU telemetry                    |
 | [NVTX](https://nvidia.github.io/NVTX/)                                 | 🟡 [`nvtx`](nvtx.md)                    | Markers and nested thread ranges                        |
 | CUDA Runtime (`cudart`)                                                | ❌                                      | Runtime calls such as `cudaMalloc`                      |
@@ -30,7 +31,6 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | cuTENSOR                                                               | ❌                                      | Tensor contractions and reductions                      |
 | NCCL                                                                   | ❌                                      | Communication between GPUs                              |
 | cuDNN                                                                  | ❌                                      | Neural network operations                               |
-| NPP                                                                    | ❌                                      | Image and signal processing                             |
 | nvJPEG                                                                 | ❌                                      | JPEG encoding and decoding                              |
 | cuFile                                                                 | ❌                                      | Direct transfers between storage and GPU memory         |
 | CUPTI                                                                  | ❌                                      | Profiling and tracing                                   |

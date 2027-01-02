@@ -1,0 +1,23 @@
+Package {
+    name: "npp"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cuda", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "nppGetLibVersion",
+            "nppsMul_32f_Ctx",
+            "nppsMulC_32f_Ctx",
+            "nppsThreshold_LTVal_32f_Ctx",
+            "nppsThreshold_GTVal_32f_Ctx",
+            "nppiResize_8u_C1R_Ctx",
+            "nppiCompareC_8u_C1R_Ctx",
+            "nppiAbsDiff_8u_C1R_Ctx",
+            "nppiLabelMarkersUFGetBufferSize_32u_C1R",
+            "nppiLabelMarkersUF_8u32u_C1R_Ctx"
+        ]
+        linux: Link {
+            libs: ["npps", "nppig", "nppitc", "nppial", "nppif", "nppc"]
+        }
+    }
+}

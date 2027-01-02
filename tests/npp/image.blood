@@ -1,0 +1,249 @@
+/// Verify pitched 8-bit image resize, compare-to-constant, and absolute difference on GPU.
+namespace test_npp
+
+priv fn ref_compare(pixels: [u8], rule: npp.Compare) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pixels.len())
+    for p in pixels {
+        let matched = match rule.op {
+            .Less => p < rule.value,
+            .LessEq => p <= rule.value,
+            .Eq => p == rule.value,
+            .GreaterEq => p >= rule.value,
+            .Greater => p > rule.value,
+        }
+        out.push(if matched { 255u8 } else { 0u8 })
+    }
+    out
+}
+
+priv fn ref_abs_diff(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0u64..a.len() {
+        out.push(if a[i] >= b[i] { a[i] - b[i] } else { b[i] - a[i] })
+    }
+    out
+}
+
+priv fn sample_p1() -> [u8; 20] {
+    [
+        0, 10, 50, 100, 255,
+        49, 50, 51, 200, 12,
+        5, 80, 50, 0, 254,
+        128, 64, 32, 16, 50
+    ]
+}
+
+priv fn sample_p2() -> [u8; 20] {
+    [
+        255, 10, 40, 150, 0,
+        50, 50, 50, 180, 19,
+        25, 10, 60, 5, 254,
+        100, 64, 96, 15, 70
+    ]
+}
+
+priv fn check_resize_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let small_spec = npp.ImageSpec { width: 2, height: 2, stride_bytes: 5 }
+    let large_spec = npp.ImageSpec { width: 4, height: 4, stride_bytes: 7 }
+    let s_buf = cuda.allocate_owned<u8>(mut ctx, 10, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move s_buf)?
+    let d_nn_buf = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move d_nn_buf)?
+    let d_lin_buf = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move d_lin_buf)?
+    let down_buf = cuda.allocate_owned<u8>(mut ctx, 10, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move down_buf)?
+
+    let small_pixels: [u8; 4] = [10, 50, 90, 210]
+    s_buf.get_view().upload(ctx, pack_pitched(small_pixels, small_spec, SRC_POISON))?
+    d_nn_buf.get_view().upload(ctx, Vec.filled(28, PAD_SENTINEL))?
+    d_lin_buf.get_view().upload(ctx, Vec.filled(28, PAD_SENTINEL))?
+    down_buf.get_view().upload(ctx, Vec.filled(10, PAD_SENTINEL))?
+    cuda.sync(ctx)?
+
+    let src_small = npp.image(s_buf.get_view(), small_spec)?
+    let dst_nn = npp.image(d_nn_buf.get_view(), large_spec)?
+    let dst_lin = npp.image(d_lin_buf.get_view(), large_spec)?
+    let dst_down = npp.image(down_buf.get_view(), small_spec)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        expect_ok(npp.resize_u8(npp_ctx, src_small, dst_nn, .Nearest)?, "resize nn up")?
+        expect_ok(npp.resize_u8(npp_ctx, src_small, dst_lin, .Linear)?, "resize lin up")?
+        expect_ok(npp.resize_u8(npp_ctx, dst_lin, dst_down, .Linear)?, "resize lin down")?
+    }?
+
+    let got_nn = Vec.filled(28, 0u8)
+    let got_lin = Vec.filled(28, 0u8)
+    let got_down = Vec.filled(10, 0u8)
+    let nn_slice = got_nn.view_of_mut()
+    let lin_slice = got_lin.view_of_mut()
+    let down_slice = got_down.view_of_mut()
+    d_nn_buf.get_view().download(ctx, mut nn_slice)?
+    d_lin_buf.get_view().download(ctx, mut lin_slice)?
+    down_buf.get_view().download(ctx, mut down_slice)?
+
+    check_pitched(got_nn, [
+        10, 10, 50, 50,
+        10, 10, 50, 50,
+        90, 90, 210, 210,
+        90, 90, 210, 210
+    ], large_spec, "resize nearest 2x2->4x4")?
+    check_pitched(got_lin, [
+        10, 20, 40, 50,
+        30, 45, 75, 90,
+        70, 95, 145, 170,
+        90, 120, 180, 210
+    ], large_spec, "resize linear 2x2->4x4")?
+    check_pitched(got_down, [26, 64, 94, 176], small_spec, "resize linear 4x4->2x2")?
+}
+
+priv fn check_compare_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let spec_src = npp.ImageSpec { width: 5, height: 4, stride_bytes: 7 }
+    let spec_dst = npp.ImageSpec { width: 5, height: 4, stride_bytes: 9 }
+    let bsrc = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bsrc)?
+    let bdst = cuda.allocate_owned<u8>(mut ctx, 36, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bdst)?
+
+    let p1 = sample_p1()
+    bsrc.get_view().upload(ctx, pack_pitched(p1, spec_src, SRC_POISON))?
+    bdst.get_view().upload(ctx, Vec.filled(36, PAD_SENTINEL))?
+    cuda.sync(ctx)?
+
+    let img = npp.image(bsrc.get_view(), spec_src)?
+    let dst = npp.image(bdst.get_view(), spec_dst)?
+    let ops: [npp.CompareOp; 5] = [.Less, .LessEq, .Eq, .GreaterEq, .Greater]
+    for op in ops {
+        let rule = npp.Compare { op, value: 50u8 }
+        cuda.with_native_stream(ctx, queue) { stream =>
+            let npp_ctx = npp.context(stream)?
+            expect_ok(npp.compare_const_u8(npp_ctx, img, dst, rule)?, "compare_const")?
+        }?
+        let got = Vec.filled(36, 0u8)
+        let slice = got.view_of_mut()
+        bdst.get_view().download(ctx, mut slice)?
+        check_pitched(got, ref_compare(p1, rule), spec_dst, "compare_const_u8")?
+    }
+}
+
+priv fn check_exact_span_zeros(got: [u8], spec: npp.ImageSpec) needs { std.sys.Stdio } fails { Failure } {
+    for i in 0u64..got.len() {
+        let col = i % spec.stride_bytes.to_u64()
+        let want = if col < spec.width.to_u64() { 0u8 } else { PAD_SENTINEL }
+        expect(got[i] == want, "exact span byte $i mismatch")?
+    }
+}
+
+priv fn check_abs_diff_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let spec1 = npp.ImageSpec { width: 5, height: 4, stride_bytes: 7 }
+    let spec2 = npp.ImageSpec { width: 5, height: 4, stride_bytes: 11 }
+    let spec_dst = npp.ImageSpec { width: 5, height: 4, stride_bytes: 9 }
+    let spec_exact = npp.ImageSpec { width: 5, height: 4, stride_bytes: 8 }
+
+    let b1 = cuda.allocate_owned<u8>(mut ctx, 28, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move b1)?
+    let b2 = cuda.allocate_owned<u8>(mut ctx, 44, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move b2)?
+    let bdst = cuda.allocate_owned<u8>(mut ctx, 36, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bdst)?
+    let span = (spec_exact.height - 1).to_u64() * spec_exact.stride_bytes.to_u64()
+        + spec_exact.width.to_u64()
+    let bexact = cuda.allocate_owned<u8>(mut ctx, span, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move bexact)?
+
+    let p1 = sample_p1()
+    let p2 = sample_p2()
+    b1.get_view().upload(ctx, pack_pitched(p1, spec1, SRC_POISON))?
+    b2.get_view().upload(ctx, pack_pitched(p2, spec2, 200u8))?
+    bdst.get_view().upload(ctx, Vec.filled(36, PAD_SENTINEL))?
+    bexact.get_view().upload(ctx, Vec.filled(span, PAD_SENTINEL))?
+    cuda.sync(ctx)?
+
+    let img1 = npp.image(b1.get_view(), spec1)?
+    let img2 = npp.image(b2.get_view(), spec2)?
+    let dst = npp.image(bdst.get_view(), spec_dst)?
+    let exact = npp.image(bexact.get_view(), spec_exact)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        expect_ok(npp.abs_diff_u8(npp_ctx, img1, img2, dst)?, "abs_diff_u8")?
+        expect_ok(npp.abs_diff_u8(npp_ctx, img1, img1, exact)?, "abs_diff exact span")?
+    }?
+    let got_diff = Vec.filled(36, 0u8)
+    let diff_slice = got_diff.view_of_mut()
+    bdst.get_view().download(ctx, mut diff_slice)?
+    check_pitched(got_diff, ref_abs_diff(p1, p2), spec_dst, "abs_diff_u8")?
+
+    let got_exact = Vec.filled(span, 0u8)
+    let exact_slice = got_exact.view_of_mut()
+    bexact.get_view().download(ctx, mut exact_slice)?
+    check_exact_span_zeros(got_exact, spec_exact)?
+}
+
+priv fn check_image_ctor_errors(u8_base: cuda.DeviceView<u8>, u32_base: cuda.DeviceView<u32>)
+    needs { std.sys.Stdio } fails { cuda.Error, npp.Error, Failure } {
+    let short_u8 = u8_base.slice(0, 15)?
+    for pair in [
+        (u8_base, npp.ImageSpec { width: 0, height: 4 }),
+        (u8_base, npp.ImageSpec { width: 4, height: 4, stride_bytes: 3 }),
+        (short_u8, npp.ImageSpec { width: 4, height: 4 }),
+    ] {
+        let (view, spec) = pair
+        let bad = try { let _ = npp.image(view, spec)?; false }
+            catch { npp.Error.InvalidLayout => true, _ => ? }
+        expect(bad, "image must reject invalid u8 spec or short buffer")?
+    }
+    let bad_align = try {
+        let _ = npp.image(u32_base, npp.ImageSpec { width: 4, height: 2, stride_bytes: 18 })?
+        false
+    } catch { npp.Error.InvalidLayout => true, _ => ? }
+    expect(bad_align, "image must reject misaligned u32 stride")?
+}
+
+priv fn check_resize_and_compare_errors(npp_ctx: npp.Context, u8_base: cuda.DeviceView<u8>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let i1 = npp.image(u8_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let i_small = npp.image(u8_base.slice(32, 4)?, npp.ImageSpec { width: 2, height: 2 })?
+    let rule = npp.Compare { op: .Eq, value: 1u8 }
+
+    let rsz = try { let _ = npp.resize_u8(npp_ctx, i1, i1, .Nearest)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(rsz, "resize_u8 must reject overlapping src and dst")?
+    let cmp_dim = try { let _ = npp.compare_const_u8(npp_ctx, i1, i_small, rule)?; false }
+        catch { npp.Error.InvalidLayout => true, _ => ? }
+    expect(cmp_dim, "compare_const_u8 must reject mismatched dimensions")?
+    let cmp_ov = try { let _ = npp.compare_const_u8(npp_ctx, i1, i1, rule)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(cmp_ov, "compare_const_u8 must reject overlapping buffers")?
+}
+
+priv fn check_abs_diff_errors(npp_ctx: npp.Context, u8_base: cuda.DeviceView<u8>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let i1 = npp.image(u8_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let i2 = npp.image(u8_base.slice(16, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let i_small = npp.image(u8_base.slice(32, 4)?, npp.ImageSpec { width: 2, height: 2 })?
+
+    let bad_dim = try { let _ = npp.abs_diff_u8(npp_ctx, i1, i2, i_small)?; false }
+        catch { npp.Error.InvalidLayout => true, _ => ? }
+    expect(bad_dim, "abs_diff_u8 must reject mismatched dimensions")?
+    let bad_ov = try { let _ = npp.abs_diff_u8(npp_ctx, i1, i2, i2)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(bad_ov, "abs_diff_u8 must reject dst aliasing src2")?
+}
+
+priv fn check_images_direct(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    check_resize_direct(mut ctx, queue)?
+    check_compare_direct(mut ctx, queue)?
+    check_abs_diff_direct(mut ctx, queue)?
+}

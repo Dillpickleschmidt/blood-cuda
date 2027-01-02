@@ -4,7 +4,7 @@ app=$1
 shift
 case "$app" in
     blas|solver|joint|interop|rtc|jit) entry="$app.main" ;;
-    cub) entry="test_$app.main" ;;
+    cub|npp) entry="test_$app.main" ;;
     *) exit 2 ;;
 esac
 
@@ -19,7 +19,9 @@ lib="${nvcc%/bin/nvcc}/lib64"
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-if [ "$app" = cub ]; then
+if [ "$app" = npp ]; then
+    "${CC:-cc}" -std=c11 -I"${nvcc%/bin/nvcc}/include" -fsyntax-only tests/npp/abi.c
+elif [ "$app" = cub ]; then
     sh tools/build-native.sh "$app" "$dir"
     export LIBRARY_PATH="$dir:$LIBRARY_PATH"
 fi

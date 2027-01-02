@@ -258,3 +258,15 @@ priv fn escape_sum(ctx: cuda.Context, queue: cuda.Stream) -> Option<cub.SumPlan<
     cuda.with_native_stream(ctx, queue) { stream => plan = .Some(cub.sum<f32>(stream, .Reduce, 8)?) }?
     plan
 }'
+
+reject npp trait_impl '
+priv fn unsupported(data: cuda.DeviceView<f32>, spec: npp.ImageSpec) fails { npp.Error } {
+    let _ = npp.image(data, spec)?
+}'
+reject npp view_escapes '
+priv fn escape_context(ctx: cuda.Context, queue: cuda.Stream) -> Option<npp.Context>
+    needs { cuda.Driver, std.Unsafe, npp.Library } fails { cuda.Error, npp.Error } {
+    let saved: Option<npp.Context> = .None
+    cuda.with_native_stream(ctx, queue) { stream => saved = .Some(npp.context(stream)?) }?
+    saved
+}'

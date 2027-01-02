@@ -1,0 +1,154 @@
+/// Verify connected-component failure paths and cross-context isolation checks.
+namespace test_npp
+
+priv struct ForeignViews {
+    a1: cuda.DeviceView<f32>
+    b1: cuda.DeviceView<f32>
+    img1: npp.Image<u8>
+    img2: npp.Image<u8>
+}
+
+priv fn check_label_layout(npp_ctx: npp.Context, u8_base: cuda.DeviceView<u8>,
+    u32_base: cuda.DeviceView<u32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    expect((try npp.label_markers_uf_scratch_bytes(0, 4)) is .Err(.InvalidLayout),
+        "scratch query must reject zero width")?
+    let need = npp.label_markers_uf_scratch_bytes(4, 4)?
+    let i1 = npp.image(u8_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let i_small = npp.image(u8_base.slice(32, 4)?, npp.ImageSpec { width: 2, height: 2 })?
+    let padded_lbl = npp.image(u32_base.slice(0, 20)?,
+        npp.ImageSpec { width: 4, height: 4, stride_bytes: 20 })?
+    let tight_lbl = npp.image(u32_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let opt = npp.Components { connectivity: .FourWay, scratch: u8_base.slice(64, need)? }
+
+    for pair in [(i1, padded_lbl), (i_small, tight_lbl)] {
+        let (src, dst) = pair
+        let bad = try { let _ = npp.label_markers_uf(npp_ctx, src, dst, opt)?; false }
+            catch { npp.Error.InvalidLayout => true, _ => ? }
+        expect(bad, "label_markers_uf must reject invalid layout or padded output")?
+    }
+}
+
+priv fn check_label_scratch_and_overlap(npp_ctx: npp.Context, u8_base: cuda.DeviceView<u8>,
+    u32_base: cuda.DeviceView<u32>)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let need = npp.label_markers_uf_scratch_bytes(4, 4)?
+    let i1 = npp.image(u8_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+    let tight_lbl = npp.image(u32_base.slice(0, 16)?, npp.ImageSpec { width: 4, height: 4 })?
+
+    let opt_short = npp.Components { connectivity: .FourWay, scratch: u8_base.slice(64, need - 1)? }
+    let short_ok = try { let _ = npp.label_markers_uf(npp_ctx, i1, tight_lbl, opt_short)?; false }
+        catch { npp.Error.ScratchTooSmall(req) => req == need, _ => ? }
+    expect(short_ok, "label_markers_uf must report required scratch size")?
+
+    let opt_alias = npp.Components { connectivity: .FourWay, scratch: u8_base.slice(0, need)? }
+    let alias_ok = try { let _ = npp.label_markers_uf(npp_ctx, i1, tight_lbl, opt_alias)?; false }
+        catch { npp.Error.Overlap => true, _ => ? }
+    expect(alias_ok, "label_markers_uf must reject scratch overlapping src")?
+}
+
+priv fn check_errors(mut ctx: cuda.Context, queue: cuda.Stream)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let f_buf = cuda.allocate_owned<f32>(mut ctx, 12, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move f_buf)?
+    let need = npp.label_markers_uf_scratch_bytes(4, 4)?
+    let u8_buf = cuda.allocate_owned<u8>(mut ctx, 64 + need, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move u8_buf)?
+    let u32_buf = cuda.allocate_owned<u32>(mut ctx, 24, [queue, cuda.default_stream(ctx)])?
+    defer cuda.release_owned(mut ctx, move u32_buf)?
+
+    cuda.with_native_stream(ctx, queue) { stream =>
+        let npp_ctx = npp.context(stream)?
+        check_signal_errors(npp_ctx, f_buf.get_view())?
+        check_image_ctor_errors(u8_buf.get_view(), u32_buf.get_view())?
+        check_resize_and_compare_errors(npp_ctx, u8_buf.get_view())?
+        check_abs_diff_errors(npp_ctx, u8_buf.get_view())?
+        check_label_layout(npp_ctx, u8_buf.get_view(), u32_buf.get_view())?
+        check_label_scratch_and_overlap(npp_ctx, u8_buf.get_view(), u32_buf.get_view())?
+    }?
+}
+
+priv fn check_nested_wrong_current(stream1: cuda.NativeStream, npp_ctx1: npp.Context,
+    views: ForeignViews, label: str)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    let sig_wrong = try { let _ = npp.mul_const_f32(npp_ctx1, views.a1, 2.0f32, views.b1)?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(sig_wrong, "$label must reject signal op with cuda.Error.WrongContext")?
+    let rule = npp.Compare { op: .Eq, value: 1u8 }
+    let img_wrong = try {
+        let _ = npp.compare_const_u8(npp_ctx1, views.img1, views.img2, rule)?
+        false
+    } catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(img_wrong, "$label must reject image op with cuda.Error.WrongContext")?
+    let init_wrong = try { let _ = npp.context(stream1)?; false }
+        catch { cuda.Error.WrongContext => true, _ => ? }
+    expect(init_wrong, "$label must reject context setup with cuda.Error.WrongContext")?
+}
+
+priv fn check_foreign_buffers(target: cuda.Execution, local_f: cuda.DeviceView<f32>,
+    local_img: npp.Image<u8>, views: ForeignViews)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    cuda.with_native_stream(target.ctx, target.queue) { stream2 =>
+        let npp_ctx2 = npp.context(stream2)?
+        let bad_sig = try {
+            let _ = npp.mul_const_f32(npp_ctx2, views.a1, 2.0f32, local_f)?
+            false
+        } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+        expect(bad_sig, "npp signal op must reject buffer from another context")?
+        let rule = npp.Compare { op: .Eq, value: 1u8 }
+        let bad_img = try {
+            let _ = npp.compare_const_u8(npp_ctx2, views.img1, local_img, rule)?
+            false
+        } catch { cuda.Error.InvalidBuffer => true, _ => ? }
+        expect(bad_img, "npp image op must reject image from another context")?
+    }?
+}
+
+priv fn check_wrong_queue(ctx1: cuda.Context, queue1: cuda.Stream, views: ForeignViews,
+    label: str)
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    cuda.with_native_stream(ctx1, queue1) { stream1 =>
+        let npp_ctx1 = npp.context(stream1)?
+        cuda.with_context(0) { mut ctx2 =>
+            cuda.with_stream(mut ctx2) { mut ctx2, queue2 =>
+                let f2 = cuda.allocate_owned<f32>(mut ctx2, 4,
+                    [queue2, cuda.default_stream(ctx2)])?
+                defer cuda.release_owned(mut ctx2, move f2)?
+                let u2 = cuda.allocate_owned<u8>(mut ctx2, 16,
+                    [queue2, cuda.default_stream(ctx2)])?
+                defer cuda.release_owned(mut ctx2, move u2)?
+                let local_img = npp.image(u2.get_view(), npp.ImageSpec { width: 4, height: 4 })?
+                check_nested_wrong_current(stream1, npp_ctx1, views, label)?
+                check_foreign_buffers(cuda.on(ctx2, queue2), f2.get_view(), local_img, views)?
+            }?
+        }?
+    }?
+}
+
+priv fn check_wrong_context()
+    needs { cuda.Driver, npp.Library, std.Unsafe, std.sys.Stdio }
+    fails { cuda.Error, npp.Error, Failure } {
+    cuda.with_context(0) { mut ctx1 =>
+        cuda.with_stream(mut ctx1) { mut ctx1, queue1 =>
+            let f1 = cuda.allocate_owned<f32>(mut ctx1, 8, [queue1, cuda.default_stream(ctx1)])?
+            defer cuda.release_owned(mut ctx1, move f1)?
+            let u1 = cuda.allocate_owned<u8>(mut ctx1, 32, [queue1, cuda.default_stream(ctx1)])?
+            defer cuda.release_owned(mut ctx1, move u1)?
+            let spec = npp.ImageSpec { width: 4, height: 4 }
+            let views = ForeignViews {
+                a1: f1.get_view().slice(0, 4)?,
+                b1: f1.get_view().slice(4, 4)?,
+                img1: npp.image(u1.get_view().slice(0, 16)?, spec)?,
+                img2: npp.image(u1.get_view().slice(16, 16)?, spec)?,
+            }
+            check_wrong_queue(ctx1, queue1, views, "nondefault queue")?
+            check_wrong_queue(ctx1, cuda.default_stream(ctx1), views, "default queue")?
+        }?
+    }?
+}

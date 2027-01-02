@@ -22,7 +22,7 @@ blood build layout.main -o "$dir/layout"
 "$dir/layout"
 
 sh tests/pinned/run.sh
-for suite in interop blas solver joint rtc jit cub; do
+for suite in interop blas solver joint rtc jit cub npp; do
     sh tests/toolkit.sh "$suite"
 done
 if [ -n "${MATHDX_LIB_ROOT:-}" ]; then

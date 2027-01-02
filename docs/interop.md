@@ -339,6 +339,7 @@ sh tests/toolkit.sh joint
 sh tests/toolkit.sh rtc
 sh tests/toolkit.sh jit
 sh tests/toolkit.sh cub
+sh tests/toolkit.sh npp
 ```
 
 The `jit` suite links and runs both CUBIN and PTX images. For [cuFFTDx](cufftdx.md), run `sh tests/cufftdx/run.sh`.

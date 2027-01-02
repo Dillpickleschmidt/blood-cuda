@@ -14,6 +14,7 @@ Workspace {
         "tests/gemm",
         "tests/cholesky",
         "tests/cub",
+        "tests/npp",
         "tests/layout",
         "tests/nvrtc",
         "tests/nvjitlink",
