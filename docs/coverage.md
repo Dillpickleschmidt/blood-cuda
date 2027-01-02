@@ -74,9 +74,9 @@ Select a Blood package to see its operations. ❌ means this repository has no b
 | Compiler options and in-memory headers                        |   ✅    |
 | Compiler version, logs, and error descriptions                |   ✅    |
 | [Compile CUDA C++ to LTO IR](usage.md#link-device-code)       |   ✅    |
-| CUBIN output                                                  |   ❌    |
+| [CUBIN output](usage.md#compile-a-cubin)                      |   ✅    |
 | Name expressions and lookup of lowered names                  |   ❌    |
-| Query the architectures that NVRTC supports                   |   ❌    |
+| [Supported architectures](usage.md#compile-a-cubin)           |   ✅    |
 
 ### nvJitLink
 

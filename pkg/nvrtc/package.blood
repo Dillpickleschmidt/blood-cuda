@@ -5,12 +5,16 @@ Package {
     ffi: Ffi {
         symbols: [
             "nvrtcVersion",
+            "nvrtcGetNumSupportedArchs",
+            "nvrtcGetSupportedArchs",
             "nvrtcGetErrorString",
             "nvrtcCreateProgram",
             "nvrtcDestroyProgram",
             "nvrtcCompileProgram",
             "nvrtcGetPTXSize",
             "nvrtcGetPTX",
+            "nvrtcGetCUBINSize",
+            "nvrtcGetCUBIN",
             "nvrtcGetLTOIRSize",
             "nvrtcGetLTOIR",
             "nvrtcGetProgramLogSize",
