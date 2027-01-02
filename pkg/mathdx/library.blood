@@ -1,0 +1,105 @@
+/// Load the libmathdx 0.5.0 C interface and collect compiler diagnostics.
+namespace mathdx
+
+pub extern service Library {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn lookup(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(lib: u64) -> i32 = "dlclose";
+    @indirect priv fn version(fp: u64, mut major: i32, mut minor: i32, mut patch: i32) -> i32;
+    @indirect priv fn create(fp: u64, mut handle: i64) -> i32;
+    @indirect priv fn destroy(fp: u64, handle: i64) -> i32;
+    @indirect priv fn set(fp: u64, handle: i64, key: i32, value: i64) -> i32;
+    @indirect priv fn scalar(fp: u64, handle: i64, key: i32, mut value: i64) -> i32;
+    @indirect priv fn name_size(fp: u64, handle: i64, key: i32, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn name(fp: u64, handle: i64, key: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+    @indirect priv fn finalize(fp: u64, code: i64, descriptor: i64) -> i32;
+    @indirect priv fn size(fp: u64, handle: i64, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn read(fp: u64, handle: i64, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+    @indirect priv fn status_name(fp: u64, status: i32) -> Option<std.ffi.CStr>;
+    @indirect priv fn log_size(fp: u64, mut size: std.ffi.CSize) -> i32;
+    @indirect priv fn log(fp: u64, mut status: i32, size: std.ffi.CSize, @ptr mut out: [u8]) -> i32;
+}
+
+@derive(Copy, Eq)
+pub struct Version { pub major: i32, pub minor: i32, pub patch: i32 }
+
+@derive(Eq)
+pub enum Error {
+    Unavailable, MissingSymbol(str), IncompatibleVersion(Version),
+    InvalidSpec, InvalidTraits, InvalidCode, InvalidIdentifier,
+    Status { operation: str, status: i32, log: str }
+}
+
+@derive(Copy)
+priv struct Handle { raw: u64 }
+
+priv const ABI: Version = Version { major: 0, minor: 5, patch: 0 }
+priv const RTLD_NOW: i32 = 2
+priv const COMPILATION_ERROR: i32 = 3
+
+priv fn resolve(lib: Handle, name: str) -> u64 needs { Library } fails { Error } {
+    provide { std.mem.Arena } {
+        let .Ok(key) = try std.ffi.CStr.from_str(name) else { fail .MissingSymbol(name.clone()) }
+        let fp = Library.lookup(lib.raw, key)
+        if fp == 0 { fail .MissingSymbol(name.clone()) }
+        fp
+    }
+}
+
+priv fn compiler_log(lib: Handle) -> str needs { Library } {
+    let size_fn = Library.lookup(lib.raw, c"commondxGetLastErrorStrSize")
+    let read_fn = Library.lookup(lib.raw, c"commondxGetLastErrorStr")
+    if size_fn == 0 || read_fn == 0 { return "" }
+    let bytes = std.ffi.CSize.from_u64(0)
+    if Library.log_size(size_fn, mut bytes) != 0 { return "" }
+    let size = bytes.to_u64()
+    if size <= 1 || size > std.i64.MAX.to_u64() { return "" }
+    let out = std.bytes.Bytes.zeroed(size)
+    let code = 0i32
+    let dst = out.slice_mut(0, size)
+    if Library.log(read_fn, mut code, bytes, mut dst) != 0 || code != COMPILATION_ERROR { return "" }
+    out.truncate(size - 1)
+    out.into_str_lossy()
+}
+
+priv fn diagnostic(lib: Handle, status: i32) -> str needs { Library } {
+    if status == COMPILATION_ERROR {
+        let message = compiler_log(lib)
+        if !message.is_empty() { return message }
+    }
+    let fp = Library.lookup(lib.raw, c"commondxStatusToStr")
+    if fp == 0 { return "" }
+    let .Some(name) = Library.status_name(fp, status) else { return "" }
+    name.to_str() ?? ""
+}
+
+priv fn check(lib: Handle, operation: str, status: i32) needs { Library } fails { Error } {
+    if status != 0 { fail .Status { operation: operation.clone(), status, log: diagnostic(lib, status) } }
+}
+
+priv fn revision(lib: Handle) -> Version needs { Library } fails { Error } {
+    let fp = resolve(lib, "mathdxGetVersionEx")?
+    let major = -1i32
+    let minor = -1i32
+    let patch = -1i32
+    let status = Library.version(fp, mut major, mut minor, mut patch)
+    if status != 0 { fail .Status { operation: "mathdxGetVersionEx", status, log: "" } }
+    Version { major, minor, patch }
+}
+
+priv fn with_library<T>(body: Handle -> T from {} fails E) -> T from {} needs { Library } fails { Error, E } {
+    let raw = Library.open(c"libmathdx.so.0", RTLD_NOW)
+    if raw == 0 { fail .Unavailable }
+    defer { let _ = Library.close(raw) }
+    let lib = Handle { raw }
+    let actual = revision(lib)?
+    if actual != ABI { fail .IncompatibleVersion(actual) }
+    body(lib)?
+}
+
+/// Check that libmathdx.so.0 loads and reports version 0.5.0.
+/// # Errors
+/// Loading, symbol lookup or version validation can fail.
+pub fn version() -> Version needs { Library } fails { Error } {
+    with_library { _ => ABI }?
+}

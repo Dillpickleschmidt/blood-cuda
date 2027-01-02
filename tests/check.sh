@@ -27,4 +27,9 @@ for suite in interop blas solver joint rtc jit; do
 done
 if [ -n "${MATHDX_LIB_ROOT:-}" ]; then
     sh tests/cufftdx/run.sh
+    if [ -e "$MATHDX_LIB_ROOT/lib/libmathdx.so.0.5.0" ]; then
+        sh tests/device_math.sh philox
+    else
+        echo "Skip device math tests. These tests need libmathdx 0.5.0."
+    fi
 fi

@@ -1,0 +1,235 @@
+/// Query and generate Philox4_32 device RNG functions through libmathdx.
+namespace mathdx
+
+/// Distribution sampled by a Philox4_32 device generator.
+@derive(Copy, Eq)
+pub enum Distribution { Bits, Uniform, Normal }
+
+/// Philox4_32 generator with 10 rounds, producing four outputs per call per thread.
+/// Normal uses the Box-Muller transform.
+@derive(Copy, Eq)
+pub struct Philox {
+    pub target: cuda.ComputeCapability
+    pub distribution: Distribution = .Normal
+}
+
+/// Validated state layout and device symbols for one Philox4_32 generator.
+@derive(Eq)
+pub struct PhiloxRequirements {
+    priv spec: Philox
+    priv state_bytes: u64
+    priv state_alignment: u64
+    priv init_symbol: str
+    priv generate_symbol: str
+    priv destroy_symbol: str
+}
+
+pub fn PhiloxRequirements.spec(req: PhiloxRequirements) -> Philox { req.spec }
+
+pub fn PhiloxRequirements.state_bytes(req: PhiloxRequirements) -> u64 { req.state_bytes }
+
+pub fn PhiloxRequirements.state_alignment(req: PhiloxRequirements) -> u64 { req.state_alignment }
+
+pub fn PhiloxRequirements.init_symbol(req: PhiloxRequirements) -> view str { req.init_symbol[..] }
+
+pub fn PhiloxRequirements.generate_symbol(req: PhiloxRequirements) -> view str { req.generate_symbol[..] }
+
+pub fn PhiloxRequirements.destroy_symbol(req: PhiloxRequirements) -> view str { req.destroy_symbol[..] }
+
+priv const PHILOX_OP_GENERATOR: i32 = 0
+priv const PHILOX_OP_ROUNDS: i32 = 1
+priv const PHILOX_OP_SM: i32 = 2
+priv const PHILOX_OP_EXECUTION: i32 = 3
+priv const PHILOX_OP_DISTRIBUTION: i32 = 4
+priv const PHILOX_OP_OUTPUT_TYPE: i32 = 5
+priv const PHILOX_OP_GENERATE_METHOD: i32 = 6
+priv const PHILOX_OP_NORMAL_METHOD: i32 = 7
+priv const PHILOX_OP_DEVICE_FUNCTIONS: i32 = 8
+
+priv const PHILOX_GENERATOR_4_32: i64 = 2
+priv const PHILOX_ROUNDS: i64 = 10
+priv const PHILOX_EXECUTION_THREAD: i64 = 0
+priv const PHILOX_DIST_BITS: i64 = 0
+priv const PHILOX_DIST_UNIFORM: i64 = 1
+priv const PHILOX_DIST_NORMAL: i64 = 2
+priv const PHILOX_TYPE_F32: i64 = 12
+priv const PHILOX_TYPE_U32: i64 = 28
+priv const PHILOX_METHOD_QUAD: i64 = 2
+priv const PHILOX_NORMAL_BOX_MULLER: i64 = 1
+priv const PHILOX_GENERATE: i64 = 1 << 1
+priv const PHILOX_INIT: i64 = 1 << 2
+priv const PHILOX_DESTROY: i64 = 1 << 3
+
+priv const PHILOX_TRAIT_GENERATE_SYMBOL: i32 = 0
+priv const PHILOX_TRAIT_INIT_SYMBOL: i32 = 1
+priv const PHILOX_TRAIT_DESTROY_SYMBOL: i32 = 2
+priv const PHILOX_TRAIT_STATE_SIZE: i32 = 6
+priv const PHILOX_TRAIT_STATE_ALIGNMENT: i32 = 7
+
+priv const PHILOX_DETAIL: str = "blood_mathdx_philox_detail"
+
+priv fn philox_distribution_code(dist: Distribution) -> i64 {
+    match dist {
+        .Bits => PHILOX_DIST_BITS,
+        .Uniform => PHILOX_DIST_UNIFORM,
+        .Normal => PHILOX_DIST_NORMAL
+    }
+}
+
+priv fn philox_output_type(dist: Distribution) -> i64 {
+    if dist is .Bits { PHILOX_TYPE_U32 } else { PHILOX_TYPE_F32 }
+}
+
+priv fn philox_configure(d: Descriptor, spec: Philox) needs { Library } fails { Error } {
+    operators(d, [
+        (PHILOX_OP_SM, d.sm),
+        (PHILOX_OP_GENERATOR, PHILOX_GENERATOR_4_32),
+        (PHILOX_OP_ROUNDS, PHILOX_ROUNDS),
+        (PHILOX_OP_EXECUTION, PHILOX_EXECUTION_THREAD),
+        (PHILOX_OP_DISTRIBUTION, philox_distribution_code(spec.distribution)),
+        (PHILOX_OP_OUTPUT_TYPE, philox_output_type(spec.distribution)),
+        (PHILOX_OP_GENERATE_METHOD, PHILOX_METHOD_QUAD),
+        (PHILOX_OP_DEVICE_FUNCTIONS, PHILOX_GENERATE | PHILOX_INIT | PHILOX_DESTROY)
+    ])?
+    if spec.distribution is .Normal {
+        operators(d, [(PHILOX_OP_NORMAL_METHOD, PHILOX_NORMAL_BOX_MULLER)])?
+    }
+}
+
+priv fn philox_valid_layout(bytes: u64, alignment: u64) -> bool {
+    let limit = std.u32.MAX.to_u64()
+    if bytes == 0 || bytes > limit { return false }
+    if alignment == 0 || alignment > limit { return false }
+    (alignment & (alignment - 1)) == 0
+}
+
+priv fn philox_distinct_symbols(init: str, gen: str, destroy: str) -> bool {
+    init != gen && init != destroy && gen != destroy
+}
+
+priv fn philox_requirements(d: Descriptor, spec: Philox) -> PhiloxRequirements needs { Library } fails { Error } {
+    let state_bytes = scalar(d, PHILOX_TRAIT_STATE_SIZE)?
+    let state_alignment = scalar(d, PHILOX_TRAIT_STATE_ALIGNMENT)?
+    if !philox_valid_layout(state_bytes, state_alignment) { fail .InvalidTraits }
+    let init_symbol = symbol(d, PHILOX_TRAIT_INIT_SYMBOL)?
+    let generate_symbol = symbol(d, PHILOX_TRAIT_GENERATE_SYMBOL)?
+    let destroy_symbol = symbol(d, PHILOX_TRAIT_DESTROY_SYMBOL)?
+    if !philox_distinct_symbols(init_symbol, generate_symbol, destroy_symbol) { fail .InvalidTraits }
+    PhiloxRequirements {
+        spec, state_bytes, state_alignment, init_symbol, generate_symbol, destroy_symbol
+    }
+}
+
+priv fn with_philox<T>(spec: Philox, body: (Descriptor, move PhiloxRequirements) -> T from {} fails E) -> T from {}
+    needs { Library } fails { Error, E } {
+    let sm = architecture(spec.target)?
+    with_library { lib =>
+        with_descriptor(lib, .Rand, sm) { d =>
+            philox_configure(d, spec)?
+            let layout = philox_requirements(d, spec)?
+            body(d, move layout)?
+        }?
+    }?
+}
+
+/// Query state size, alignment, and device symbol names without generating LTO IR.
+/// # Errors
+/// InvalidSpec rejects an invalid compute capability. Library, trait, and native status errors propagate.
+pub fn Philox.query(spec: Philox) -> PhiloxRequirements needs { Library } fails { Error } {
+    with_philox(spec) { _, move layout => layout }?
+}
+
+/// Generate LTO IR and matching requirements from one cuRANDDx descriptor.
+/// # Errors
+/// Query checks can fail. Code generation failures preserve available compiler logs.
+pub fn Philox.generate(spec: Philox) -> Generated<PhiloxRequirements> needs { Library } fails { Error } {
+    with_philox(spec) { d, move layout => Generated { layout, ir: compile(d)? } }?
+}
+
+priv fn philox_valid_name(req: PhiloxRequirements, name: str) -> bool {
+    if !identifier(name) { return false }
+    for reserved in [PHILOX_DETAIL, "uint4", "float4"] {
+        if name == reserved { return false }
+    }
+    if name == req.init_symbol || name == req.generate_symbol { return false }
+    name != req.destroy_symbol
+}
+
+priv fn philox_value_type(dist: Distribution) -> str {
+    if dist is .Bits { "uint4" } else { "float4" }
+}
+
+priv fn philox_param_type(dist: Distribution) -> str {
+    if dist is .Bits { "unsigned int" } else { "float" }
+}
+
+priv fn philox_next_method(dist: Distribution, gen: str) -> str {
+    match dist {
+        .Bits => """
+            __device__ __forceinline__ uint4 next() {
+                uint4 out;
+                ::$gen(state_, &out, nullptr);
+                return out;
+            }
+            """,
+        .Uniform => """
+            __device__ __forceinline__ float4 next(float min_value, float max_value) {
+                float params[2] = {min_value, max_value};
+                float4 out;
+                ::$gen(state_, &out, params);
+                return out;
+            }
+            """,
+        .Normal => """
+            __device__ __forceinline__ float4 next(float mean, float stddev) {
+                float params[2] = {mean, stddev};
+                float4 out;
+                ::$gen(state_, &out, params);
+                return out;
+            }
+            """
+    }
+}
+
+/// Generate a CUDA C++ header defining a stateful local Philox object.
+/// Initialize each instance with seed, subsequence, and 4-output counter offset.
+/// The destructor frees the state on scope exit. Copy and move operations are deleted.
+/// # Errors
+/// InvalidIdentifier means name is not a valid ASCII identifier or collides with
+/// blood_mathdx_philox_detail, uint4, float4, or one of the device symbols.
+pub fn PhiloxRequirements.cuda_header(req: PhiloxRequirements, name: str = "Philox") -> str fails { Error } {
+    if !philox_valid_name(req, name) { fail .InvalidIdentifier }
+    let value = philox_value_type(req.spec.distribution)
+    let param = philox_param_type(req.spec.distribution)
+    let next = philox_next_method(req.spec.distribution, req.generate_symbol)
+    """
+        #pragma once
+        extern "C" __device__ void ${req.init_symbol}(unsigned long long*, unsigned long long*, unsigned long long*, void*);
+        extern "C" __device__ void ${req.generate_symbol}(void*, $value*, $param*);
+        extern "C" __device__ void ${req.destroy_symbol}(void*);
+        namespace $PHILOX_DETAIL {
+            class ${name}_philox {
+                alignas(${req.state_alignment}) unsigned char state_[${req.state_bytes}];
+            public:
+                using value_type = $value;
+                static constexpr unsigned outputs_per_call = 4u;
+                static constexpr unsigned state_bytes = ${req.state_bytes}u;
+                static constexpr unsigned state_alignment = ${req.state_alignment}u;
+                __device__ __forceinline__ ${name}_philox(unsigned long long seed,
+                                                          unsigned long long subsequence,
+                                                          unsigned long long offset) {
+                    ::${req.init_symbol}(&seed, &subsequence, &offset, state_);
+                }
+                __device__ __forceinline__ ~${name}_philox() {
+                    ::${req.destroy_symbol}(state_);
+                }
+                ${name}_philox(const ${name}_philox&) = delete;
+                ${name}_philox& operator=(const ${name}_philox&) = delete;
+                ${name}_philox(${name}_philox&&) = delete;
+                ${name}_philox& operator=(${name}_philox&&) = delete;
+                $next
+            };
+        }
+        using $name = ::${PHILOX_DETAIL}::${name}_philox;
+        """
+}

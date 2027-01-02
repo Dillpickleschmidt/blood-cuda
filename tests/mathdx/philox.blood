@@ -1,0 +1,37 @@
+/// Check the compiler log and cleanup after cuRANDDx failures.
+namespace test_mathdx
+
+priv fn expected_mock_error(stage: str, error: mathdx.Error) -> bool {
+    match stage {
+        "unavailable" => error is .Unavailable,
+        "version" => error == .IncompatibleVersion(mathdx.Version { major: 0, minor: 4, patch: 0 }),
+        "missing" => error == .MissingSymbol("curanddxGetTraitStr"),
+        "unsupported-sm" => error == .Status {
+            operation: "curanddxSetOperatorInt64(2, 1200)", status: 1, log: "invalid value"
+        },
+        "zero-size" | "bad-align" | "duplicate-symbol" | "bad-symbol" | "unterminated" => {
+            error is .InvalidTraits
+        },
+        "empty-ir" => error is .InvalidCode,
+        "compile" | "compile-and-destroy" => error == .Status {
+            operation: "curanddxFinalizeCode", status: 3, log: "philox compilation failed"
+        },
+        "destroy-descriptor" => error == .Status {
+            operation: "curanddxDestroyDescriptor", status: 1, log: "invalid value"
+        },
+        "destroy-code" => error == .Status {
+            operation: "commondxDestroyCode", status: 1, log: "invalid value"
+        },
+        _ => false
+    }
+}
+
+priv fn run_mock(stage: str) needs { mathdx.Library } fails { Failure } {
+    let spec = mathdx.Philox {
+        target: cuda.ComputeCapability { major: 12, minor: 0 },
+        distribution: .Normal
+    }
+    let result = try spec.generate()
+    let .Err(error) = move result else { fail .ExpectedError }
+    if !expected_mock_error(stage, error) { fail .WrongError }
+}

@@ -1,11 +1,12 @@
 Package {
-    name: "mathdx"
+    name: "test_mathdx"
     src: "."
-    entry: "mathdx.main"
+    entry: "test_mathdx.main"
     caps: [.Env, .Stdio]
     ffi: Ffi {}
     deps: [
         Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "mathdx", caps: [], allow_ffi: true },
         Dep { name: "cufftdx", caps: [], allow_ffi: true }
     ]
 }

@@ -233,3 +233,10 @@ priv fn escape_device(uuid: str) -> Option<nvml.Device> needs { nvml.Library } f
 }'
 reject nvml sealed_field_read '
 priv fn raw_device(device: nvml.Device) -> u64 { device.handle }'
+
+reject mathdx live_view '
+priv fn stale_philox(move code: mathdx.Generated<mathdx.PhiloxRequirements>) -> u64 {
+    let ir = code.lto_ir()
+    let _ = code.into_lto_ir()
+    ir.len()
+}'

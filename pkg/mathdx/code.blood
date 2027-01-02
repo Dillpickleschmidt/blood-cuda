@@ -1,0 +1,43 @@
+/// Own the generated device code after the descriptor and compiler close.
+namespace mathdx
+
+pub struct Generated<T> {
+    priv layout: T
+    priv ir: Vec<u8>
+}
+
+pub fn Generated.requirements<T>(code: Generated<T>) -> view T { code.layout }
+
+pub fn Generated.lto_ir<T>(code: Generated<T>) -> [u8] { code.ir.view_of() }
+
+pub fn Generated.into_lto_ir<T>(move code: Generated<T>) -> Vec<u8> { code.ir }
+
+priv const TARGET_SM: i32 = 1
+
+priv fn read_code(lib: Handle, handle: i64, op: str) -> Vec<u8> needs { Library } fails { Error } {
+    let count = resolve(lib, "${op}Size")?
+    let read = resolve(lib, op)?
+    let bytes = std.ffi.CSize.from_u64(0)
+    check(lib, "${op}Size", Library.size(count, handle, mut bytes))?
+    let size = bytes.to_u64()
+    if size == 0 || size > std.i64.MAX.to_u64() { fail .InvalidCode }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    check(lib, op, Library.read(read, handle, bytes, mut dst))?
+    out.into_vec()
+}
+
+priv fn compile(d: Descriptor) -> Vec<u8> needs { Library } fails { Error } {
+    let lib = d.lib
+    let release = resolve(lib, "commondxDestroyCode")?
+    let create = resolve(lib, "commondxCreateCode")?
+    let set = resolve(lib, "commondxSetCodeOptionInt64")?
+    let code = 0i64
+    check(lib, "commondxCreateCode", Library.create(create, mut code))?
+    defer check(lib, "commondxDestroyCode", Library.destroy(release, code))?
+    check(lib, "commondxSetCodeOptionInt64", Library.set(set, code, TARGET_SM, d.sm))?
+    let op = "${prefix(d.family)}FinalizeCode"
+    let fp = resolve(lib, op)?
+    check(lib, op, Library.finalize(fp, code, d.raw))?
+    read_code(lib, code, "commondxGetCodeLTOIR")?
+}

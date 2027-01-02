@@ -1,0 +1,118 @@
+/// Compile and bind CUDA kernels that compose generated Philox headers via NVRTC and nvJitLink.
+namespace test_philox
+
+priv fn next_expr(dist: mathdx.Distribution) -> str {
+    match dist {
+        .Bits => "rng.next()",
+        .Uniform | .Normal => "rng.next(p0, p1)"
+    }
+}
+
+priv fn runner_source(dist: mathdx.Distribution) -> str {
+    let call = next_expr(dist)
+    """
+        #include "philox.cuh"
+        static_assert(sizeof(Philox) >= Philox::state_bytes, "state storage too small");
+        static_assert(alignof(Philox) >= Philox::state_alignment, "state alignment too weak");
+        static_assert(Philox::outputs_per_call == 4u, "expected 4 outputs per call");
+        struct RunParams {
+            unsigned long long seed;
+            unsigned long long subsequence;
+            unsigned long long base_offset;
+            float p0;
+            float p1;
+        };
+        extern "C" __global__ void fill_philox(const RunParams* cfg,
+                                               Philox::value_type* out,
+                                               unsigned calls_per_thread,
+                                               unsigned total_quads) {
+            unsigned blocks = gridDim.x;
+            unsigned block_id = blockIdx.y * blocks + blockIdx.x;
+            unsigned threads_per_block = blockDim.x * blockDim.y;
+            unsigned lane = threadIdx.y * blockDim.x + threadIdx.x;
+            unsigned tid = block_id * threads_per_block + lane;
+            unsigned start = tid * calls_per_thread;
+            if (start >= total_quads) return;
+            unsigned long long seed = cfg->seed;
+            unsigned long long subseq = cfg->subsequence;
+            unsigned long long offset = cfg->base_offset + (unsigned long long)start;
+            float p0 = cfg->p0;
+            float p1 = cfg->p1;
+            Philox rng(seed, subseq, offset);
+            for (unsigned i = 0; i < calls_per_thread; ++i) {
+                unsigned idx = start + i;
+                if (idx < total_quads) out[idx] = $call;
+            }
+        }
+        """
+}
+
+priv fn compile_runner(ctx: cuda.Context, code: mathdx.Generated<mathdx.PhiloxRequirements>,
+    output: nvjitlink.Output = .Cubin) -> cuda.BoundKernel
+    needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { nvrtc.Error, nvjitlink.Error, cuda.Error, mathdx.Error } {
+    let req = code.requirements()
+    let target = req.spec().target
+    let headers = [nvrtc.Header { name: "philox.cuh", source: req.cuda_header()? }]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let source = runner_source(req.spec().distribution)
+    let caller = nvrtc.compile_lto(source, "fill_philox.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "fill_philox", ir: caller.ir },
+        nvjitlink.Input { name: "philox", ir: code.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, output,
+        ["-optimize-unused-variables", "-kernels-used=fill_philox"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"fill_philox")?
+    cuda.bind(ctx, entry, [.Device, .Device, .U32, .U32])?
+}
+
+priv const MULTI_SOURCE: str = """
+    #include "bits.cuh"
+    #include "uniform.cuh"
+    #include "normal.cuh"
+    extern "C" __global__ void multi_philox(unsigned long long seed,
+                                            unsigned long long subseq,
+                                            unsigned long long offset,
+                                            uint4* out_bits,
+                                            float4* out_uniform,
+                                            float4* out_normal,
+                                            unsigned count) {
+        unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+        if (tid >= count) return;
+        BitsRng bits(seed, subseq, offset + tid);
+        UniformRng uni(seed, subseq, offset + tid);
+        NormalRng norm(seed, subseq, offset + tid);
+        out_bits[tid] = bits.next();
+        out_uniform[tid] = uni.next(-2.5f, 3.5f);
+        out_normal[tid] = norm.next(1.25f, 0.75f);
+    }
+    """
+
+priv fn compile_multi(ctx: cuda.Context,
+    bits: mathdx.Generated<mathdx.PhiloxRequirements>,
+    uni: mathdx.Generated<mathdx.PhiloxRequirements>,
+    norm: mathdx.Generated<mathdx.PhiloxRequirements>) -> cuda.BoundKernel
+    needs { nvrtc.Library, nvjitlink.Library, cuda.Driver, std.Unsafe }
+    fails { nvrtc.Error, nvjitlink.Error, cuda.Error, mathdx.Error } {
+    let target = bits.requirements().spec().target
+    let headers = [
+        nvrtc.Header { name: "bits.cuh", source: bits.requirements().cuda_header("BitsRng")? },
+        nvrtc.Header { name: "uniform.cuh", source: uni.requirements().cuda_header("UniformRng")? },
+        nvrtc.Header { name: "normal.cuh", source: norm.requirements().cuda_header("NormalRng")? }
+    ]
+    let options = ["-arch=compute_${target.major}${target.minor}"]
+    let caller = nvrtc.compile_lto(MULTI_SOURCE, "multi_philox.cu", options, headers)?
+    let inputs = [
+        nvjitlink.Input { name: "multi", ir: caller.ir },
+        nvjitlink.Input { name: "bits", ir: bits.lto_ir() },
+        nvjitlink.Input { name: "uniform", ir: uni.lto_ir() },
+        nvjitlink.Input { name: "normal", ir: norm.lto_ir() }
+    ]
+    let image = nvjitlink.link(target, inputs, .Cubin,
+        ["-optimize-unused-variables", "-kernels-used=multi_philox"])?
+    let module = image.load(ctx)?
+    let entry = cuda.kernel(ctx, module, c"multi_philox")?
+    cuda.bind(ctx, entry, [.U64, .U64, .U64, .Device, .Device, .Device, .U32])?
+}
