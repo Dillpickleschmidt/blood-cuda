@@ -56,8 +56,9 @@ The example compares the GPU result with a CPU calculation.
 
 ## Tests
 
-- Without a GPU, run `blood test --engine vm` for buffer and FFT layout checks. After you build `parity`, run `sh tests/cpu.sh` to simulate driver failures.
-- Run `blood test --fuzz 1024` to explore more buffer ranges, FFT sizes, and batch layouts.
+- Without CUDA, run `blood test --engine vm` for host checks. Run `blood test --engine vm --fuzz 1024` for more cases.
+- For the same host checks with `blood test --engine native`, add the CUDA Toolkit's `lib64` directory to `LIBRARY_PATH` and `LD_LIBRARY_PATH`.
+- After you build `parity`, run `sh tests/cpu.sh` to simulate driver failures.
 - With an NVIDIA GPU, the CUDA Toolkit, and Python 3.8 or later, run `sh tests/check.sh` for the full suite. See [individual GPU checks](docs/interop.md#run-the-gpu-tests).
 - Set `NVCOMP_ROOT` to include the [nvCOMP GPU tests](docs/nvcomp.md#verify). They also use the CPU LZ4 development library.
 - Run `sh tests/mathdx/run.sh` without CUDA to check libmathdx error handling. For [cuFFTDx](docs/cufftdx.md) GPU tests, install NumPy and set `MATHDX_LIB_ROOT`. With libmathdx 0.5.0, `sh tests/check.sh` also runs the [device math checks](docs/mathdx.md).

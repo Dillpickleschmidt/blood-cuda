@@ -147,6 +147,7 @@ cuda.with_native_stream(ctx, queue) { stream =>
 }?
 ```
 
+Use `stream.device_ordinal()` to read the device number without a driver query.
 Call `stream.info()?` before a batch to read the device properties and the `cuStreamGetFlags` bitmask.
 If a callback can switch contexts, call `stream.check_current()?` before each native call.
 Both methods fail with `cuda.Error.WrongContext` if the stream's context is not current on this thread.
@@ -374,7 +375,8 @@ sh tests/toolkit.sh interop compute-sanitizer --tool memcheck --leak-check full 
 
 ### Known cuFFT diagnostic
 
-With cuFFT 12.5.0.65 on an RTX 3080 Laptop GPU, the full leak check reports
+With cuFFT 12.5.0.65 on an RTX 3080 Laptop GPU and an RTX 5070 Ti, the full leak check reports
 6,967,984 bytes for single precision and 4,335,936 bytes for double precision.
-A native C program reports the same two allocations after it creates and
-destroys the same 49 plan configurations once or 20 times each.
+Native C programs report the same two allocations after they create and destroy
+49 plan configurations on the laptop GPU or 78 on the RTX 5070 Ti.
+The total stays the same after 20 repetitions.
