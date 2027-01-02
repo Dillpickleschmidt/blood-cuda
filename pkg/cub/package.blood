@@ -6,6 +6,8 @@ Package {
     ffi: Ffi {
         symbols: [
             "blood_cub_sum",
+            "blood_cub_extremum",
+            "blood_cub_arg_extremum",
             "blood_cub_select_flagged"
         ]
         linux: Link { libs: ["blood_cub", "cudart", "stdc++"] }
