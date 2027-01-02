@@ -35,9 +35,10 @@ Times varied more for independent FFTs and requests with transfers.
 | [`nvcomp`](docs/nvcomp.md)                | Batched raw LZ4 on trusted data             | LZ4 frames, other codecs          |
 | [`nvml`](docs/nvml.md)                    | GPU identity and read-only telemetry        | Device controls                   |
 | [`nvtx`](docs/nvtx.md)                    | Markers and nested thread ranges            | Custom domains and colors         |
+| [`curand`](docs/curand.md)                | Philox words, uniform and normal samples    | Other generators, host output     |
 
-**✕ Missing bindings** include CUDA Runtime, host cuRAND, cuBLASLt, cuSPARSE, cuDNN, and NCCL.
-[cudarc 0.19.10](https://github.com/chelsea0x3b/cudarc/blob/ec1cac71dab29498240704a9e4a264fbbec19495/src/lib.rs#L127-L194) exposes all six. [Full package list](docs/coverage.md#package-coverage)
+**✕ Missing bindings** include CUDA Runtime, cuBLASLt, cuSPARSE, cuDNN, and NCCL.
+[cudarc 0.19.10](https://github.com/chelsea0x3b/cudarc/blob/ec1cac71dab29498240704a9e4a264fbbec19495/src/lib.rs#L127-L194) exposes all five. [Full package list](docs/coverage.md#package-coverage)
 
 ## Run a kernel
 

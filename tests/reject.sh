@@ -246,6 +246,14 @@ priv fn stale_philox(move code: mathdx.Generated<mathdx.PhiloxRequirements>) -> 
     ir.len()
 }'
 
+reject curand view_escapes '
+priv fn escape_generator(target: cuda.Execution) -> Option<curand.Philox>
+    needs { cuda.Driver, curand.Library, std.Unsafe } fails { cuda.Error, curand.Error } {
+    let saved: Option<curand.Philox> = .None
+    curand.with_philox(target, 2, 0) { rng => saved = .Some(rng) }?
+    saved
+}'
+
 reject cub trait_impl '
 priv fn unsupported(stream: cuda.NativeStream)
     needs { cuda.Driver, std.Unsafe, cub.Library } fails { cuda.Error, cub.Error } {

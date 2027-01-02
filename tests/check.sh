@@ -23,7 +23,7 @@ blood build layout.main -o "$dir/layout"
 "$dir/layout"
 
 sh tests/pinned/run.sh
-for suite in interop blas solver joint rtc jit cub npp; do
+for suite in interop blas solver joint rtc jit cub curand npp; do
     sh tests/toolkit.sh "$suite"
 done
 if [ -n "${NVCOMP_ROOT:-}" ]; then

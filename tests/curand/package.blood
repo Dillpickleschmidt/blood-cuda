@@ -1,0 +1,11 @@
+Package {
+    name: "test_curand"
+    src: "."
+    entry: "test_curand.main"
+    caps: [.Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "curand", caps: [], allow_ffi: true }
+    ]
+}

@@ -4,7 +4,7 @@ app=$1
 shift
 case "$app" in
     blas|solver|joint|interop|rtc|jit) entry="$app.main" ;;
-    cub|npp|nvcomp) entry="test_$app.main" ;;
+    cub|curand|npp|nvcomp) entry="test_$app.main" ;;
     *) exit 2 ;;
 esac
 
